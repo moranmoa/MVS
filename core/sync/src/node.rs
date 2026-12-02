@@ -6063,8 +6063,9 @@ impl Task {
     fn portmap_forget(&mut self, proto: crate::portmap::Proto) {
         let Some((_, granted, ..)) = self.port_map.live.remove(&proto) else { return };
         if proto == crate::portmap::Proto::Tcp {
-            // Not mapped any more; a refusal, if that's why, says so after.
-            self.port_map.state = PortMapState::Unavailable;
+            // Not mapped any more: asking again (TL nit on #646; "unavailable"
+            // would read as "not possible"). A refusal, if that's why, says so after.
+            self.port_map.state = PortMapState::Asking;
         }
         let via_mapping = proto == crate::portmap::Proto::Tcp
             && self.reachable.as_ref().is_some_and(|(addr, _)| addr.iter().any(|p| p == Protocol::Tcp(granted.port)));

@@ -914,6 +914,12 @@ impl Core {
             eprintln!("mvs-core: the database wasn't emptied: {:?}", e.code);
         }
         inner.me = None;
+        // Relay health (SL condition 3): sync's presence log goes with the
+        // identity, in memory too (dev-sync), and the core's snapshots.
+        self.ports.network.clear_relay_presence();
+        inner.relay_health.clear();
+        inner.relay_staff.clear();
+        inner.relay_tick = None;
         inner.logs.clear();
         inner.calls = voice::Calls::default();
         inner.key_pending.clear();

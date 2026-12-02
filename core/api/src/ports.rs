@@ -211,6 +211,10 @@ pub trait Network: Send + Sync {
         let _ = members;
     }
 
+    /// Relay health (SL condition 3): delete the presence log, in memory and
+    /// on disk. Called at sign-out, after the identity is dropped.
+    fn clear_relay_presence(&self) {}
+
     /// GAP-4: sync `server` members-only, with its secret, and these
     /// channels (the ones authority knows). Called at load and whenever
     /// the channels change; opening again is harmless.
@@ -415,6 +419,8 @@ pub struct LoopbackNetwork {
     relay_presence: Mutex<Option<RelayPresence>>,
     /// Relay health: the last scope the core set (tests).
     relay_scope: Mutex<BTreeSet<PublicKey>>,
+    /// Relay health: how often `clear_relay_presence` was called (tests).
+    relay_cleared: std::sync::atomic::AtomicUsize,
 }
 
 impl LoopbackNetwork {
@@ -431,6 +437,11 @@ impl LoopbackNetwork {
     pub fn held_by(&self, member: &PublicKey) -> Vec<[u8; 32]> {
         let buddies = self.buddies.lock().expect("not poisoned");
         buddies.get(member.as_bytes()).map(|held| held.keys().copied().collect()).unwrap_or_default()
+    }
+
+    /// Tests: how often the core cleared the presence log.
+    pub fn relay_presence_cleared(&self) -> usize {
+        self.relay_cleared.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Tests: the scope the core last set for relay presence.
@@ -467,6 +478,11 @@ impl Network for LoopbackNetwork {
 
     fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
         *self.relay_scope.lock().expect("not poisoned") = members.clone();
+    }
+
+    fn clear_relay_presence(&self) {
+        self.relay_cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.relay_presence.lock().expect("not poisoned") = None;
     }
 
     fn publish(&self, record: &Record) {

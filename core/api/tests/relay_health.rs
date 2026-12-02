@@ -190,3 +190,19 @@ fn a_closed_server_drops_its_chip_at_once() {
     owner.core.sync_now().unwrap();
     assert!(changes(&owner, &server).is_empty(), "once");
 }
+
+/// SL condition 3 (dev-sync's #684): signing out clears sync's presence
+/// log, memory included.
+#[test]
+fn signing_out_clears_the_presence_log() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let six = relays(&world, &server, 6);
+    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    owner.core.sync_now().unwrap();
+    assert_eq!(world.network.relay_presence_cleared(), 0);
+    owner.core.sign_out(None, true).unwrap();
+    assert_eq!(world.network.relay_presence_cleared(), 1);
+}

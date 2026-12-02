@@ -3451,11 +3451,23 @@ struct RelayOnlyNet {
     applied: std::sync::Mutex<Vec<bool>>,
     /// Each member relay setting (on, daily cap) it was given.
     relays: std::sync::Mutex<Vec<(bool, u32, bool)>>,
+    /// R1b: each port-mapping instruction it was given.
+    port_maps: std::sync::Mutex<Vec<bool>>,
+    /// R1b: the mapping state and R1 verdict it reports.
+    map_state: std::sync::Mutex<PortMapStatus>,
+    reachable: std::sync::atomic::AtomicBool,
 }
 
 impl RelayOnlyNet {
     fn new(world: &Arc<LoopbackNetwork>) -> Arc<RelayOnlyNet> {
-        Arc::new(RelayOnlyNet { world: world.clone(), applied: Default::default(), relays: Default::default() })
+        Arc::new(RelayOnlyNet {
+            world: world.clone(),
+            applied: Default::default(),
+            relays: Default::default(),
+            port_maps: Default::default(),
+            map_state: Default::default(),
+            reachable: Default::default(),
+        })
     }
 
     fn applied(&self) -> Vec<bool> {
@@ -3478,6 +3490,83 @@ impl Network for RelayOnlyNet {
 
     fn set_member_relay(&self, on: bool, daily_cap_mb: u32, role: bool) {
         self.relays.lock().unwrap().push((on, daily_cap_mb, role));
+    }
+
+    fn set_port_map(&self, on: bool) {
+        self.port_maps.lock().unwrap().push(on);
+    }
+
+    fn port_map_state(&self) -> PortMapStatus {
+        *self.map_state.lock().unwrap()
+    }
+
+    fn relay_reachable(&self) -> bool {
+        self.reachable.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// R1b (PM1, SL and TL on #646, owner v2 §1): the router is asked only by
+/// the person's choice and only while relaying is effective; relay-only (or
+/// any pause) removes it at once. The state shows only while mapping; the
+/// one-time ask comes under "auto" after 5 min unreachable, and goes once
+/// answered.
+#[test]
+fn port_mapping_follows_the_choice_and_the_relay_gate() {
+    let world = World::new();
+    let net = RelayOnlyNet::new(&world.network);
+    let owner = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
+    sign_up(&owner, "Owner");
+    owner.core.create_server("Relay", AgeRestriction::None).unwrap();
+    owner.core.mark_member_relay_disclosure_seen().unwrap();
+    // The shell's reports (metered and on battery fail closed until sent).
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    let maps = || net.port_maps.lock().unwrap().clone();
+    let pm = |peer: &Peer| peer.core.get_member_relay().unwrap().port_map;
+    // Off by default, never turned on by the core; no ask while reachable
+    // is unknown for less than 5 min.
+    assert!(owner.core.get_member_relay().unwrap().effective);
+    assert_eq!(pm(&owner), PortMap { on: false, state: PortMapStatus::Off, ask: false });
+    assert!(!maps().contains(&true));
+
+    // Unreachable while relaying, for 5 min under "auto": asked once.
+    owner.core.sync_now().unwrap();
+    advance(&world, 5 * 60_000 + 1);
+    owner.core.sync_now().unwrap();
+    assert!(pm(&owner).ask, "no one-time ask");
+    // The answer is the choice; the ask is gone either way.
+    owner.core.set_port_map(true).unwrap();
+    assert_eq!((pm(&owner).on, pm(&owner).ask), (true, false));
+    assert_eq!(maps().last(), Some(&true), "the router wasn't asked");
+    *net.map_state.lock().unwrap() = PortMapStatus::On { port: 4100 };
+    owner.core.sync_now().unwrap();
+    assert_eq!(pm(&owner).state, PortMapStatus::On { port: 4100 });
+    // "Port open, checking…" until R1 proves it (PM5), then reachable.
+    assert!(!owner.core.get_member_relay().unwrap().reachable);
+    net.reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+    owner.core.sync_now().unwrap();
+    assert!(owner.core.get_member_relay().unwrap().reachable);
+
+    // A pause (relay-only here): removed at once, state off, choice kept.
+    owner.core.set_relay_only(true).unwrap();
+    assert_eq!(maps().last(), Some(&false), "still mapped while relay-only");
+    assert_eq!((pm(&owner).on, pm(&owner).state), (true, PortMapStatus::Off));
+    owner.core.set_relay_only(false).unwrap();
+    assert_eq!(maps().last(), Some(&true));
+    // Turned off: removed, never asked again.
+    owner.core.set_port_map(false).unwrap();
+    assert_eq!(maps().last(), Some(&false));
+    advance(&world, 10 * 60_000);
+    owner.core.sync_now().unwrap();
+    assert!(!pm(&owner).ask);
+
+    // Over the wire: a boolean only.
+    let wire = |args: &str| -> serde_json::Value {
+        serde_json::from_str(&owner.core.handle(&format!(r#"{{"cmd":"setPortMap","args":{args}}}"#))).unwrap()
+    };
+    assert_eq!(wire(r#"{"on":true}"#)["ok"]["portMap"]["on"], true);
+    for bad in [r#"{"on":"yes"}"#, r#"{}"#, r#"{"on":true,"x":1}"#] {
+        assert_eq!(wire(bad)["error"]["code"], "bad-request", "{bad}");
     }
 }
 
@@ -5716,6 +5805,11 @@ fn member_relay_follows_my_role_and_is_forced_off() {
     sign_up(&owner, "Owner");
     let bob = world.peer();
     let bob_id = sign_up(&bob, "Bob").id;
+    // The shell says "not on battery" at start (RR2: on until it does).
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    bob.core.set_on_battery(false).unwrap();
+    bob.core.set_metered(false).unwrap();
 
     // No server yet: auto, off, no role, the defaults.
     let r = relay_of(&owner);
@@ -5798,6 +5892,8 @@ fn member_relay_is_off_on_a_metered_network() {
     let world = World::new();
     let owner = world.peer();
     sign_up(&owner, "Owner");
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
     owner.core.create_server("Relay", AgeRestriction::None).unwrap();
     owner.core.mark_member_relay_disclosure_seen().unwrap();
     assert!(relay_of(&owner).effective);
@@ -5835,6 +5931,44 @@ fn member_relay_is_off_on_a_metered_network() {
     }
 }
 
+/// RR2 (relay in the app, SL): on battery, member relaying is off with
+/// reason `on-battery`. It fails closed: a core counts as on battery from
+/// start until the shell's first `setOnBattery`, and clearing it restores
+/// the value with one event. Metered, earlier in the order, wins.
+#[test]
+fn member_relay_is_off_on_battery_until_the_shell_says_otherwise() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    owner.core.set_metered(false).unwrap();
+    owner.core.create_server("Relay", AgeRestriction::None).unwrap();
+    owner.core.mark_member_relay_disclosure_seen().unwrap();
+    let r = relay_of(&owner);
+    assert_eq!((r.effective, r.reason), (false, Some(MemberRelayReason::OnBattery)), "not until the shell says");
+    owner.events.take();
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    let ev = relay_events(&owner);
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0].effective && ev[0].reason.is_none());
+    owner.core.set_on_battery(true).unwrap();
+    assert_eq!(relay_of(&owner).reason, Some(MemberRelayReason::OnBattery));
+    owner.core.set_metered(true).unwrap();
+    assert_eq!(relay_of(&owner).reason, Some(MemberRelayReason::Metered));
+    owner.core.set_metered(false).unwrap();
+
+    let wire = |args: &str| -> serde_json::Value {
+        let request = format!(r#"{{"cmd":"setOnBattery","args":{args}}}"#);
+        serde_json::from_str(&owner.core.handle(&request)).unwrap()
+    };
+    let reply = wire(r#"{"onBattery":false}"#);
+    assert_eq!(reply["ok"], serde_json::Value::Null, "{reply}");
+    assert!(relay_of(&owner).effective);
+    for bad in [r#"{"onBattery":"no"}"#, r#"{}"#, r#"{"on_battery":false}"#, r#"{"onBattery":false,"x":1}"#] {
+        assert_eq!(wire(bad)["error"]["code"], "bad-request", "{bad}");
+    }
+}
+
 /// Member relays: a minor (no trusted adult birth date) stays off even with
 /// "on", and even as an owner.
 #[test]
@@ -5863,6 +5997,8 @@ fn member_relay_cap_and_setting_survive_a_restart() {
     {
         let peer = world.peer_with(secrets.clone(), Some(db.clone()), Arc::new(PendingGroupKeys));
         sign_up(&peer, "Kept");
+        peer.core.set_on_battery(false).unwrap();
+        peer.core.set_metered(false).unwrap();
         assert_eq!(relay_of(&peer).daily_cap_mb, 2_048);
         for bad in [0, 255, 51_201] {
             assert_eq!(peer.core.set_member_relay_cap(bad).unwrap_err().code, ErrorCode::BadRequest, "{bad}");
@@ -5879,7 +6015,13 @@ fn member_relay_cap_and_setting_survive_a_restart() {
     let peer = world.peer_with(secrets, Some(db), Arc::new(PendingGroupKeys));
     let r = relay_of(&peer);
     assert_eq!((r.setting, r.daily_cap_mb, r.disclosure_seen), (MemberRelaySetting::On, 51_200, true));
-    assert!(r.effective, "on, for an adult with no server");
+    // RR2 (SL on #640): metered and on battery again at every start, until
+    // the shell says; metered comes first in the order.
+    assert_eq!((r.effective, r.reason), (false, Some(MemberRelayReason::Metered)), "the metered flag survived a restart");
+    peer.core.set_metered(false).unwrap();
+    assert_eq!(relay_of(&peer).reason, Some(MemberRelayReason::OnBattery), "the battery flag survived a restart");
+    peer.core.set_on_battery(false).unwrap();
+    assert!(relay_of(&peer).effective, "on, for an adult with no server");
     drop(peer);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -6075,6 +6217,8 @@ fn the_network_follows_the_member_relay_setting() {
     let net = RelayOnlyNet::new(&world.network);
     let owner = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
     sign_up(&owner, "Owner");
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
     let relays = || net.relays.lock().unwrap().clone();
     assert_eq!(relays(), [(false, 2_048, false)], "told at start");
     owner.core.create_server("Relay", AgeRestriction::None).unwrap();

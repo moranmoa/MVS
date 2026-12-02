@@ -36,6 +36,7 @@ import type {
   DeviceLinkState,
   DeviceAdded,
   MemberRelay,
+  PortMap,
   Id,
   UpdateGate,
 } from './types';
@@ -644,7 +645,7 @@ export function cleanMemberRelay(r: unknown): MemberRelay | null {
   // Unknown fields are ignored (only the known ones are read), so a newer core's
   // additions can't blank the Privacy row; unknown values of known fields still drop it.
   if (!r || typeof r !== 'object') return null;
-  const { setting, effective, reason, role, disclosureSeen, dailyCapMb } = r as Record<string, unknown>;
+  const { setting, effective, reason, role, disclosureSeen, dailyCapMb, reachable, portMap: rawPortMap } = r as Record<string, unknown>;
   if (typeof dailyCapMb !== 'number' || !Number.isInteger(dailyCapMb) || dailyCapMb < MEMBER_RELAY_CAP_MIN_MB || dailyCapMb > MEMBER_RELAY_CAP_MAX_MB) return null;
   if (setting !== 'auto' && setting !== 'on' && setting !== 'off') return null;
   if (typeof effective !== 'boolean' || typeof role !== 'boolean' || typeof disclosureSeen !== 'boolean') return null;
@@ -653,7 +654,26 @@ export function cleanMemberRelay(r: unknown): MemberRelay | null {
   if (reason !== undefined && reason !== null && !why) return null;
   // A reason means off, whatever the setting.
   if (why && effective) return null;
-  return { setting, effective, ...(why ? { reason: why } : {}), role, disclosureSeen, dailyCapMb };
+  // R1b: a mistyped port map is dropped on its own (no switch), not the whole state.
+  const portMap = cleanPortMap(rawPortMap);
+  // R1 (#647): only an exact true, and never while not relaying.
+  return { setting, effective, ...(why ? { reason: why } : {}), role, disclosureSeen, dailyCapMb, reachable: effective && reachable === true, ...(portMap ? { portMap } : {}) };
+}
+
+/** R1b: { on, state, ask }, exact; the state's kind from the list, a port only with 'on' (1–65535). Never an address. */
+export function cleanPortMap(p: unknown): PortMap | null {
+  if (!p || typeof p !== 'object' || !onlyKeys(p, ['on', 'state', 'ask'])) return null;
+  const { on, state, ask } = p as Record<string, unknown>;
+  if (typeof on !== 'boolean' || typeof ask !== 'boolean' || !state || typeof state !== 'object') return null;
+  const st = state as Record<string, unknown>;
+  if (st.kind === 'on') {
+    if (!onlyKeys(st, ['kind', 'port']) || typeof st.port !== 'number' || !Number.isInteger(st.port) || st.port < 1 || st.port > 65535) return null;
+    return { on, state: { kind: 'on', port: st.port }, ask };
+  }
+  const KINDS = ['off', 'asking', 'refused', 'not-possible', 'unavailable'] as const;
+  const kind = KINDS.find((k) => k === st.kind);
+  if (!kind || !onlyKeys(st, ['kind'])) return null;
+  return { on, state: { kind }, ask };
 }
 
 const mustRelay = (r: unknown): MemberRelay => {
@@ -888,6 +908,7 @@ export function guardCore(core: CoreApi): CoreApi {
     getMemberRelay: () => core.getMemberRelay().then(mustRelay),
     setMemberRelay: (setting) => core.setMemberRelay(setting).then(mustRelay),
     setMemberRelayCap: (mb) => core.setMemberRelayCap(mb).then(mustRelay),
+    setPortMap: (on) => core.setPortMap(on).then(mustRelay),
     getMessages: wrap(core.getMessages, cleanRange),
     sendMessage: wrap(core.sendMessage, cleanMessage),
     on: <E extends CoreEventName>(event: E, handler: (p: CoreEvents[E]) => void) => {

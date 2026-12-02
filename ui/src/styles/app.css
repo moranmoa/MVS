@@ -4180,3 +4180,8 @@ input.switch:disabled {
   height: 100%;
   object-fit: cover;
 }
+
+/* R1b: the consent hint under the port-map ask's body (UX: a little air). */
+.port-map-ask-hint {
+  margin-block-start: 0.5rem;
+}

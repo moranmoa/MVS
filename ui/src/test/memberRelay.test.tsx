@@ -9,7 +9,7 @@ import { MockCore, type MockOptions } from '../core/mock';
 import { cleanMemberRelay } from '../core/sanitize';
 
 vi.mock('../voice', () => ({
-  useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {} }),
+  useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
 }));
 
 const en: Settings = { locale: 'en', theme: 'light', uiScale: 1, fontSize: 15 };
@@ -77,7 +77,7 @@ describe('member relays, slice 1', () => {
 
   it('the sanitizer ignores an unknown field (a newer core) and keeps only the known ones', () => {
     const r = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048, somethingNew: { x: 1 } };
-    expect(cleanMemberRelay(r)).toEqual({ setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 });
+    expect(cleanMemberRelay(r)).toEqual({ setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048, reachable: false });
     // An unknown value of a known field still drops it.
     expect(cleanMemberRelay({ ...r, setting: 'sometimes' })).toBeNull();
   });
@@ -181,8 +181,8 @@ describe('member relays, slice 1', () => {
 
   it('cleanMemberRelay keeps a good value and drops anything else', () => {
     const ok = { setting: 'auto', effective: true, role: true, disclosureSeen: false, dailyCapMb: 2048 };
-    expect(cleanMemberRelay(ok)).toEqual(ok);
-    expect(cleanMemberRelay({ ...ok, effective: false, reason: 'minor' })).toEqual({ ...ok, effective: false, reason: 'minor' });
+    expect(cleanMemberRelay(ok)).toEqual({ ...ok, reachable: false });
+    expect(cleanMemberRelay({ ...ok, effective: false, reason: 'minor' })).toEqual({ ...ok, effective: false, reason: 'minor', reachable: false });
     for (const bad of [
       null,
       'on',
@@ -199,5 +199,141 @@ describe('member relays, slice 1', () => {
     ]) {
       expect(cleanMemberRelay(bad)).toBeNull();
     }
+  });
+});
+
+describe('R1b: open a port on my router (relay-in-app §3)', () => {
+  const portSwitch = () => screen.getByRole('switch', { name: 'Open a port on my router' }) as HTMLInputElement;
+  const HINT = 'MVS will ask your router to open one port so other members can reach you. Your home IP is then visible to the members you relay for.';
+
+  it('off by default, the consent hint always shows; turning it on asks the core and shows the port, never an address', async () => {
+    const { core } = await setup();
+    await openPrivacy();
+    const sw = portSwitch();
+    expect(sw.checked).toBe(false);
+    expect(sw.disabled).toBe(false);
+    expect(document.getElementById('port-map-hint')?.textContent).toBe(HINT);
+    expect(document.getElementById('port-map-status')).toBeNull();
+    const set = vi.spyOn(core, 'setPortMap');
+    await click(sw);
+    expect(set).toHaveBeenCalledWith(true);
+    await waitFor(() => expect(portSwitch().checked).toBe(true));
+    const status = document.getElementById('port-map-status')!;
+    expect(status.getAttribute('role')).toBe('status');
+    expect(status.textContent).toBe('Port open (4100).');
+    expect(status.textContent).not.toMatch(/\d+\.\d+\.\d+\.\d+/);
+    await click(portSwitch());
+    expect(set).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(document.getElementById('port-map-status')).toBeNull());
+  });
+
+  it('a failed switch says the router setting did not change (its own string, not the invite one)', async () => {
+    const { core } = await setup();
+    await openPrivacy();
+    vi.spyOn(core, 'setPortMap').mockRejectedValueOnce(new Error('boom'));
+    await click(portSwitch());
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe("Couldn't change the router setting. Try again.");
+    expect(portSwitch().checked).toBe(false);
+  });
+
+  it.each([
+    ['refused', "Your router didn't allow it. You can open a port in your router's settings."],
+    ['not-possible', "Not possible on this connection: your internet provider doesn't allow incoming connections."],
+    ['asking', 'Asking your router…'],
+  ] as const)('the router said %s: the status line says so', async (state, text) => {
+    await setup({ portMapState: state, portMapOn: true });
+    await openPrivacy();
+    expect(document.getElementById('port-map-status')?.textContent).toBe(text);
+  });
+
+  it('minor: shown, off and disabled; paused (battery): the choice stays, no status (nothing mapped)', async () => {
+    await setup({ memberRelayReason: 'minor' });
+    await openPrivacy();
+    expect(portSwitch().checked).toBe(false);
+    expect(portSwitch().disabled).toBe(true);
+    document.body.innerHTML = '';
+    await setup({ memberRelayReason: 'on-battery', portMapOn: true });
+    await openPrivacy();
+    expect(portSwitch().checked).toBe(true);
+    expect(portSwitch().disabled).toBe(false);
+    expect(document.getElementById('port-map-status')).toBeNull();
+  });
+
+  it('relaying off by choice: no port-map row', async () => {
+    const { core } = await setup();
+    await act(async () => {
+      await core.setMemberRelay('off');
+    });
+    await openPrivacy();
+    expect(screen.queryByRole('switch', { name: 'Open a port on my router' })).toBeNull();
+  });
+
+  it('the one-time ask (auto, unreachable): "Open a port" answers it with on; it does not come back', async () => {
+    const { core } = await setup({ portMapAsk: true });
+    const ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    expect(within(ask).getByText(HINT)).toBeTruthy();
+    const set = vi.spyOn(core, 'setPortMap');
+    await click(within(ask).getByRole('button', { name: 'Open a port' }));
+    expect(set).toHaveBeenCalledWith(true);
+    expect((await core.getMemberRelay()).portMap).toMatchObject({ on: true, ask: false });
+    expect(screen.queryByRole('dialog', { name: 'Open a port on your router?' })).toBeNull();
+  });
+
+  it('R1: open but not yet proven reachable says "checking…"; reachable drops it (PM5)', async () => {
+    await setup({ portMapOn: true, unreachable: true });
+    await openPrivacy();
+    expect(document.getElementById('port-map-status')?.textContent).toBe('Port open (4100). Checking that this computer can be reached…');
+  });
+
+  it('the sanitizer: reachable only for an exact true while relaying', () => {
+    const base = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 };
+    expect(cleanMemberRelay({ ...base, reachable: true })?.reachable).toBe(true);
+    expect(cleanMemberRelay({ ...base, reachable: 'yes' })?.reachable).toBe(false);
+    expect(cleanMemberRelay(base)?.reachable).toBe(false);
+    expect(cleanMemberRelay({ ...base, effective: false, reachable: true })?.reachable).toBe(false);
+  });
+
+  it('the ask opens with focus on "Not now" (PO: a yes shows the home IP)', async () => {
+    await setup({ portMapAsk: true });
+    const ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    await waitFor(() => expect(document.activeElement).toBe(within(ask).getByRole('button', { name: 'Not now' })));
+  });
+
+  it('SL PM1: only the control beside the consent line sends on:true; "Not now" sends false, closing sends nothing', async () => {
+    const { core } = await setup({ portMapAsk: true });
+    const set = vi.spyOn(core, 'setPortMap');
+    let ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    // The consent line is in the dialog with the yes button.
+    expect(within(ask).getByText(HINT)).toBeTruthy();
+    await act(async () => {
+      fireEvent(ask, new Event('cancel'));
+      (ask as HTMLDialogElement).close?.();
+      fireEvent(ask, new Event('close'));
+    });
+    expect(set).not.toHaveBeenCalled();
+    document.body.innerHTML = '';
+    const second = await setup({ portMapAsk: true });
+    const set2 = vi.spyOn(second.core, 'setPortMap');
+    ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    await click(within(ask).getByRole('button', { name: 'Not now' }));
+    expect(set2).toHaveBeenCalledTimes(1);
+    expect(set2).toHaveBeenCalledWith(false);
+  });
+
+  it('no ask while paused (battery)', async () => {
+    await setup({ portMapAsk: true, memberRelayReason: 'on-battery' });
+    await act(async () => {});
+    expect(screen.queryByRole('dialog', { name: 'Open a port on your router?' })).toBeNull();
+  });
+
+  it('the sanitizer: a mistyped port map is dropped on its own; an address-like field drops it too', () => {
+    const base = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 };
+    expect(cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 4100 }, ask: false } })?.portMap?.state).toEqual({ kind: 'on', port: 4100 });
+    const odd = cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 4100, ip: '1.2.3.4' }, ask: false } });
+    expect(odd).not.toBeNull();
+    expect(odd?.portMap).toBeUndefined();
+    expect(cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 70000 }, ask: false } })?.portMap).toBeUndefined();
+    expect(cleanMemberRelay({ ...base, portMap: { on: 'yes', state: { kind: 'off' }, ask: false } })?.portMap).toBeUndefined();
   });
 });

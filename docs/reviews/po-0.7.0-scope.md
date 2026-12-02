@@ -4,20 +4,20 @@ Theme: **calls and relays that work across the internet, without our servers.** 
 
 The standing rules apply to every item: neutral Hebrew, FSI/PDI isolation, AA contrast, reduced motion, and no promise of a date or of deletion we can't keep. Acceptance is given on a PR at a head SHA. Results go to `qa/` with no IPs, peer IDs or the relay domain.
 
-The owner answered Q1–Q4 and Q6–Q8 on 2026-12-02; see "Owner decisions" at the end. **Q5 (the abuse address) is still open.** The closed alpha may start on 0.6.x, before 0.7.0; see "The closed alpha on 0.6.x".
+The owner answered Q1–Q4 and Q6–Q8 on 2026-12-02; see "Owner decisions" at the end. **Q5 (the abuse address), Q9 (the relay-list key) and Q10 (the alpha stopgap) are open.** The closed alpha may start on 0.6.x, before 0.7.0; see "The closed alpha on 0.6.x".
 
 ## Order
 
 | # | Item | Why this place |
 | --- | --- | --- |
 | 1 | Gossipsub latency fix (dev-sync, in progress) | Messages take 1–4 s where 0.3.1 took about 0.1 s. Everyone sees it in every chat. **The most important fix for the alpha:** ship it as a 0.6.x patch as soon as it passes |
-| 2a | Relay addresses spread relay to relay | **Moved up by the owner (Q8):** a build carries only a bootstrap address, and clients learn every other relay from the network. **It starts after item 1 lands,** so no new relay-to-relay traffic confuses the latency measurements (TL) |
+| 2a | Relay addresses spread relay to relay | **Moved up by the owner (Q8):** a build carries only a bootstrap address, and clients learn every other relay from the network. **It starts after item 1 lands,** so no new relay-to-relay traffic confuses the latency measurements, and **ships in 0.7.x, after the 0.7.0 required update (T17-W1)** (TL plan). Needs the owner's relay-list key (**pending owner decision**) |
 | 2b | R1c → the relay table → R3, with invite link v2 in parallel once R1c's record format is fixed (`docs/design/relay-in-app-v2.md`) | The owner's top goal: users are the relays |
 | 3 | G-81 internet calls on by default (remove the voiceP2p gate) | The largest voice gap. Needs 1 (no slow mesh) and benefits from 2 |
 | 4 | Relay health in the server header, staff only (#638, UX #663) | Needs only R1 (uptime from presence, TL on #663), so it can be built in parallel at any time |
 | 5 | T17 step 2c (#630 + dev-sync S3/S4), released as a **required update** (owner, Q3) | Finishes "a kick closes access". Writing and the required update turn on together |
 
-If 0.7.0 runs late, 4 slips first. 5 slips only together with the required update. 1, 2a and 3 don't slip. The relay table is in 2b, so it can slip without holding 2a.
+If 0.7.0 runs late, 4 slips first. 5 slips only together with the required update. 1 and 3 don't slip. 2a isn't in 0.7.0: it follows in 0.7.x. The relay table is in 2b, so it can slip without holding 2a.
 
 ## Acceptance criteria
 
@@ -36,7 +36,7 @@ Background: devops' latency hunt (2026-12-02). On today's relay, every delivery 
 
 **2a. Relay addresses spread relay to relay (owner, Q8)**
 - A release build carries **only a bootstrap address**: one relay, with the TCP address that hole punching (DCUtR) needs, which the 0.6.0 release smoke found missing. No relay list is baked into builds.
-- **Our relays' list is signed by a relay-list key that the owner holds offline.** Only its public key is pinned in the build; that's the only key material that ships, and there are no addresses. The private half never goes in the repo, CI or a relay's environment. Generating the key is an owner step (TL).
+- **Our relays' list is signed by a relay-list key that the owner holds offline.** Only its public key is pinned in the build; that's the only key material that ships, and there are no addresses. The private half never goes in the repo, CI or a relay's environment. **Creating this key is a pending owner decision** (TL asked through the manager). 2a can't ship until the owner creates it.
 - **Clients fetch the list from our relays over a small request-response protocol,** off the gossipsub mesh and off the DHT. Relays may seed their list from PEER_RELAYS (#459/#569) and merge each other's signed lists, but clients don't depend on the relay-to-relay Kademlia path, which is a suspect in item 1 (TL). Our relays are public infrastructure, so this list isn't members-only.
 - **Member relays** stay members-only. Their addresses travel as R1c records (below), never in our relays' list.
 - A client keeps the relay addresses it learned in a local, verified peer cache (TL amendment on #561), so a later start works even when the bootstrap relay is down. The cache is on the device only: it's never synced, backed up or in diagnostics, the same rule as the relay table.
@@ -145,10 +145,12 @@ The owner starts the alpha this week or next, with 2–3 friends, over the inter
 | Q2 | What plain members see of relay health | **Nothing.** Health is for staff only | No members' chip; the core gives members no health data |
 | Q3 | K2: a required update | **Yes, 0.7.0, together with the T17 write flip** | Item 5 |
 | Q4 | R2: relaying for strangers | **Not for now.** Later: relay for people invited to the same server who haven't joined yet | R2 is dropped; a backlog item replaces it |
+| **Q9 (new)** | **The relay-list signing key** (item 2a, TL B1 on #670) | **Pending.** The owner creates an offline key, and only its public half is pinned in builds | 2a can't ship without it |
+| **Q10 (new)** | **The alpha stopgap:** relay-2 in the 0.6.x alpha build's static relay list | **Pending owner OK.** It's a list in a build, which Q8 rules out for the design | Alpha minimum, step 3 |
 | **Q5** | **MVS_ABUSE_ADDRESS: which address, stored how** | **Still open.** PO recommendation: a dedicated public mailbox that doesn't expose the private domain, stored as a repo secret | Until it's set, About shows only the 105 line, and #582 stays a draft |
 | Q6 | Where the alpha relay and seeder run | **The owner's own server.** The alpha is the owner and 2–3 friends over the internet. No hosted machine | "The closed alpha on 0.6.x" |
 | Q7 | The alpha go | **The owner starts it, this week or next.** It may be on 0.6.x | The latency fix ships as a 0.6.x patch first |
-| Q8 | Relay addresses in the build | **No list in builds.** Relay addresses spread relay to relay through the network, and a build carries only a bootstrap address | Item 2a, moved up |
+| Q8 | Relay addresses in the build | **No list in builds.** Relay addresses spread relay to relay through the network, and a build carries only a bootstrap address | Item 2a: it starts after item 1 and ships in 0.7.x, after the 0.7.0 required update |
 
 ## Out of 0.7.0
 

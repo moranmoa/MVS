@@ -578,9 +578,9 @@ impl Network for SyncNetwork {
             Ok(sync::PortMapState::Off) | Err(_) => S::Off,
             Ok(sync::PortMapState::Asking) => S::Asking,
             Ok(sync::PortMapState::On { port }) => S::On { port },
-            Ok(sync::PortMapState::Refused) => S::Refused,
+            Ok(sync::PortMapState::Refused { port }) => S::Refused { port },
             Ok(sync::PortMapState::NotPossible) => S::NotPossible,
-            Ok(sync::PortMapState::Unavailable) => S::Unavailable,
+            Ok(sync::PortMapState::Unavailable { port }) => S::Unavailable { port },
         }
     }
 

@@ -464,10 +464,11 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - `state` is one of these, and never carries an address (PM11):
       - `{ kind: 'off' }`;
       - `{ kind: 'asking' }`;
-      - `{ kind: 'on', port: number }`, where `port` is the external port, the one technical detail shown;
-      - `{ kind: 'refused' }`;
+      - `{ kind: 'on', port: number }`, where `port` is the external port;
+      - `{ kind: 'refused', port?: number }`;
       - `{ kind: 'not-possible' }` (double NAT or CGNAT, PM2);
-      - `{ kind: 'unavailable' }` (no router that answers).
+      - `{ kind: 'unavailable', port?: number }` (no router that answers).
+      - The external port (`on`) or this computer's TCP listen port (`refused`, `unavailable`, for forwarding it by hand) is the only technical detail shown. The listen port is left out while the node isn't listening.
     - The router is asked only while `on` and `effective` are both true, so never for a minor, relay-only, metered, on battery or under the global off switch. Anything else shows `off`, and the mapping is removed at once (PM4).
     - `on` isn't proof of reachability; R1's dial-back still decides (PM5).
     - The state is read once per sync round. A change is a `memberRelay.changed`.

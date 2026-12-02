@@ -3574,6 +3574,20 @@ fn port_mapping_follows_the_choice_and_the_relay_gate() {
     for bad in [r#"{"on":"yes"}"#, r#"{}"#, r#"{"on":true,"x":1}"#] {
         assert_eq!(wire(bad)["error"]["code"], "bad-request", "{bad}");
     }
+
+    // Refused and unavailable carry the listen port for the UX's manual
+    // forwarding line; left out while not listening.
+    let state = || -> serde_json::Value {
+        owner.core.sync_now().unwrap();
+        let got: serde_json::Value = serde_json::from_str(&owner.core.handle(r#"{"cmd":"getMemberRelay"}"#)).unwrap();
+        got["ok"]["portMap"]["state"].clone()
+    };
+    *net.map_state.lock().unwrap() = PortMapStatus::Refused { port: Some(4001) };
+    assert_eq!(state(), serde_json::json!({ "kind": "refused", "port": 4001 }));
+    *net.map_state.lock().unwrap() = PortMapStatus::Unavailable { port: Some(4001) };
+    assert_eq!(state(), serde_json::json!({ "kind": "unavailable", "port": 4001 }));
+    *net.map_state.lock().unwrap() = PortMapStatus::Unavailable { port: None };
+    assert_eq!(state(), serde_json::json!({ "kind": "unavailable" }));
 }
 
 /// The rooms of every `voice.rooms` event, in order.

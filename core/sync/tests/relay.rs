@@ -1371,7 +1371,7 @@ async fn port_mappings_are_deleted_with_their_nonce_dropped_when_lapsed_and_at_s
     a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
     a.set_member_relay(true, 1024, true).unwrap();
     port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped with a short lease").await;
-    port_map_becomes(&a, |s| s == PortMapState::Refused, "kept a mapping whose renewal was refused").await;
+    port_map_becomes(&a, |s| matches!(s, PortMapState::Refused { port: Some(_) }), "kept a mapping whose renewal was refused").await;
 
     // TL B3: UDP (QUIC) always refused. That must not hold TCP's renewal
     // back: TCP stays "on" while live, and goes once its renewal fails.
@@ -1381,7 +1381,7 @@ async fn port_mappings_are_deleted_with_their_nonce_dropped_when_lapsed_and_at_s
     a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
     a.set_member_relay(true, 1024, true).unwrap();
     port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "a refused UDP hid the TCP mapping").await;
-    port_map_becomes(&a, |s| s == PortMapState::Refused, "a refused UDP held back TCP's renewal").await;
+    port_map_becomes(&a, |s| matches!(s, PortMapState::Refused { port: Some(_) }), "a refused UDP held back TCP's renewal").await;
 
     // SL on #646: a lease that lapses while its renewal goes unanswered is
     // dropped on time (not when the renewal gives up), and not "on".

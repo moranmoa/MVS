@@ -5996,12 +5996,14 @@ pub enum PortMapState {
     /// Mapped, on this external TCP port. Not proof of reachability: R1's
     /// dial-back still decides (PM5).
     On { port: u16 },
-    /// The router said no.
-    Refused,
+    /// The router said no. `port`: our TCP listen port, for the person to
+    /// forward by hand (UX); `None` while not listening.
+    Refused { port: Option<u16> },
     /// Double NAT or CGNAT: no mapping (PM2).
     NotPossible,
-    /// No gateway, or none that answers PCP, NAT-PMP or UPnP.
-    Unavailable,
+    /// No gateway, or none that answers PCP, NAT-PMP or UPnP. `port` as
+    /// for `Refused`.
+    Unavailable { port: Option<u16> },
 }
 
 /// R1b: what the node holds of the mapping.
@@ -6067,6 +6069,11 @@ impl Task {
         out.sort_by_key(|(proto, port)| (*proto == Proto::Udp, *port));
         out.dedup_by_key(|(proto, _)| *proto);
         out
+    }
+
+    /// Our TCP listen port, shown with "refused" and "unavailable" (UX).
+    fn listen_tcp(&self) -> Option<u16> {
+        self.map_ports().into_iter().find(|(proto, _)| *proto == crate::portmap::Proto::Tcp).map(|(_, port)| port)
     }
 
     /// The live TCP mapping: (internal, external) port.
@@ -6166,7 +6173,7 @@ impl Task {
             });
         }
         if self.port_map.gateway.is_none() {
-            self.port_map.state = PortMapState::Unavailable;
+            self.port_map.state = PortMapState::Unavailable { port: self.listen_tcp() };
             self.port_map.next_try = Some(now + Duration::from_secs(600));
             return;
         }
@@ -6279,18 +6286,18 @@ impl Task {
                 self.portmap_forget(proto);
                 self.port_map.retry_at.insert(proto, now + Duration::from_secs(600));
                 if self.mapped_tcp().is_none() {
-                    self.port_map.state = PortMapState::Refused;
+                    self.port_map.state = PortMapState::Refused { port: self.listen_tcp() };
                 }
             }
             Err(crate::portmap::Refusal::Refused) => {
                 self.port_map.retry_at.insert(proto, now + Duration::from_secs(1800));
                 if self.mapped_tcp().is_none() {
-                    self.port_map.state = PortMapState::Refused;
+                    self.port_map.state = PortMapState::Refused { port: self.listen_tcp() };
                 }
             }
             Err(crate::portmap::Refusal::NoAnswer) if self.port_map.live.is_empty() => {
                 // No PCP, NAT-PMP or UPnP here.
-                self.port_map.state = PortMapState::Unavailable;
+                self.port_map.state = PortMapState::Unavailable { port: self.listen_tcp() };
                 self.port_map.via = None;
                 self.port_map.next_try = Some(now + Duration::from_secs(600));
             }

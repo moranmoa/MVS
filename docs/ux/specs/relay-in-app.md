@@ -69,16 +69,28 @@ The hint is always visible under the switch (it's the consent text, PM1).
 
 **Status line** (`role="status"`, only while the switch is on):
 
-| State | Hebrew | English |
-| --- | --- | --- |
-| asking | `מבקשים מהנתב…` | `Asking your router…` |
-| on | `הפורט פתוח (⁦{port}⁩). בודקים שהמחשב נגיש…` then, once R1 proves it, `הפורט פתוח (⁦{port}⁩).` | `Port open ({port}). Checking that this computer can be reached…` / `Port open ({port}).` |
-| refused | `הנתב לא אישר את הבקשה. אפשר לפתוח פורט ⁦{port}⁩ ידנית בהגדרות הנתב.` | `Your router didn't allow it. You can open port {port} in your router's settings.` |
-| not possible (CGNAT, PM2) | `לא אפשרי בחיבור הזה: ספק האינטרנט לא מאפשר חיבורים נכנסים.` | `Not possible on this connection: your internet provider doesn't allow incoming connections.` |
+| State | Key | Hebrew | English |
+| --- | --- | --- | --- |
+| asking | `portMap.status.asking` | `מבקשים מהנתב…` | `Asking your router…` |
+| on, not yet proven reachable | `portMap.status.onChecking` | `הפורט פתוח (⁦{port}⁩). בודקים שהמחשב נגיש…` | `Port open ({port}). Checking that this computer can be reached…` |
+| on, reachable (R1 proved it) | `portMap.status.on` | `הפורט פתוח (⁦{port}⁩).` | `Port open ({port}).` |
+| refused, with the listen port | `portMap.status.refusedPort` | `הנתב לא אישר את הבקשה. אפשר לפתוח פורט ⁦{port}⁩ ידנית בהגדרות הנתב.` | `Your router didn't allow it. You can open port {port} in your router's settings.` |
+| refused, no port known | `portMap.status.refused` | `הנתב לא אישר את הבקשה. אפשר לפתוח פורט ידנית בהגדרות הנתב.` | `Your router didn't allow it. You can open a port in your router's settings.` |
+| not possible (CGNAT, PM2) | `portMap.status.notPossible` | `לא אפשרי בחיבור הזה: ספק האינטרנט לא מאפשר חיבורים נכנסים.` | `Not possible on this connection: your internet provider doesn't allow incoming connections.` |
+| unavailable (no router answered), with the listen port | `portMap.status.unavailablePort` | `הנתב לא עונה לבקשות לפתיחת פורט. אפשר לפתוח פורט ⁦{port}⁩ ידנית בהגדרות הנתב.` | `Your router doesn't answer port requests. You can open port {port} in your router's settings.` |
+| unavailable, no port known | `portMap.status.unavailable` | `הנתב לא עונה לבקשות לפתיחת פורט. אפשר לפתוח פורט ידנית בהגדרות הנתב.` | `Your router doesn't answer port requests. You can open a port in your router's settings.` |
+| turning the switch on or off failed | `portMap.failed` | `לא הצלחנו לשנות את הגדרת הנתב. אפשר לנסות שוב.` | `Couldn't change the router setting. Try again.` |
 
 - The `{port}` number is the only technical detail shown, always LTR (`⁦…⁩`). **No IP address appears anywhere in this UI** (PM11).
 - "on" doesn't mean "reachable": the relay status (§2) still says "checking" until R1 proves it (PM5).
 - Turning the switch off removes the mapping (PM4). The status line disappears; there's no toast.
+- **The port number** in the refused and unavailable lines is this core's TCP listen port, sent with the state (#657). When the core sends it, use the `…Port` key; when it doesn't (the node isn't listening), use the key without the port, which says "a port" instead.
+- **The one-time ask** (shot 538). It's shown once per computer, when relaying is on and either the status is "unreachable" or relaying has just been turned on. It's never shown to minors, in relay-only mode, or while paused. It asks; it never turns anything on by itself (PM1):
+  - title `portMap.ask.title`: `לפתוח פורט בנתב?` / `Open a port on your router?`
+  - body when unreachable, `portMap.ask.unreachable`: `חברי השרתים לא מצליחים להגיע למחשב הזה מבחוץ כרגע, ולכן הוא לא משמש להם כממסר. פתיחת פורט בנתב יכולה לפתור את זה.` / `Members can't reach this computer from outside right now, so it isn't relaying for them. Opening a port on your router can fix that.`
+  - body after turning relaying on, `portMap.ask.upgrade`: `הממסר לחברי השרתים פועל. פתיחת פורט בנתב תאפשר לחברי השרתים להגיע למחשב הזה ישירות.` / `You've turned on relaying. Opening a port on your router lets members reach this computer directly.`
+  - then `portMap.hint` (the consent text), always.
+  - buttons: `portMap.ask.yes` `פתיחת פורט` / `Open a port` and `portMap.ask.no` `לא עכשיו` / `Not now`, with the initial focus on "לא עכשיו". "לא עכשיו" stores that the ask was seen; the switch in §3 stays the way to turn it on later.
 - **Diagnostics panel** (G-81 panel style): one row, `מיפוי פורט: ⁨{state}⁩` / `Port mapping: {state}`, where state is one of `פועל` / `כבוי` / `נכשל (הנתב סירב)` / `לא אפשרי` (en `on` / `off` / `failed (router refused)` / `not possible`). No addresses.
 
 ## 4. "My address in invite links" (RR3, RR4, TL 1)
@@ -144,3 +156,4 @@ Relay-only users never relay. All three switches are disabled with the existing 
 | 535 | `535-invite-hints-note-he` | The invite dialog with `invite.hintsNote` |
 | 536 | `536-relay-minor-he` | Under 18: all three disabled with the reason |
 | 537 | `537-relay-cgnat-en-dark` | CGNAT: the provider line, and port mapping not possible |
+| 538 | `538-portmap-ask-he` | The one-time "לפתוח פורט בנתב?" ask |

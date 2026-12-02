@@ -109,6 +109,11 @@ try {
   let serverId;
   if (ROLE === 'o') {
     // Cores before 0.4.6 have no member relays: say so and go on.
+    // 0.6.0 fails closed (metered, on battery) until the shell reports, so
+    // report like the desktop does on AC and an unmetered network. Older
+    // cores have no setOnBattery: ignore that.
+    await call('setMetered', { metered: false }).catch(() => {});
+    await call('setOnBattery', { onBattery: false }).catch(() => {});
     const mr = await call('setMemberRelay', { setting: 'on' })
       .then(() => call('markMemberRelayDisclosureSeen'))
       .then(() => call('getMemberRelay'))

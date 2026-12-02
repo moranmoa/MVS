@@ -208,9 +208,24 @@ pub trait Network: Send + Sync {
         let _ = members;
     }
 
+    /// T17 (S3/S4, the sync side is dev-sync's): the secrets `server`'s
+    /// rotations replaced, each with the rotation record `R` that replaced it
+    /// and the time (core clock, ms) until it is kept, oldest first; expired ones are already left out. Called every
+    /// round after [`Self::open_server`]. With them, sync reads (never
+    /// writes: S4) each old secret's frozen prefix, the rotation record's
+    /// causal past plus the record, control log only (S3), so a member who
+    /// was offline during a rotation still finds the record sealed to them.
+    /// Empty: nothing to keep.
+    fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
+        let _ = (server, previous);
+    }
+
     /// GAP-4: sync `server` members-only, with its secret, and these
     /// channels (the ones authority knows). Called at load and whenever
-    /// the channels change; opening again is harmless.
+    /// the channels change; opening again is harmless. T17: called again
+    /// with a new secret after a rotation; the network must then move the
+    /// server to it (topics, handles, the LAN beacon key: S5), never keep
+    /// serving on the old one (S4).
     fn open_server(
         &self,
         server: ServerId,
@@ -412,6 +427,8 @@ pub struct LoopbackNetwork {
     relay_presence: Mutex<Option<RelayPresence>>,
     /// Relay health: the last scope the core set (tests).
     relay_scope: Mutex<BTreeSet<PublicKey>>,
+    /// T17: what `set_previous_secrets` last got, per server (tests).
+    previous: Mutex<HashMap<ServerId, Vec<[u8; 32]>>>,
 }
 
 impl LoopbackNetwork {
@@ -440,6 +457,12 @@ impl LoopbackNetwork {
         *self.relay_presence.lock().expect("not poisoned") = presence;
     }
 
+    /// Tests: the previous secrets the last core to open `server` handed
+    /// over (T17 S3/S4).
+    pub fn previous_secrets(&self, server: ServerId) -> Vec<[u8; 32]> {
+        self.previous.lock().expect("not poisoned").get(&server).cloned().unwrap_or_default()
+    }
+
     /// Tests: bytes a peer sent, as sync's ingest sees them. A record
     /// decodes and is published; one of a kind this version doesn't know
     /// goes to `take_unknown_records` if `peek_unknown` reports it; anything
@@ -464,6 +487,11 @@ impl Network for LoopbackNetwork {
 
     fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
         *self.relay_scope.lock().expect("not poisoned") = members.clone();
+    }
+
+    fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
+        let kept = previous.iter().map(|p| *p.secret).collect();
+        self.previous.lock().expect("not poisoned").insert(server, kept);
     }
 
     fn publish(&self, record: &Record) {
@@ -793,6 +821,17 @@ pub struct Opened {
     /// False: sealed under a rotation authority doesn't accept; show it as
     /// untrusted, never as a normal message.
     pub accepted: bool,
+}
+
+/// T17 (S3/S4): a secret a rotation replaced, kept for reading its frozen
+/// prefix: `R`'s causal past plus `R`, control log only, read-only. Never
+/// logged.
+pub struct PreviousSecret {
+    pub secret: Zeroizing<[u8; 32]>,
+    /// The rotation's last part record (its causal past holds every part).
+    pub replaced_by: records::RecordId,
+    /// Kept until then (core clock, ms).
+    pub until_ms: u64,
 }
 
 /// T17: a sealed secret rotation: the part bodies, in order, and the new

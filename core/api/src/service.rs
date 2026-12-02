@@ -361,6 +361,9 @@ struct Inner {
     /// R1b: since when (ms) relaying has been on but R1 found us not
     /// reachable, for the one-time ask under "auto".
     unreachable_since: Option<u64>,
+    /// R1: whether a member's dial-back confirmed us reachable, as of the
+    /// last sync round.
+    reachable: bool,
     /// R1b: what the network was last told about mapping.
     port_map_told: Option<bool>,
     /// Device link, the new device: my one link.
@@ -708,6 +711,7 @@ impl Core {
             metered: false,
             port_map_state: crate::types::PortMapStatus::Off,
             unreachable_since: None,
+            reachable: false,
             port_map_told: None,
             device_link: None,
             approvals: HashMap::new(),
@@ -2978,6 +2982,7 @@ impl Core {
             let now = self.ports.clock.now_ms();
             let relaying = inner.member_relay.as_ref().is_some_and(|r| r.effective);
             inner.unreachable_since = if relaying && !reachable { inner.unreachable_since.or(Some(now)) } else { None };
+            inner.reachable = reachable;
             inner.check_member_relay(&self.ports, &mut events);
         }
         self.emit(events);
@@ -4755,6 +4760,8 @@ impl Inner {
             role,
             disclosure_seen,
             daily_cap_mb,
+            // R1: proven reachable (PM5); only meaningful while relaying.
+            reachable: effective && self.reachable,
             port_map: crate::types::PortMap { on: port_on, state, ask },
         })
     }

@@ -188,6 +188,8 @@ export interface VoiceEngineOptions {
   connectTimeoutMs?: number;
   /** The offerer's wait for a microphone that's still opening, before it builds a connection without one. Default 2 s. */
   micWaitMs?: number;
+  /** A late mic's re-offer whose send failed is retried once after this, if nothing else sent it. Default 1.5 s. */
+  reofferRetryMs?: number;
   /** G-81, off by default: use TURN credentials from the core. */
   enableTurn?: boolean;
   /** The configured relay host; TURN URLs must name exactly this host. Without it, no TURN. */
@@ -278,6 +280,8 @@ interface Peer {
   recovery: { giveUp: ReturnType<typeof setTimeout>; resend: ReturnType<typeof setInterval> | null } | null;
   /** Offerer: a late mic made the transceiver sendrecv; re-offer once the connection is verified and stable. */
   reofferOwed?: boolean;
+  /** The one-shot retry of a re-offer whose send failed (a quiet connection has no next event). */
+  reofferRetry?: ReturnType<typeof setTimeout> | null;
   /** Diagnostics: a late mic's replaceTrack failed; the error's name only. */
   micAttachError?: string;
   /** A short wait on `disconnected` before restarting: it often comes back by itself. */
@@ -446,6 +450,9 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
    */
   let micPending: Promise<unknown> | null = null;
   const micWaitMs = options.micWaitMs ?? 2_000;
+  const reofferRetryMs = options.reofferRetryMs ?? 1_500;
+  /** The latest call.state, so start() reconciles with it rather than the one it was attached with. */
+  let latestState: CallState | null = null;
   /** Offers waiting for the microphone, so reconcile() doesn't start a second one. This generation only (cleared in stop()). */
   const offering = new Set<Id>();
 
@@ -795,12 +802,28 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
    * answerer renegotiates on the same connection instead of starting over.
    * Called again when the answer lands and when the connection is verified.
    */
-  function reofferIfDue(p: Peer) {
-    if (!p.reofferOwed || p.closed || !p.offerer || !p.verified || p.pc.signalingState !== 'stable') return;
+  function reofferIfDue(p: Peer, retry = false) {
+    // A retry may find the failed send's offer still set locally (it never went out): offer again from there.
+    const st = p.pc.signalingState;
+    if (!p.reofferOwed || p.closed || !p.offerer || !p.verified || (st !== 'stable' && !(retry && st === 'have-local-offer'))) return;
     p.reofferOwed = false;
+    clearReofferRetry(p);
     void sendDescription(p, 'offer').catch(() => {
-      if (!p.closed) p.reofferOwed = true; // TL S2: retried on the next answer or verification
+      if (p.closed) return;
+      p.reofferOwed = true; // TL S2: also sent on the next answer or verification
+      // A quiet, stable connection may have no next event: retry once.
+      if (!retry) {
+        p.reofferRetry = setTimeout(() => {
+          p.reofferRetry = null;
+          reofferIfDue(p, true);
+        }, reofferRetryMs);
+      }
     });
+  }
+
+  function clearReofferRetry(p: Peer) {
+    if (p.reofferRetry) clearTimeout(p.reofferRetry);
+    p.reofferRetry = null;
   }
 
     function micTrack(): MediaStreamTrack | null {
@@ -1033,6 +1056,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     peer.closed = true;
     if (peer.watchdog) clearTimeout(peer.watchdog);
     peer.watchdog = null;
+    clearReofferRetry(peer);
     endRecovery(peer);
     clearGrace(peer);
     peer.state = 'failed';
@@ -1314,6 +1338,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
 
   function onState(state: CallState) {
     if (!active || !me) return;
+    latestState = state;
     if (!state.participants.length || (channelId && state.channelId !== channelId)) {
       // Left, or the core moved me to another call: the mesh is over.
       if (!state.participants.length) stop();
@@ -1540,6 +1565,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     active = true;
     const gen = ++generation;
     me = myId;
+    latestState = state;
     channelId = state.channelId;
     micState = 'connecting';
     speaking = {};
@@ -1568,7 +1594,8 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     await turnReady;
     if (gen !== generation) return;
     timer = setInterval(pollSpeaking, SPEAKING_POLL_MS);
-    reconcile(state);
+    // The call may have changed while the mic opened (someone left): the latest state.
+    reconcile(latestState ?? state);
   }
 
   function stop() {

@@ -1043,10 +1043,107 @@ describe('voice engine', () => {
     ey.dispose();
   });
 
+  /** A connected pair where A joined without a mic; A's next offer sends fail (`failOffers` of them, or all). */
+  async function quietPairWithoutMic(failOffers: number) {
+    vi.useFakeTimers();
+    const xo: { micError?: string } = { micError: 'NotAllowedError' };
+    const p = pair([A, B], {}, xo);
+    await p.ex.attach(p.cx.state(), A);
+    await p.ey.attach(p.cy.state(), B);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(p.hx.pcs[0]!.connectionState).toBe('connected');
+    const send = p.cx.sendSignal.bind(p.cx);
+    const tried = { offers: 0 };
+    p.cx.sendSignal = async (to, kind, payload) => {
+      if (kind === 'offer') {
+        tried.offers++;
+        if (failOffers-- > 0) throw new Error('core busy');
+      }
+      return send(to, kind, payload);
+    };
+    delete xo.micError;
+    await p.ex.setInputDevice('mic1');
+    await vi.advanceTimersByTimeAsync(10);
+    return { ...p, tried };
+  }
+
+  it('late mic: a failed re-offer on a quiet connection is retried once by a timer', async () => {
+    const { hx, cx, ex, ey, tried } = await quietPairWithoutMic(1);
+    expect(tried.offers).toBe(1);
+    expect(offers(cx)).toHaveLength(1); // only the join's offer went out
+    await vi.advanceTimersByTimeAsync(1_400);
+    expect(tried.offers).toBe(1); // not yet
+    await vi.advanceTimersByTimeAsync(200);
+    expect(tried.offers).toBe(2);
+    expect(offers(cx)).toHaveLength(2);
+    expect(offers(cx)[1]!.payload).toContain('a=sendrecv');
+    await vi.advanceTimersByTimeAsync(50);
+    expect(hx.pcs).toHaveLength(1);
+    expect(hx.pcs[0]!.signalingState).toBe('stable');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(tried.offers).toBe(2); // nothing more once it went out
+    ex.dispose();
+    ey.dispose();
+  });
+
+  it('late mic: the retry timer is one-shot; a second failure waits for the next event', async () => {
+    const { ex, ey, tried } = await quietPairWithoutMic(Infinity);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(tried.offers).toBe(2); // the send, then one retry
+    ex.dispose();
+    ey.dispose();
+  });
+
+  it('late mic: leaving clears the pending retry', async () => {
+    const { ex, ey, tried } = await quietPairWithoutMic(1);
+    ey.dispose();
+    ex.detach();
+    expect(vi.getTimerCount()).toBe(0); // the retry timer too: nothing left behind
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(tried.offers).toBe(1);
+    ex.dispose();
+  });
+
+  it('late mic: a re-offer send that fails after leaving schedules no retry', async () => {
+    vi.useFakeTimers();
+    const xo: { micError?: string } = { micError: 'NotAllowedError' };
+    const { hx, cx, cy, ex, ey } = pair([A, B], {}, xo);
+    await ex.attach(cx.state(), A);
+    await ey.attach(cy.state(), B);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(hx.pcs[0]!.connectionState).toBe('connected');
+    let fail: (e: Error) => void = () => {};
+    cx.sendSignal = (_to, kind) =>
+      kind === 'offer' ? new Promise((_r, rej) => (fail = rej)) : Promise.resolve(null);
+    delete xo.micError;
+    await ex.setInputDevice('mic1');
+    await vi.advanceTimersByTimeAsync(10);
+    ey.dispose();
+    ex.detach();
+    fail(new Error('core gone')); // the in-flight re-offer fails only now
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+    ex.dispose();
+  });
+
+  it('late mic: a member who left while my mic opened gets no offer when start() finishes', async () => {
+    const { hx, cx, cy, ex, ey } = await lateMicPair({ micDelayMs: 500 });
+    await ey.attach(cy.state(), B);
+    const joining = ex.attach(cx.state(), A);
+    await flush();
+    cx.emitState({ ...cx.state(), participants: cx.state().participants.filter((x) => x.identity !== B) }); // B left
+    await joining;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(hx.pcs).toHaveLength(0);
+    expect(cx.sent).toEqual([]);
+    ex.dispose();
+    ey.dispose();
+  });
+
   it('late mic (TL S2): a re-offer whose send failed stays owed and goes out after the next answer', async () => {
     vi.useFakeTimers();
     const xo: { micError?: string } = { micError: 'NotAllowedError' };
-    const { hx, hy, cx, cy, ex, ey } = pair([A, B], {}, xo);
+    const { hx, hy, cx, cy, ex, ey } = pair([A, B], { reofferRetryMs: 60_000 }, xo); // the event path, not the timer
     await ex.attach(cx.state(), A);
     await ey.attach(cy.state(), B);
     await vi.advanceTimersByTimeAsync(50);

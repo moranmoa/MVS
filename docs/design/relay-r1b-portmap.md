@@ -75,3 +75,15 @@ In sync, the mapping exists only while `apply_member_relay` would serve, ignorin
 1. Is the order (PCP, NAT-PMP, then UPnP in R1b-2) fine, given that UPnP is what most routers support?
 2. For Windows gateway discovery: an extra `windows-sys` feature (`Win32_NetworkManagement_IpHelper`), or a different route?
 3. Is IPv4 only acceptable for R1b? PCP can map IPv6 pinholes later.
+
+## Decided in review (TL and SL on #646), and as built in R1b-1
+- **Protocol order:** PCP, then NAT-PMP, within about 2 s together (`portmap::BUDGET`), then UPnP (R1b-2). Which protocol a gateway answered is remembered. R1b-1 and R1b-2 ship in the same release. R1b-3 (the api) waits for R1b-2.
+- **Windows gateway:** `GetBestRoute` (IPv4, a route lookup only), which needs two `windows-sys` features: `Win32_NetworkManagement_IpHelper` and `Win32_Networking_WinSock`. `GetBestRoute2` would need a third (Ndis).
+  - No subprocess and no new crate.
+  - A gateway that isn't a private or link-local address is never used (PM6).
+- **SL A1:** we send only to the gateway on port 5351. The socket is bound to our LAN address and connected to the gateway, so the system drops answers from any other source, and it's closed after each exchange.
+- **SL A2:** a granted lease is capped at 3600 s. For a map, a lease of 0 or more than a day is a refusal (`portmap::lease_ok`).
+- **SL A3 and TL:** with fewer than 2 members observing us, the external address is **unverified**. It's never offered or hinted, and only R1's dial-back can prove it (PM5). With 2 or more observers, a different external address means double NAT: no mapping (PM2).
+- **Pause:** battery and metered pause relaying, which makes the core's `effective` false. The api then turns relaying off in the node, and the mapping is deleted (PM4). The api-level test comes with R1b-3, where the api drives `set_port_map`.
+- **IPv6** (PCP pinholes) goes on the board, with its own review.
+- **Shutdown:** the delete is best effort. The 1 h lease bounds a mapping left behind, and the next start's request for the same internal port takes it over.

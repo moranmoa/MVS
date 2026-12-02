@@ -10,7 +10,7 @@ New sections must not contain a `---` line: the release scripts still read
 it as the old Hebrew/English split.
 Never put the relay domain or any IP address here.
 
-## [0.6.0] - TBD
+## [0.6.0] - 2026-12-02
 
 ### New
 - **Required updates:** when an update is required, MVS keeps showing what's on your computer but switches to read-only. A banner you can't dismiss explains why, with Update and Try again buttons. Until you update, nothing is sent and nothing connects. Anything you were typing stays on screen, so you can copy it. A call in progress ends at once.
@@ -18,7 +18,8 @@ Never put the relay domain or any IP address here.
 - **Update notice for servers:** if others in a server are on a newer version of MVS, the server tells you to update so you can keep getting and sending messages there.
 - **Server icon and description:** server owners can give a server an icon and a short description.
 - **Changing a server's age limit:** server owners can change the age limit after creating the server. Raising it removes members below the new age, after a confirmation that says how many, and each removed member sees why. Lowering it removes nobody. All of the server's General settings now save with one Save button.
-- **Member relays:** a member with an open connection can help others in a server reach each other. It starts only after you've seen what it means, and you can turn it off. At home, this needs an open port. TBD: remove this line if #565 (R1) doesn't merge before release.
+- **Member relays:** a member whose computer can be reached from the internet can help others in a server reach each other. MVS checks that your computer can be reached before it relays for anyone. It starts only after you've seen what it means, and you can turn it off. Relaying pauses on battery or a metered connection, and shows as paused. It's not available under 18 or in "relay only" mode.
+- **Opening a port on your router:** if your computer can't be reached, MVS can ask your router to open one port. It's off until you turn it on, and MVS asks you once at most. Your home IP is then visible to the members you relay for. It's not available under 18, in "relay only" mode or with relaying off, and no port is open while relaying is paused.
 
 ### Fixed
 - On the same network, a member's very first message could fail to reach the others. Fixed.
@@ -26,7 +27,7 @@ Never put the relay domain or any IP address here.
 - Someone who joined a call could sometimes not be heard by the others. Fixed.
 - On a slow start, MVS could show the lock screen even with no app lock set. Fixed.
 - In "relay only" mode, MVS no longer opens a port on the local network.
-- Member relaying now shows as paused on battery or a metered connection, instead of looking switched off.
+- Updated the encryption library that secures connections (snow 0.9.7) to fix a published security advisory (RUSTSEC-2026-0626).
 
 ### Known
 - Calls across the internet without a server are built but still switched off while they're tested. Calls work between people on the same network.

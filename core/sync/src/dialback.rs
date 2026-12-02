@@ -107,7 +107,7 @@ fn global(ip: IpAddr) -> bool {
 }
 
 /// The IP and (transport, port) of a direct address.
-fn split(addr: &Multiaddr) -> Option<(IpAddr, (u8, u16))> {
+pub(crate) fn split(addr: &Multiaddr) -> Option<(IpAddr, (u8, u16))> {
     let mut parts = addr.iter();
     let ip = match parts.next()? {
         Protocol::Ip4(ip) => IpAddr::V4(ip),

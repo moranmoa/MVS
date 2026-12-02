@@ -5535,7 +5535,26 @@ impl Task {
             .map(|(peer, _)| *peer)
             .collect();
         for peer in expired {
-            debug!(%peer, "dial-back answer dropped: its probe never settled");
+            // Why it didn't settle (debug only; no address: the ports and
+            // timings say enough).
+            let asked = self.dialback_asked;
+            let answer_port = self.pending_reached.get(&peer).and_then(|(a, _)| crate::dialback::split(a)).map(|(_, t)| t);
+            let probe = self.recent_inbound.get(&peer).map(|(at, local, conn)| {
+                (
+                    asked.map(|a| *at >= a),
+                    at.elapsed(),
+                    crate::dialback::split(local).map(|(_, t)| t),
+                    self.punched.contains(conn),
+                )
+            });
+            debug!(
+                %peer,
+                waiting = self.dialback_waiting.contains_key(&peer),
+                punch_event = ?self.punch_events.get(&peer).map(|t| t.elapsed()),
+                ?answer_port,
+                ?probe,
+                "dial-back answer dropped: its probe never settled"
+            );
             self.pending_reached.remove(&peer);
             self.dialback_waiting.remove(&peer);
         }

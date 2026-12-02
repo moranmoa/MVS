@@ -5590,6 +5590,11 @@ impl Task {
             // One ask per helper at a time, so its one answer ends its wait
             // (a second ask's "declined" must not overtake the first's).
             .filter(|peer| !self.dialback_waiting.contains_key(peer))
+            // A punch event with it in the last 30 s would make its answer
+            // refused anyway (TL on #565), and the helper's per-asker cap
+            // would then decline a re-ask for 10 min (CI on #565: a failed
+            // punch just before the ask). Ask it once the window has passed.
+            .filter(|peer| self.punch_events.get(peer).is_none_or(|at| at.elapsed() > Duration::from_secs(30)))
             .collect();
         helpers.sort();
         helpers.dedup();

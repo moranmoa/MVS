@@ -227,6 +227,24 @@ pub trait Network: Send + Sync {
         let _ = (on, daily_cap_mb, role);
     }
 
+    /// R1b: ask the home router for our port (UPnP, NAT-PMP, PCP) while
+    /// relaying, or remove it. The core decides: the person's opt-in and
+    /// `MemberRelay.effective` (PM1). On each change.
+    fn set_port_map(&self, on: bool) {
+        let _ = on;
+    }
+
+    /// R1b: the mapping's state, for the sync round (never under a command:
+    /// it may ask the network task). No addresses (PM11).
+    fn port_map_state(&self) -> crate::types::PortMapStatus {
+        crate::types::PortMapStatus::Off
+    }
+
+    /// R1: whether a member's dial-back has confirmed us reachable now.
+    fn relay_reachable(&self) -> bool {
+        false
+    }
+
     /// Restore servers, phase A (#291): hands my sealed backup to the
     /// holders (dev-sync's `/mvs/backup/1` stores and the relay mailbox, when
     /// they exist). Best effort; the next sync round writes again.

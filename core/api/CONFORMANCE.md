@@ -458,6 +458,20 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - `setMemberRelay(setting)` returns `MemberRelay`. A setting other than those three is `bad-request`.
   - `setMemberRelayCap(mb: number)` returns `MemberRelay`. Values from 256 to 51200 are accepted; anything else is `bad-request`.
   - `markMemberRelayDisclosureSeen()` returns `null`.
+  - R1b, router port mapping (UPnP IGD, NAT-PMP, PCP; UX spec §3, the SL's PM1–PM11): `MemberRelay.portMap: { on: boolean, state, ask: boolean }`.
+    - `on` is the person's choice. It's off by default, and the core never turns it on (PM1).
+    - `state` is one of these, and never carries an address (PM11):
+      - `{ kind: 'off' }`;
+      - `{ kind: 'asking' }`;
+      - `{ kind: 'on', port: number }`, where `port` is the external port, the one technical detail shown;
+      - `{ kind: 'refused' }`;
+      - `{ kind: 'not-possible' }` (double NAT or CGNAT, PM2);
+      - `{ kind: 'unavailable' }` (no router that answers).
+    - The router is asked only while `on` and `effective` are both true, so never for a minor, relay-only, metered, on battery or under the global off switch. Anything else shows `off`, and the mapping is removed at once (PM4).
+    - `on` isn't proof of reachability; R1's dial-back still decides (PM5).
+    - The state is read once per sync round. A change is a `memberRelay.changed`.
+    - `ask` is the one-time question. It's true while no choice has been made and relaying is effective, and either the setting is `'on'` (the upgrade prompt) or, under `'auto'`, R1 hasn't found this computer reachable for 5 minutes. Any `setPortMap` answers it.
+  - `setPortMap(on: boolean)` returns `MemberRelay`. The page sends it from the switch, whose hint is the consent text, or from the one-time ask. It's stored in the core database. A non-boolean or an extra field is `bad-request`.
   - `setMetered(metered: boolean)` returns `null` (slice 3a). The desktop shell sends it, never the page: it is not in the renderer's allow-list or `CoreCommands`. Kept in memory only; the shell sets it whenever a core comes up, then on every change (it checks at start, every 60 s and when the network changes, and any error counts as not metered). A non-boolean or an extra field is `bad-request`.
   - Event `memberRelay.changed`, with a `MemberRelay` payload. It fires once whenever any field differs from the last value announced, and never otherwise. That covers:
     - a role read from the log (promote, demote, ownership);

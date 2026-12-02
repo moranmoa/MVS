@@ -566,6 +566,28 @@ impl Network for SyncNetwork {
         }
     }
 
+    fn set_port_map(&self, on: bool) {
+        if let Err(e) = self.node.set_port_map(on) {
+            tracing::warn!(%e, "port mapping setting not applied");
+        }
+    }
+
+    fn port_map_state(&self) -> crate::types::PortMapStatus {
+        use crate::types::PortMapStatus as S;
+        match self.runtime.block_on(self.node.port_map_state()) {
+            Ok(sync::PortMapState::Off) | Err(_) => S::Off,
+            Ok(sync::PortMapState::Asking) => S::Asking,
+            Ok(sync::PortMapState::On { port }) => S::On { port },
+            Ok(sync::PortMapState::Refused) => S::Refused,
+            Ok(sync::PortMapState::NotPossible) => S::NotPossible,
+            Ok(sync::PortMapState::Unavailable) => S::Unavailable,
+        }
+    }
+
+    fn relay_reachable(&self) -> bool {
+        matches!(self.runtime.block_on(self.node.relay_reachable()), Ok(Some(_)))
+    }
+
     /// The server must have been opened (`open_server`): logs are never
     /// opened by their plain names, which anyone could ask for (GAP-4).
     fn publish(&self, record: &Record) {

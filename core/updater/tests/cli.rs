@@ -139,6 +139,63 @@ fn global_flags_sign_and_verify_only_as_flags() {
 }
 
 #[test]
+fn relay_list_sign_and_verify_with_its_own_key() {
+    // A throwaway relay-list key, made and deleted inside this test.
+    let dir = TempDir::new("relays");
+    ok(&["keygen", "--out", dir.0.to_str().unwrap(), "--name", "relay-list"]);
+    let relays = dir.path("relays.json");
+    let peer = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";
+    fs::write(&relays, format!(r#"[{{"peer":"{peer}","addrs":["/dns4/relay.example.org/tcp/4001"]}}]"#)).unwrap();
+
+    // check-relays needs no key and writes nothing.
+    assert!(ok(&["check-relays", "--relays", &relays]).contains("1 relay(s)"));
+    let list = dir.path("relays-signed.json");
+    ok(&["sign-relays", "--key", &dir.path("relay-list.key"), "--relays", &relays, "--days", "30", "--out", &list]);
+    let pubkey = dir.path("relay-list.pub");
+    let out = ok(&["verify-relays", "--list", &list, "--pub", &pubkey]);
+    assert!(out.contains("relay list ok") && out.contains(peer), "{out}");
+    // The key also works pasted as hex.
+    let hex = fs::read_to_string(&pubkey).unwrap();
+    ok(&["verify-relays", "--list", &list, "--pub", hex.trim()]);
+    // Expired after 30 days.
+    let later = (now() + 31 * 86_400).to_string();
+    fails(&["verify-relays", "--list", &list, "--pub", &pubkey, "--now", &later]);
+    // Never overwrites a signed list.
+    let before = fs::read(&list).unwrap();
+    fails(&["sign-relays", "--key", &dir.path("relay-list.key"), "--relays", &relays, "--out", &list]);
+    assert_eq!(fs::read(&list).unwrap(), before);
+
+    // Not a manifest or flags, and not valid under another key (an update root key, say).
+    ok(&["keygen", "--out", dir.0.to_str().unwrap()]);
+    let root = dir.path("root.json");
+    ok(&["make-root", "--threshold", "1", "--pub", &dir.path("root.pub"), "--out", &root]);
+    fails(&["verify", "--manifest", &list, "--root", &root]);
+    fails(&["verify-flags", "--flags", &list, "--root", &root]);
+    fails(&["verify-relays", "--list", &list, "--pub", &dir.path("root.pub")]);
+
+    // Bad input is refused before signing; more than 90 days too.
+    fs::write(&relays, r#"[{"peer":"x y","addrs":["relay.example.org:4001"]}]"#).unwrap();
+    fails(&["check-relays", "--relays", &relays]);
+    fs::write(&relays, format!(r#"[{{"peer":"{peer}","addrs":["/dns4/relay.example.org/tcp/4001"]}}]"#)).unwrap();
+    fails(&["check-relays", "--relays", &relays, "--days", "91"]);
+
+    // A key kept inside a git checkout is refused.
+    let repo = dir.0.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::copy(dir.0.join("relay-list.key"), repo.join("relay-list.key")).unwrap();
+    let err = fails(&[
+        "sign-relays",
+        "--key",
+        repo.join("relay-list.key").to_str().unwrap(),
+        "--relays",
+        &relays,
+        "--out",
+        &dir.path("other.json"),
+    ]);
+    assert!(err.contains("git checkout"), "{err}");
+}
+
+#[test]
 fn keygen_refuses_git_checkouts_and_overwrites() {
     let dir = TempDir::new("keygen");
     let repo = dir.0.join("repo");

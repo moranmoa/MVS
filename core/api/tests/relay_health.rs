@@ -149,10 +149,13 @@ fn a_kicked_relay_does_not_count() {
     world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
     owner.core.sync_now().unwrap();
     assert_eq!(owner.core.relay_health(&server.id).unwrap().unwrap().colour, RelayColour::Good);
+    // SL on #667: sync may keep data on exactly the staff servers' members.
+    assert_eq!(world.network.relay_scope(), six.iter().copied().collect::<BTreeSet<_>>());
     owner.core.kick_member(&server.id, &hex::encode(six[0].as_bytes())).unwrap();
     advance(&world, TICK_MS);
     owner.core.sync_now().unwrap();
     let health = owner.core.relay_health(&server.id).unwrap().unwrap();
     assert_eq!(serde_json::to_value(health).unwrap()["countBucket"], 5);
     assert_eq!(health.colour, RelayColour::Fair);
+    assert!(!world.network.relay_scope().contains(&six[0]), "the kicked member leaves the scope");
 }

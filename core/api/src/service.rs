@@ -4355,14 +4355,27 @@ impl Inner {
         let tick = crate::relay_health::tick_of(ports.clock.now_ms());
         let due = self.relay_tick != Some(tick);
         let presence = if due { ports.network.relay_presence() } else { None };
+        // SL on #667: sync keeps presence data only on the members of the
+        // servers where I'm staff; empty means nothing at all.
+        let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
         for server in self.db.servers()? {
             if self.db.closed_at(server)?.is_some() {
+                // A closed server shows no chip.
+                self.relay_health.remove(&server);
+                self.relay_staff.remove(&server);
                 continue;
             }
             self.load(server)?;
             let view = self.view(server)?;
             let staff = view.state.role(me) >= authority::Role::Admin;
+            if staff {
+                scope.extend(view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)));
+            }
             let before = self.relay_health.get(&server).copied();
+            // A snapshot is taken for every server, also where I'm not staff:
+            // if I become staff between ticks I see that last tick's value
+            // at once, never a fresh computation (SL), and none leaves the
+            // core while I'm not.
             if due {
                 match &presence {
                     Some(p) => {
@@ -4389,6 +4402,7 @@ impl Inner {
         }
         if due {
             self.relay_tick = Some(tick);
+            ports.network.set_relay_presence_scope(&scope);
         }
         Ok(())
     }

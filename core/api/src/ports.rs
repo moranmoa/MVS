@@ -198,6 +198,16 @@ pub trait Network: Send + Sync {
         None
     }
 
+    /// Relay health (Security Lead on #667): who sync may keep presence data
+    /// about: the union of the members of the servers where I'm the owner
+    /// or an admin, set on every tick. Sync collects and keeps nothing for
+    /// anyone else, drops what it holds for those who leave the scope, and
+    /// an empty scope means collect and keep nothing. Sign-out and a purged
+    /// server shrink it (sync also deletes its log on sign-out).
+    fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
+        let _ = members;
+    }
+
     /// GAP-4: sync `server` members-only, with its secret, and these
     /// channels (the ones authority knows). Called at load and whenever
     /// the channels change; opening again is harmless.
@@ -400,6 +410,8 @@ pub struct LoopbackNetwork {
     unknown: Mutex<Vec<records::UnknownRecord>>,
     /// Relay health: what `relay_presence` answers (tests).
     relay_presence: Mutex<Option<RelayPresence>>,
+    /// Relay health: the last scope the core set (tests).
+    relay_scope: Mutex<BTreeSet<PublicKey>>,
 }
 
 impl LoopbackNetwork {
@@ -416,6 +428,11 @@ impl LoopbackNetwork {
     pub fn held_by(&self, member: &PublicKey) -> Vec<[u8; 32]> {
         let buddies = self.buddies.lock().expect("not poisoned");
         buddies.get(member.as_bytes()).map(|held| held.keys().copied().collect()).unwrap_or_default()
+    }
+
+    /// Tests: the scope the core last set for relay presence.
+    pub fn relay_scope(&self) -> BTreeSet<PublicKey> {
+        self.relay_scope.lock().expect("not poisoned").clone()
     }
 
     /// Tests: what `relay_presence` answers from now on.
@@ -443,6 +460,10 @@ impl Network for LoopbackNetwork {
 
     fn relay_presence(&self) -> Option<RelayPresence> {
         self.relay_presence.lock().expect("not poisoned").clone()
+    }
+
+    fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
+        *self.relay_scope.lock().expect("not poisoned") = members.clone();
     }
 
     fn publish(&self, record: &Record) {

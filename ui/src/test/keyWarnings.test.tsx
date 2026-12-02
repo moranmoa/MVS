@@ -39,3 +39,20 @@ describe('no React key warnings from rich-text tags', () => {
     expect(keyWarnings()).toEqual([]);
   });
 });
+
+describe('no React key warnings while editing (the edit hint, two <kbd>)', () => {
+  it('↑ in an empty composer opens my last message with "Enter to save · Esc to cancel"', async () => {
+    await setup();
+    const box = screen.getByRole('textbox', { name: /^Message / }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: 'hello from me' } });
+    await act(async () => {
+      fireEvent.keyDown(box, { key: 'Enter' });
+    });
+    await act(async () => {
+      fireEvent.keyDown(box, { key: 'ArrowUp' });
+    });
+    expect(screen.getByText('Editing message')).toBeTruthy();
+    expect(document.querySelectorAll('kbd').length).toBeGreaterThanOrEqual(2);
+    expect(keyWarnings()).toEqual([]);
+  });
+});

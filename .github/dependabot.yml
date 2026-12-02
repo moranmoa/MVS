@@ -23,8 +23,29 @@ updates:
         versions: [">=5"]
       - dependency-name: argon2
         versions: [">=0.6"]
+      # Triage 2026-12-02 (closed #133, #396, #227, #137): the libp2p 0.56
+      # stack (libp2p-identity, -noise via snow, -kad, -gossipsub) and
+      # ed25519-dalek 2 still use the digest 0.10 family. These majors would
+      # build a second copy next to them, with no advisory asking for it.
+      # Bump them together when libp2p moves (hkdf 0.13 needs sha2 0.11).
+      - dependency-name: hkdf
+        versions: [">=0.13"]
+      - dependency-name: sha2
+        versions: [">=0.11"]
+      - dependency-name: chacha20poly1305
+        versions: [">=0.11"]
+      # A groupkeys dev-dependency (seeded test RNG); 0.10 would be a third
+      # copy (rand 0.8 -> 0.3, rand 0.9 -> 0.9). Goes with the rand stack.
+      - dependency-name: rand_chacha
+        versions: [">=0.10"]
   - package-ecosystem: npm
     directory: /ui
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # CI and our scripts run on Node 22 (ci.yml, release.yml): types for a
+      # newer Node would let APIs that Node 22 lacks through unnoticed
+      # (closed #43). Raise together with the node-version.
+      - dependency-name: "@types/node"
+        versions: [">=23"]

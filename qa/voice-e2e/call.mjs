@@ -1158,9 +1158,21 @@ try {
     put('abort', { error: e?.message ?? String(e) });
   }
 } finally {
-  await page.screenshot({ path: join(RV, `${ROLE}-final.png`) }).catch(() => {});
+  // Teardown is bounded: after V5.5 the renderer may be dead (the screenshot
+  // never answers) and Electron's close can stall in Docker, which used to
+  // leave the run idle until the 8-minute watchdog. Not a check: just log it.
+  const bounded = (what, p, ms) =>
+    Promise.race([p.then(() => true, () => true), sleep(ms).then(() => false)]).then((done) => {
+      if (!done) log(`teardown: ${what} did not finish in ${ms / 1000} s, moving on`);
+      return done;
+    });
+  await bounded('final screenshot', page.screenshot({ path: join(RV, `${ROLE}-final.png`), timeout: 10_000 }), 12_000);
   await sleep(2000);
-  await app.close().catch(() => {});
+  if (!(await bounded('app.close', app.close(), 15_000))) {
+    try {
+      app.process().kill('SIGKILL');
+    } catch {}
+  }
   if (process.env.CHECK_LOG) checkFileLog();
   writeFileSync(join(RV, `results-${ROLE}.json`), JSON.stringify(results, null, 2));
   writeFileSync(join(RV, `main-${ROLE}.log`), mainOut);

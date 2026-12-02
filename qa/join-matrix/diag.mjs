@@ -171,6 +171,11 @@ try {
   result(problems.length === 0, 'the diagnostics file has only the fixed shape and vocabulary, and nothing identifying', problems.join('; '));
   const net = JSON.parse(text).network;
   console.log(`INFO ${ROLE}: network block ${JSON.stringify(net)}`);
+  // NC-1 (#658): the joiner's own join is counted, so B's join total is never "0".
+  if (ROLE === 'b') {
+    const jt = net?.connections?.join?.total;
+    result(jt !== undefined && jt !== '0', 'the joiner counts its own join (connections.join.total is not "0", NC-1 #658)', `total ${jt}`);
+  }
   put('done', { failed });
   await take('done').catch(() => {});
 } catch (e) {

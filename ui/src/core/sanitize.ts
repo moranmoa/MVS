@@ -660,19 +660,24 @@ export function cleanMemberRelay(r: unknown): MemberRelay | null {
   return { setting, effective, ...(why ? { reason: why } : {}), role, disclosureSeen, dailyCapMb, reachable: effective && reachable === true, ...(portMap ? { portMap } : {}) };
 }
 
-/** R1b: { on, state, ask }, exact; the state's kind from the list, a port only with 'on' (1–65535). Never an address. */
+/**
+ * R1b: { on, state, ask }. Unknown fields are ignored (only the known ones are read and copied),
+ * so a newer core's additions can't hide the switch (as #650); unknown values of known fields drop it.
+ * The state's kind is from the list; 'on' needs its port (1–65535); refused/unavailable may carry the
+ * listen port (#657), kept only when it's 1–65535. Nothing else is copied, so never an address.
+ */
 export function cleanPortMap(p: unknown): PortMap | null {
-  if (!p || typeof p !== 'object' || !onlyKeys(p, ['on', 'state', 'ask'])) return null;
+  if (!p || typeof p !== 'object') return null;
   const { on, state, ask } = p as Record<string, unknown>;
   if (typeof on !== 'boolean' || typeof ask !== 'boolean' || !state || typeof state !== 'object') return null;
   const st = state as Record<string, unknown>;
-  if (st.kind === 'on') {
-    if (!onlyKeys(st, ['kind', 'port']) || typeof st.port !== 'number' || !Number.isInteger(st.port) || st.port < 1 || st.port > 65535) return null;
-    return { on, state: { kind: 'on', port: st.port }, ask };
-  }
+  const port = typeof st.port === 'number' && Number.isInteger(st.port) && st.port >= 1 && st.port <= 65535 ? st.port : undefined;
+  if (st.kind === 'on') return port === undefined ? null : { on, state: { kind: 'on', port }, ask };
   const KINDS = ['off', 'asking', 'refused', 'not-possible', 'unavailable'] as const;
   const kind = KINDS.find((k) => k === st.kind);
-  if (!kind || !onlyKeys(st, ['kind'])) return null;
+  if (!kind) return null;
+  // A port that isn't a real one is ignored: the line without it still helps.
+  if ((kind === 'refused' || kind === 'unavailable') && port !== undefined) return { on, state: { kind, port }, ask };
   return { on, state: { kind }, ask };
 }
 

@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
 import type { Settings } from '../app/settings';
 import { MockCore, type MockOptions } from '../core/mock';
-import { cleanMemberRelay } from '../core/sanitize';
+import { cleanMemberRelay, cleanPortMap } from '../core/sanitize';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
@@ -238,13 +238,46 @@ describe('R1b: open a port on my router (relay-in-app §3)', () => {
   });
 
   it.each([
-    ['refused', "Your router didn't allow it. You can open a port in your router's settings."],
+    ['refused', "Your router didn't allow it. You can open port 4100 in your router's settings."],
+    ['unavailable', "Your router doesn't answer port requests. You can open port 4100 in your router's settings."],
     ['not-possible', "Not possible on this connection: your internet provider doesn't allow incoming connections."],
     ['asking', 'Asking your router…'],
   ] as const)('the router said %s: the status line says so', async (state, text) => {
     await setup({ portMapState: state, portMapOn: true });
     await openPrivacy();
     expect(document.getElementById('port-map-status')?.textContent).toBe(text);
+  });
+
+  it.each([
+    ['refused', "Your router didn't allow it. You can open a port in your router's settings."],
+    ['unavailable', "Your router doesn't answer port requests. You can open a port in your router's settings."],
+  ] as const)('%s without a listen port (#657, not listening): the line without the port', async (state, text) => {
+    await setup({ portMapState: state, portMapOn: true, noListenPort: true });
+    await openPrivacy();
+    expect(document.getElementById('port-map-status')?.textContent).toBe(text);
+  });
+
+  it('the sanitizer reads the listen port on refused/unavailable only when it is 1–65535 (#657)', () => {
+    const pm = (state: unknown) => cleanPortMap({ on: true, state, ask: false })?.state;
+    expect(pm({ kind: 'refused', port: 4100 })).toEqual({ kind: 'refused', port: 4100 });
+    expect(pm({ kind: 'unavailable', port: 65535 })).toEqual({ kind: 'unavailable', port: 65535 });
+    expect(pm({ kind: 'refused' })).toEqual({ kind: 'refused' });
+    for (const port of [0, 65536, 41.5, -1, '4100', null]) expect(pm({ kind: 'unavailable', port })).toEqual({ kind: 'unavailable' });
+    // Unknown fields are ignored, never copied (so never an address); no port on the other kinds.
+    expect(pm({ kind: 'refused', port: 4001, extra: 1 })).toEqual({ kind: 'refused', port: 4001 });
+    expect(pm({ kind: 'unavailable', addr: '1.2.3.4' })).toEqual({ kind: 'unavailable' });
+    expect(pm({ kind: 'not-possible', port: 4100 })).toEqual({ kind: 'not-possible' });
+    // Unknown values of known fields still drop it.
+    expect(pm({ kind: 'on', port: 0 })).toBeUndefined();
+    expect(pm({ kind: 'on-fire' })).toBeUndefined();
+  });
+
+  it('a newer core: unknown portMap fields are ignored, the switch stays (as #650 at the top level)', () => {
+    const pm = cleanPortMap({ on: true, state: { kind: 'refused', port: 4001, extra: 1 }, ask: false, somethingNew: { x: 1 } });
+    expect(pm).toEqual({ on: true, state: { kind: 'refused', port: 4001 }, ask: false });
+    const r = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048, portMap: { on: true, state: { kind: 'unavailable', extra: 1 }, ask: false, next: 2 } };
+    expect(cleanMemberRelay(r)?.portMap).toEqual({ on: true, state: { kind: 'unavailable' }, ask: false });
+    expect(cleanPortMap({ on: 'yes', state: { kind: 'off' }, ask: false })).toBeNull();
   });
 
   it('minor: shown, off and disabled; paused (battery): the choice stays, no status (nothing mapped)', async () => {
@@ -327,12 +360,12 @@ describe('R1b: open a port on my router (relay-in-app §3)', () => {
     expect(screen.queryByRole('dialog', { name: 'Open a port on your router?' })).toBeNull();
   });
 
-  it('the sanitizer: a mistyped port map is dropped on its own; an address-like field drops it too', () => {
+  it('the sanitizer: a mistyped port map is dropped on its own; an address-like field is ignored, never copied (PM11)', () => {
     const base = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 };
     expect(cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 4100 }, ask: false } })?.portMap?.state).toEqual({ kind: 'on', port: 4100 });
     const odd = cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 4100, ip: '1.2.3.4' }, ask: false } });
-    expect(odd).not.toBeNull();
-    expect(odd?.portMap).toBeUndefined();
+    expect(odd?.portMap).toEqual({ on: true, state: { kind: 'on', port: 4100 }, ask: false });
+    expect(JSON.stringify(odd)).not.toContain('1.2.3.4');
     expect(cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 70000 }, ask: false } })?.portMap).toBeUndefined();
     expect(cleanMemberRelay({ ...base, portMap: { on: 'yes', state: { kind: 'off' }, ask: false } })?.portMap).toBeUndefined();
   });

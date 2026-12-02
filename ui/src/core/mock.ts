@@ -109,6 +109,8 @@ export interface MockOptions {
   memberRelayReason?: 'minor' | 'metered' | 'on-battery' | 'global-off';
   /** R1b: what the router does once the port map is on (default: open, port 4100). */
   portMapState?: 'asking' | 'on' | 'refused' | 'not-possible' | 'unavailable';
+  /** R1b (#657): refused/unavailable without the listen port (the node isn't listening). */
+  noListenPort?: boolean;
   /** R1: this computer isn't proven reachable yet (the "checking…" line). */
   unreachable?: boolean;
   /** R1b: the port map starts on (as if chosen earlier). */
@@ -2060,7 +2062,8 @@ export class MockCore implements CoreApi {
   private portMap(effective: boolean): PortMap {
     const on = this.portMapChoice ?? !!this.options.portMapOn;
     const kind = this.options.portMapState ?? 'on';
-    const state: PortMapState = !(on && effective) ? { kind: 'off' } : kind === 'on' ? { kind: 'on', port: 4100 } : { kind };
+    const state: PortMapState = !(on && effective) ? { kind: 'off' } : kind === 'on' ? { kind: 'on', port: 4100 }
+      : (kind === 'refused' || kind === 'unavailable') && !this.options.noListenPort ? { kind, port: 4100 } : { kind };
     const unanswered = this.portMapChoice === null && !this.options.portMapOn;
     const ask = unanswered && effective && (this.memberRelaySetting === 'on' || !!this.options.portMapAsk);
     return { on, state, ask };

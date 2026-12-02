@@ -855,7 +855,7 @@ impl Node {
             logs: HashSet::new(),
             connected: HashSet::new(),
             inflight: HashMap::new(),
-            joins_counted: HashSet::new(),
+            joins_decided: HashSet::new(),
             decoding: HashSet::new(),
             again: HashSet::new(),
             pending: Pending::new(MAX_PENDING, MAX_PENDING_BYTES),
@@ -1727,9 +1727,9 @@ struct Task {
     connected: HashSet<PeerId>,
     /// Pulls waiting for a response.
     inflight: HashMap<request_response::OutboundRequestId, (PeerId, String)>,
-    /// NC-1: control logs whose join was counted (at most once each, and
+    /// NC-1: control logs whose join was decided, counted or not (once each,
     /// bounded by the servers opened).
-    joins_counted: HashSet<String>,
+    joins_decided: HashSet<String>,
     /// Pulled pages being decoded; a pull for these waits like one in flight.
     decoding: HashSet<(PeerId, String)>,
     /// Pulls asked for while one was in flight: run again after it.
@@ -4435,24 +4435,24 @@ impl Task {
         }
     }
 
-    /// Decodes a pulled page (up to 2,000 signature checks) on a blocking
-    /// thread, so the network task keeps serving gossip meanwhile.
     /// NC-1: a join completes when a server's control log first arrives:
     /// an answer with records for a control log still empty here, counted
     /// once per log. Every link kind ends this way (short and full links
-    /// alike); a server I created or already hold never counts.
+    /// alike); a server I created or already hold never counts. Decided
+    /// once per log, so the store is counted at most once each (TL on #658).
     fn is_join_answer(&mut self, log: &str, response: &SyncResponse) -> bool {
         let control = self.sealing.get(log).is_some_and(|s| s.scope == Scope::Control);
-        if !control || response.records.is_empty() || self.joins_counted.contains(log) {
+        if !control || response.records.is_empty() || self.joins_decided.contains(log) {
             return false;
         }
-        if self.store.count(log).unwrap_or(1) != 0 {
-            return false;
-        }
-        self.joins_counted.insert(log.to_owned());
-        true
+        // A store error decides nothing: asked again on the next answer.
+        let Ok(held) = self.store.count(log) else { return false };
+        self.joins_decided.insert(log.to_owned());
+        held == 0
     }
 
+    /// Decodes a pulled page (up to 2,000 signature checks) on a blocking
+    /// thread, so the network task keeps serving gossip meanwhile.
     fn on_response(&mut self, key: (PeerId, String), response: SyncResponse) {
         self.decoding.insert(key.clone());
         // Presence: the answerer's binding says who it is (sent to members only).

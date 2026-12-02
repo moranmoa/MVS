@@ -187,6 +187,11 @@ jobs:
       # No rust-cache and no npm cache on purpose (GAP-20): a cache written
       # by any PR build could otherwise end up inside a release binary.
 
+      # The RUSTSEC-2026-0620 ignore in core/deny.toml holds only on stable:
+      # no release binary may come from a nightly/beta rustc or --cfg nightly.
+      - name: stable rustc only
+        run: bash .github/scripts/check-stable-rustc.sh
+
       - name: Build the core sidecar (mvs-core)
         working-directory: core
         env:

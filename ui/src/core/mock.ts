@@ -15,6 +15,8 @@ import type {
   DeviceApproval,
   DeviceLinkOffer,
   MemberRelay,
+  PortMap,
+  PortMapState,
   MemberRelaySetting,
   VoiceRoomMember,
   AgeRestriction,
@@ -105,6 +107,16 @@ export interface MockOptions {
   voiceRooms?: number;
   /** Member relays: forced off for this reason (under 18, metered, turned off for everyone). */
   memberRelayReason?: 'minor' | 'metered' | 'on-battery' | 'global-off';
+  /** R1b: what the router does once the port map is on (default: open, port 4100). */
+  portMapState?: 'asking' | 'on' | 'refused' | 'not-possible' | 'unavailable';
+  /** R1b (#657): refused/unavailable without the listen port (the node isn't listening). */
+  noListenPort?: boolean;
+  /** R1: this computer isn't proven reachable yet (the "checking…" line). */
+  unreachable?: boolean;
+  /** R1b: the port map starts on (as if chosen earlier). */
+  portMapOn?: boolean;
+  /** R1b: under 'auto', R1 hasn't found this computer reachable for 5 minutes: the one-time ask is due. */
+  portMapAsk?: boolean;
   /** Member relays: the one-time disclosure not seen yet (shows at start for an owner). */
   memberRelayUnseen?: boolean;
   /** Shortly after start: "a new device was added to your account" (label; '' = none). */
@@ -2023,6 +2035,8 @@ export class MockCore implements CoreApi {
   private memberRelaySetting: MemberRelaySetting = 'auto';
   private memberRelaySeen: boolean | null = null;
   private memberRelayCap = 2048;
+  /** R1b: the person's port-map choice; null until they choose (the one-time ask). */
+  private portMapChoice: boolean | null = null;
 
   private memberRelay(): MemberRelay {
     const me = this.identity?.id;
@@ -2039,7 +2053,28 @@ export class MockCore implements CoreApi {
       role,
       disclosureSeen: seen,
       dailyCapMb: this.memberRelayCap,
+      reachable: !reason && wanted && seen && !this.options.unreachable,
+      portMap: this.portMap(!reason && wanted && seen),
     };
+  }
+
+  /** As the core (#647): the router is asked only while chosen and relaying; the ask until a choice. */
+  private portMap(effective: boolean): PortMap {
+    const on = this.portMapChoice ?? !!this.options.portMapOn;
+    const kind = this.options.portMapState ?? 'on';
+    const state: PortMapState = !(on && effective) ? { kind: 'off' } : kind === 'on' ? { kind: 'on', port: 4100 }
+      : (kind === 'refused' || kind === 'unavailable') && !this.options.noListenPort ? { kind, port: 4100 } : { kind };
+    const unanswered = this.portMapChoice === null && !this.options.portMapOn;
+    const ask = unanswered && effective && (this.memberRelaySetting === 'on' || !!this.options.portMapAsk);
+    return { on, state, ask };
+  }
+
+  async setPortMap(on: boolean): Promise<MemberRelay> {
+    await this.wait(100);
+    if (typeof on !== 'boolean') throw err({ code: 'bad-request' });
+    this.portMapChoice = on;
+    this.emitMemberRelay();
+    return this.memberRelay();
   }
 
   private emitMemberRelay(): void {

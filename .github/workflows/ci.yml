@@ -43,6 +43,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core
+      # The RUSTSEC-2026-0620 ignore in core/deny.toml holds only on stable.
+      - name: stable rustc only
+        run: bash .github/scripts/check-stable-rustc.sh
       - run: cargo test --release --locked
         working-directory: core
       # The shipped code as release.yml builds it: no test targets, so no
@@ -87,6 +90,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core
+      - name: stable rustc only
+        run: bash .github/scripts/check-stable-rustc.sh
+        shell: bash
       - run: cargo test --release --locked -p updater -p sync -p api
         working-directory: core
 

@@ -6,7 +6,7 @@ import { FormattedMessage, useIntl } from 'react-intl';
 import { useAppStore } from '../../app/App';
 import { useStore } from '../../app/store';
 import { Dialog } from '../../components/common';
-import { useCore, type MemberRelay, type MemberRelaySetting } from '../../core';
+import { useCore, type MemberRelay, type MemberRelaySetting, type PortMapState } from '../../core';
 import { MEMBER_RELAY_CAP_MAX_MB, MEMBER_RELAY_CAP_MIN_MB } from '../../core/sanitize';
 
 /** The owner's choices for the daily limit (MB); 2 GB is the default. */
@@ -79,12 +79,153 @@ export function wouldRelay(r: MemberRelay): boolean {
   return r.effective || ((!r.reason || isPause(r.reason)) && (r.setting === 'on' || (r.setting === 'auto' && r.role)));
 }
 
-/** At start or on a change: the disclosure, once, the first time relaying is (or would be) on. */
+/** At start or on a change: the disclosure, once, the first time relaying is (or would be) on; then R1b's port-map ask. */
 export function MemberRelayFirstRun() {
   const store = useAppStore();
   const due = useStore(store, (s) => !!s.memberRelay && wouldRelay(s.memberRelay) && !s.memberRelay.disclosureSeen);
+  // Never to a minor, in relay-only, under global off, or while paused (UX #649).
+  const ask = useStore(store, (s) => !!s.memberRelay?.portMap?.ask && !blockingReason(s.memberRelay) && !isPause(s.memberRelay?.reason));
   const [dismissed, setDismissed] = useState(false);
-  return <MemberRelayDisclosure open={due && !dismissed} onClose={() => setDismissed(true)} />;
+  const [askDismissed, setAskDismissed] = useState(false);
+  return (
+    <>
+      <MemberRelayDisclosure open={due && !dismissed} onClose={() => setDismissed(true)} />
+      <PortMapAsk open={ask && !due && !askDismissed} onClose={() => setAskDismissed(true)} />
+    </>
+  );
+}
+
+const blockingReason = (r: MemberRelay | null): boolean => !!r?.reason && !isPause(r.reason);
+
+/**
+ * R1b (owner v2 §1, SL on #639): asked once, while no choice has been made and
+ * relaying is on: the "on" setting's upgrade prompt, or under "auto" when this
+ * computer hasn't been reachable for 5 minutes. Either answer is the choice
+ * (setPortMap); closing it only hides it until the next start.
+ */
+function PortMapAsk({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const core = useCore();
+  const store = useAppStore();
+  // The upgrade prompt for "on"; under "auto" the ask means this computer hasn't been reachable.
+  const chosenOn = useStore(store, (st) => st.memberRelay?.setting === 'on');
+  // PO: a yes shows the home IP, so the safe choice has the focus (after showModal moves it).
+  const notNowRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => notNowRef.current?.focus());
+    return () => clearTimeout(t);
+  }, [open]);
+  const intl = useIntl();
+  const bodyId = useId();
+  const answer = async (on: boolean) => {
+    onClose();
+    try {
+      store.setMemberRelay(await core.setPortMap(on));
+    } catch {
+      store.showFlash('error.generic');
+    }
+  };
+  return (
+    <Dialog open={open} onClose={onClose} title={intl.formatMessage({ id: 'portMap.ask.title' })} describedBy={bodyId}>
+      <div id={bodyId}>
+        <p>
+          <FormattedMessage id={chosenOn ? 'portMap.ask.upgrade' : 'portMap.ask.unreachable'} />
+        </p>
+        <p className="muted small port-map-ask-hint">
+          <FormattedMessage id="portMap.hint" />
+        </p>
+      </div>
+      <div className="actions">
+        <button type="button" className="primary" onClick={() => void answer(true)}>
+          <FormattedMessage id="portMap.ask.yes" />
+        </button>
+        {/* "Not now" only records that it was asked (setPortMap(false) = the default off); the switch stays the way in. */}
+        <button ref={notNowRef} type="button" className="secondary" onClick={() => void answer(false)}>
+          <FormattedMessage id="portMap.ask.no" />
+        </button>
+      </div>
+    </Dialog>
+  );
+}
+
+const PORT_STATUS = {
+  asking: 'portMap.status.asking',
+  on: 'portMap.status.on',
+  refused: 'portMap.status.refused',
+  'not-possible': 'portMap.status.notPossible',
+  unavailable: 'portMap.status.unavailable',
+} as const;
+
+/** The status line's string: "on" isn't "reachable" (PM5), so checking until R1 proves it; refused/unavailable name the listen port when the core has one (#657). */
+function portStatusId(state: Exclude<PortMapState, { kind: 'off' }>, reachable: boolean): string {
+  if (state.kind === 'on') return reachable ? 'portMap.status.on' : 'portMap.status.onChecking';
+  if (state.kind === 'refused' && state.port !== undefined) return 'portMap.status.refusedPort';
+  if (state.kind === 'unavailable' && state.port !== undefined) return 'portMap.status.unavailablePort';
+  return PORT_STATUS[state.kind];
+}
+
+/**
+ * R1b (relay-in-app §3): "Open a port on my router", a child of the relay
+ * switch. Shown while relaying is chosen (or turned off by a reason, then
+ * disabled); off by default; its hint is the consent text and always shows.
+ * The status line only while it's on and relaying isn't paused (no port is
+ * mapped then). No address anywhere (PM11): the port is the one detail.
+ */
+function PortMapSetting({ relay }: { relay: MemberRelay }) {
+  const store = useAppStore();
+  const core = useCore();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const pm = relay.portMap;
+  const blocked = blockingReason(relay);
+  if (!pm || !(wouldRelay(relay) || blocked)) return null;
+  const set = async (on: boolean) => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      store.setMemberRelay(await core.setPortMap(on));
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const showStatus = pm.on && !blocked && !isPause(relay.reason) && pm.state.kind !== 'off';
+  return (
+    <div className="stack port-map">
+      <label className="switch-row">
+        <span>
+          <FormattedMessage id="portMap.label" />
+        </span>
+        <input
+          type="checkbox"
+          role="switch"
+          className="switch"
+          checked={pm.on && !blocked}
+          disabled={busy || blocked}
+          aria-describedby={`port-map-hint${blocked ? ' member-relay-reason' : ''}${showStatus ? ' port-map-status' : ''}`}
+          onChange={(e) => void set(e.target.checked)}
+        />
+      </label>
+      <p id="port-map-hint" className="muted small">
+        <FormattedMessage id="portMap.hint" />
+      </p>
+      {showStatus && pm.state.kind !== 'off' && (
+        <p id="port-map-status" className="small" role="status">
+          <FormattedMessage
+            // "on" isn't "reachable" (PM5): checking until R1 proves it.
+            id={portStatusId(pm.state, relay.reachable)}
+            values={{ port: 'port' in pm.state && pm.state.port !== undefined ? String(pm.state.port) : '', ltr: (c) => <bdi dir="ltr">{c}</bdi> }}
+          />
+        </p>
+      )}
+      {failed && (
+        <p className="error small" role="alert">
+          <FormattedMessage id="portMap.failed" />
+        </p>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -153,6 +294,7 @@ export function MemberRelaySetting() {
         </button>
       </p>
       {wouldRelay(relay) && <DailyCap relay={relay} />}
+      <PortMapSetting relay={relay} />
       {relay.setting !== 'auto' && !blocked && (
         <button type="button" className="link small member-relay-default" disabled={busy} onClick={() => void set('auto')}>
           <FormattedMessage id="memberRelay.backToDefault" />

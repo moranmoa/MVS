@@ -54,6 +54,11 @@ const MAX_DEVICE_NOTICES: usize = 32;
 /// the one-time disclosure seen (`[1]`); the daily cap in MB (u32le).
 const KV_MEMBER_RELAY: &str = "member-relay";
 const KV_MEMBER_RELAY_SEEN: &str = "member-relay-disclosure-seen";
+/// R1b: the port-mapping choice, "on" or "off"; unset until chosen.
+const KV_PORT_MAP: &str = "member-relay-port-map";
+/// R1b: under "auto", the port-mapping question comes after R1 has found
+/// this computer unreachable this long while relaying (owner v2 §1).
+const PORT_MAP_ASK_AFTER_MS: u64 = 5 * 60_000;
 const KV_MEMBER_RELAY_CAP: &str = "member-relay-cap-mb";
 /// Slice 3b: the last verified `memberRelayOff` from the signed `flags.json`.
 /// Written only by the update loop; there is no command for it.
@@ -348,8 +353,24 @@ struct Inner {
     /// when it differs). `None` until first worked out.
     member_relay: Option<MemberRelay>,
     /// Slice 3a: the shell says the network is metered (`setMetered`). In
-    /// memory only: the shell sets it at every start.
+    /// memory only, and fail-closed (SL on #640): metered from every start
+    /// until the shell first says otherwise.
     metered: bool,
+    /// R1b: the router mapping's state as of the last sync round (the
+    /// network is never asked under a command).
+    port_map_state: crate::types::PortMapStatus,
+    /// R1b: since when (ms) relaying has been on but R1 found us not
+    /// reachable, for the one-time ask under "auto".
+    unreachable_since: Option<u64>,
+    /// R1: whether a member's dial-back confirmed us reachable, as of the
+    /// last sync round.
+    reachable: bool,
+    /// R1b: what the network was last told about mapping.
+    port_map_told: Option<bool>,
+    /// RR2 (SL): the shell says this device runs on battery (`setOnBattery`).
+    /// In memory only, and fails closed: on battery from every start until
+    /// the shell says otherwise.
+    on_battery: bool,
     /// Device link, the new device: my one link.
     device_link: Option<NewLink>,
     /// Device link, the approving device: by link (the QR's key or the
@@ -692,7 +713,12 @@ impl Core {
             me: None,
             keyring_unavailable: false,
             member_relay: None,
-            metered: false,
+            metered: true,
+            on_battery: true,
+            port_map_state: crate::types::PortMapStatus::Off,
+            unreachable_since: None,
+            reachable: false,
+            port_map_told: None,
             device_link: None,
             approvals: HashMap::new(),
             approving: None,
@@ -2949,10 +2975,22 @@ impl Core {
         // Device link, the new device: its link moves on even before sign-in.
         self.poll_device_link();
         let result = self.sync_round();
+        // R1b: the router mapping's state and R1's verdict, read here once a
+        // round (the network may be asked; never under a command).
+        let map_state = self.ports.network.port_map_state();
+        let reachable = self.ports.network.relay_reachable();
         // Member relays: a role read from the log, a leave, a birth date
-        // whose 30 days ended.
+        // whose 30 days ended; R1b's state and the one-time ask.
         let mut events = Vec::new();
-        self.lock().check_member_relay(&self.ports, &mut events);
+        {
+            let mut inner = self.lock();
+            inner.port_map_state = map_state;
+            let now = self.ports.clock.now_ms();
+            let relaying = inner.member_relay.as_ref().is_some_and(|r| r.effective);
+            inner.unreachable_since = if relaying && !reachable { inner.unreachable_since.or(Some(now)) } else { None };
+            inner.reachable = reachable;
+            inner.check_member_relay(&self.ports, &mut events);
+        }
         self.emit(events);
         result
     }
@@ -3328,6 +3366,23 @@ impl Core {
         })
     }
 
+    /// R1b: the person's port-mapping choice (the settings switch, or the
+    /// answer to the one-time ask). Shown with its consent line (PM1); the
+    /// router is asked only while relaying is effective too.
+    /// R1b: quitting or after sign-out: the router mapping is removed and
+    /// waited for (bounded, PM4; SL on #647). `mvs-core` calls it when it
+    /// stops serving.
+    pub fn close_port_map(&self) {
+        self.ports.network.close_port_map();
+    }
+
+    pub fn set_port_map(&self, on: bool) -> CoreResult<MemberRelay> {
+        self.run(|inner, ports, _| {
+            inner.db.set(KV_PORT_MAP, if on { b"on" } else { b"off" })?;
+            inner.member_relay_now(ports.clock.now_ms())
+        })
+    }
+
     /// The daily cap in MB, [`MEMBER_RELAY_CAP_MB`], else `bad-request`.
     pub fn set_member_relay_cap(&self, mb: u32) -> CoreResult<MemberRelay> {
         if !MEMBER_RELAY_CAP_MB.contains(&mb) {
@@ -3345,6 +3400,17 @@ impl Core {
     pub fn set_metered(&self, metered: bool) -> CoreResult<()> {
         self.run(|inner, _, _| {
             inner.metered = metered;
+            Ok(())
+        })
+    }
+
+    /// RR2 (relay in the app, SL): the desktop shell's on-battery flag
+    /// (shell only, never the page). Kept in memory, and on until the shell
+    /// first says otherwise, at every start: forces member relaying off
+    /// with reason `on-battery` while set.
+    pub fn set_on_battery(&self, on_battery: bool) -> CoreResult<()> {
+        self.run(|inner, _, _| {
+            inner.on_battery = on_battery;
             Ok(())
         })
     }
@@ -4648,7 +4714,8 @@ impl Inner {
     /// Member relays (#368, slice 1): the setting, and what it comes to now.
     /// Forced off, whatever the setting, by the first reason that applies:
     /// the global flag (the signed `flags.json`, slice 3b), then a minor, then
-    /// relay-only, then a metered network (the shell's `setMetered`).
+    /// relay-only, then a metered network (the shell's `setMetered`), then
+    /// on battery (the shell's `setOnBattery`; on until it first says).
     fn member_relay_now(&mut self, now: u64) -> CoreResult<MemberRelay> {
         let setting = match self.db.get(KV_MEMBER_RELAY)?.as_deref() {
             Some(b"on") => MemberRelaySetting::On,
@@ -4678,6 +4745,8 @@ impl Inner {
             Some(MemberRelayReason::RelayOnly)
         } else if self.metered {
             Some(MemberRelayReason::Metered)
+        } else if self.on_battery {
+            Some(MemberRelayReason::OnBattery)
         } else {
             None
         };
@@ -4686,16 +4755,34 @@ impl Inner {
             MemberRelaySetting::Off => false,
             MemberRelaySetting::Auto => role,
         };
+        // PO on #387: never relaying before the one-time disclosure was
+        // acknowledged, whatever the setting (fails closed: slice 2's relay
+        // reads only `effective`).
+        let effective = self.me.is_some() && reason.is_none() && wanted && disclosure_seen;
+        // R1b (PM1, SL on #639 and #646): mapping only by the person's own
+        // choice, and only while relaying is effective (so never a minor,
+        // relay-only, metered, on battery or under the global off switch).
+        let choice = self.db.get(KV_PORT_MAP)?;
+        let port_on = choice.as_deref() == Some(b"on");
+        let unreachable_long = self.unreachable_since.is_some_and(|since| now.saturating_sub(since) >= PORT_MAP_ASK_AFTER_MS);
+        let ask = choice.is_none()
+            && effective
+            && match setting {
+                MemberRelaySetting::On => true,
+                MemberRelaySetting::Auto => unreachable_long,
+                MemberRelaySetting::Off => false,
+            };
+        let state = if effective && port_on { self.port_map_state } else { crate::types::PortMapStatus::Off };
         Ok(MemberRelay {
             setting,
-            // PO on #387: never relaying before the one-time disclosure was
-            // acknowledged, whatever the setting (fails closed: slice 2's
-            // relay reads only `effective`).
-            effective: self.me.is_some() && reason.is_none() && wanted && disclosure_seen,
+            effective,
             reason,
             role,
             disclosure_seen,
             daily_cap_mb,
+            // R1: proven reachable (PM5); only meaningful while relaying.
+            reachable: effective && self.reachable,
+            port_map: crate::types::PortMap { on: port_on, state, ask },
         })
     }
 
@@ -4729,8 +4816,20 @@ impl Inner {
                     events.push(Event::MemberRelayChanged(now.clone()));
                 }
                 // Slice 2: the network relays for members only while this
-                // says so (the first check, at start, sets it too).
-                ports.network.set_member_relay(now.effective, now.daily_cap_mb, now.role);
+                // says so (the first check, at start, sets it too). Only
+                // when what it reads changes: a reason swapped for another
+                // (on battery at start, then metered) tells it nothing new.
+                let told = |r: &MemberRelay| (r.effective, r.daily_cap_mb, r.role);
+                if self.member_relay.as_ref().map(told) != Some(told(&now)) {
+                    ports.network.set_member_relay(now.effective, now.daily_cap_mb, now.role);
+                }
+                // R1b: the router mapping follows the same gate, and goes the
+                // moment relaying stops or pauses (PM1, PM4).
+                let map = now.effective && now.port_map.on;
+                if self.port_map_told != Some(map) {
+                    ports.network.set_port_map(map);
+                    self.port_map_told = Some(map);
+                }
                 self.member_relay = Some(now);
             }
             Ok(_) => {}

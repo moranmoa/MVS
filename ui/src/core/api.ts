@@ -297,6 +297,8 @@ export interface CoreCommands {
   setMemberRelay(setting: MemberRelaySetting): Promise<MemberRelay>;
   /** The daily cap in MB (256–51200); bad-request outside it. */
   setMemberRelayCap(mb: number): Promise<MemberRelay>;
+  /** R1b: the router port mapping, from the switch (its hint is the consent text) or the one-time ask. Any call answers the ask. */
+  setPortMap(on: boolean): Promise<MemberRelay>;
   /** The one-time disclosure was acknowledged ("OK"). */
   markMemberRelayDisclosureSeen(): Promise<null>;
   restartToUpdate(): Promise<void>;

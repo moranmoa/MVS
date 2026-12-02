@@ -486,6 +486,25 @@ export type MemberRelaySetting = 'auto' | 'on' | 'off';
  * 'metered' and 'on-battery' (core #640) only pause it (UX #574, relay-in-app.md §2).
  */
 export type MemberRelayReason = 'global-off' | 'minor' | 'relay-only' | 'metered' | 'on-battery';
+/**
+ * R1b: what the router did. Never an address (PM11). "on" carries the external port;
+ * refused/unavailable may carry this computer's TCP listen port, to forward by hand (#657).
+ */
+export type PortMapState =
+  | { kind: 'off' }
+  | { kind: 'asking' }
+  | { kind: 'on'; port: number }
+  | { kind: 'refused'; port?: number }
+  | { kind: 'not-possible' }
+  | { kind: 'unavailable'; port?: number };
+
+/** R1b: the person's choice (off by default, never turned on by the core), the state, and the one-time ask. */
+export interface PortMap {
+  on: boolean;
+  state: PortMapState;
+  ask: boolean;
+}
+
 export interface MemberRelay {
   setting: MemberRelaySetting;
   /** Relaying now. */
@@ -497,6 +516,10 @@ export interface MemberRelay {
   disclosureSeen: boolean;
   /** The daily byte cap in MB: 256–51200, default 2048. */
   dailyCapMb: number;
+  /** R1: a member's dial-back proved this computer reachable (false while not effective, or from an older core). */
+  reachable: boolean;
+  /** R1b (UX relay-in-app §3, PM1–PM11): the router port mapping. Absent from an older core. */
+  portMap?: PortMap;
 }
 
 /** Device link (device-link-slice.md), new device: what to show to the signed-in device. */

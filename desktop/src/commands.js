@@ -103,6 +103,7 @@ const COMMANDS = Object.freeze({
   getMemberRelay: [],
   setMemberRelay: ['setting'],
   setMemberRelayCap: ['mb'],
+  setPortMap: ['on'],
   markMemberRelayDisclosureSeen: [],
   restartToUpdate: [],
 });

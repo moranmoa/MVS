@@ -75,6 +75,13 @@ describe('member relays, slice 1', () => {
     expect(document.getElementById('member-relay-reason')).toBeNull();
   });
 
+  it('the sanitizer ignores an unknown field (a newer core) and keeps only the known ones', () => {
+    const r = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048, somethingNew: { x: 1 } };
+    expect(cleanMemberRelay(r)).toEqual({ setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 });
+    // An unknown value of a known field still drops it.
+    expect(cleanMemberRelay({ ...r, setting: 'sometimes' })).toBeNull();
+  });
+
   it('the sanitizer keeps on-battery (core #640) instead of dropping the whole state', () => {
     const r = { setting: 'on', effective: false, reason: 'on-battery', role: true, disclosureSeen: true, dailyCapMb: 2048 };
     expect(cleanMemberRelay(r)?.reason).toBe('on-battery');
@@ -185,7 +192,6 @@ describe('member relays, slice 1', () => {
       { ...ok, disclosureSeen: undefined },
       { ...ok, reason: 'because' },
       { ...ok, reason: 'minor' }, // a reason while on
-      { ...ok, extra: 1 },
       { ...ok, dailyCapMb: 255 },
       { ...ok, dailyCapMb: 51201 },
       { ...ok, dailyCapMb: 1024.5 },

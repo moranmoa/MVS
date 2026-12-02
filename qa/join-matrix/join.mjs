@@ -137,8 +137,10 @@ try {
         () => 'ok',
         (e) => e.message,
       );
-      // The owner's message from before the invite stays unreadable to a
-      // joiner (GAP-8, by design); the one sent after the join must arrive.
+      // The one sent after the join must arrive. The owner's message from
+      // before the invite is sent only seconds before the join, so from
+      // 0.6.0 (LM-2 re-seal, #619: messages up to 60 s before a Join) the
+      // joiner reads it; up to 0.5.0 it stayed unreadable. Both are by design.
       const bodies = async () => {
         const n = await call('getMessageCount', { channelId: channel }).catch(() => 0);
         return n ? (await call('getMessages', { channelId: channel, start: 0, end: n })).messages.map((m) => m.body) : [];
@@ -150,7 +152,7 @@ try {
         got = await bodies();
       }
       const after = got.includes('hello after the join') ? `received (${((Date.now() - from) / 1000).toFixed(1)} s)` : 'NOT received in 120 s';
-      const before = got.includes('hello from the owner') ? 'shown (unexpected: GAP-8 says it cannot be opened)' : 'not shown (as designed)';
+      const before = got.includes('hello from the owner') ? 'shown (LM-2 re-seal, within 60 s of the join)' : 'not shown (older than the re-seal window, or a core before 0.6.0)';
       result = `round ${r}: JOINED in ${s} s; owner's message after the join ${after}; from before the invite ${before}; send ${sent}`;
     } else {
       await call('cancelJoin', { link }).catch(() => {});

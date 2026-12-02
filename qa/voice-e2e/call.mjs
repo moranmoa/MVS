@@ -187,6 +187,56 @@ async function watchTones() {
     };
   });
 }
+/**
+ * The call's setup order, for the joiner one-way audio race (0.6.0 QA): when
+ * getUserMedia is asked and answers, and each offer/answer/addTrack/
+ * addTransceiver/setLocal/RemoteDescription with the audio transceivers'
+ * direction and whether a track is attached at that moment. No SDP, no
+ * addresses.
+ */
+async function watchMedia() {
+  await page.evaluate(() => {
+    if (window.__media) return;
+    window.__media = [];
+    const t0 = performance.now();
+    const note = (what, extra = '') => window.__media.push(`+${Math.round(performance.now() - t0)}ms ${what}${extra ? ` ${extra}` : ''}`);
+    const tx = (pc) =>
+      pc
+        .getTransceivers()
+        .map((t) => `${t.mid ?? '-'}:${t.direction}/${t.currentDirection ?? '-'}/${t.sender.track ? 'track' : 'no-track'}`)
+        .join(',');
+    const md = navigator.mediaDevices;
+    const gum = md.getUserMedia.bind(md);
+    md.getUserMedia = async (c) => {
+      const kind = c?.audio ? 'audio' : c?.video ? 'video' : '?';
+      note('gUM asked', kind);
+      try {
+        const s = await gum(c);
+        note('gUM granted', `${kind} tracks=${s.getTracks().length}`);
+        return s;
+      } catch (e) {
+        note('gUM refused', `${kind} ${e.name}`);
+        throw e;
+      }
+    };
+    const P = RTCPeerConnection.prototype;
+    for (const name of ['createOffer', 'createAnswer', 'setLocalDescription', 'setRemoteDescription', 'addTrack', 'addTransceiver', 'replaceTrack']) {
+      const target = name === 'replaceTrack' ? RTCRtpSender.prototype : P;
+      const orig = target[name];
+      if (!orig) continue;
+      target[name] = function (...a) {
+        const type = a[0]?.type ? ` ${a[0].type}` : '';
+        const r = orig.apply(this, a);
+        const after = () => (this instanceof RTCPeerConnection ? note(name + type, `[${tx(this)}]`) : note(name, a[0] ? 'track' : 'null'));
+        if (r?.then) r.then(after, (e) => note(`${name} failed`, e.name));
+        else after();
+        return r;
+      };
+    }
+  });
+}
+const mediaLog = () => page.evaluate(() => (window.__media ?? []).slice(-40)).catch(() => []);
+
 const tonesSince = (at) => page.evaluate((t) => (window.__tones ?? []).filter((x) => x.at >= t).map((x) => x.f), at);
 const CUE = { join: [523, 784], leave: [659, 440] };
 const heard = (fs, cue) => cue.every((f) => fs.includes(f));
@@ -539,6 +589,7 @@ try {
   await openServer();
   log('server open in the UI');
   await watchTones();
+  await watchMedia();
 
   await check('V1.1', 'one pinned "Join chat" row with the speaker icon in the sidebar', async () => {
     const n = await entry().count();
@@ -696,6 +747,7 @@ try {
       if (!(c?.bytesOut > 0)) throw new Error(`bytesOut ${c?.bytesOut}; my side is the ${c?.role}: ${JSON.stringify(c?.transceivers)}`);
       return `${c.bytesOut} B out as the ${c.role}`;
     });
+    log(`media setup order: ${JSON.stringify(await mediaLog())}`);
   }
 
   // N10 (Security Lead): STUN only, so my candidates are host and srflx, and

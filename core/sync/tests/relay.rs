@@ -1452,9 +1452,21 @@ async fn a_router_port_is_mapped_only_while_relaying_and_removed_after() {
     let before = deletes();
     a.set_relay_only(true).unwrap();
     port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped while relay-only").await;
+    // "On" follows TCP; a UDP (QUIC) map asked in the same tick may still be
+    // in flight when relay-only starts. Its grant is undone with a delete as
+    // it lands (PM4), so wait until every map has its delete, per port, and
+    // only then require silence.
+    let settled = || {
+        let seen = seen.lock().unwrap();
+        let mut balance = std::collections::HashMap::<u16, i32>::new();
+        for (port, lifetime, _) in seen.iter() {
+            *balance.entry(*port).or_default() += if *lifetime > 0 { 1 } else { -1 };
+        }
+        balance.values().all(|b| *b <= 0)
+    };
     let start = Instant::now();
-    while deletes() == before {
-        assert!(start.elapsed() < Duration::from_secs(5), "no delete on relay-only");
+    while deletes() == before || !settled() {
+        assert!(start.elapsed() < Duration::from_secs(5), "a mapping not deleted on relay-only");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let maps = seen.lock().unwrap().len();

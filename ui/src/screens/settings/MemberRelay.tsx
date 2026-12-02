@@ -83,7 +83,8 @@ export function wouldRelay(r: MemberRelay): boolean {
 export function MemberRelayFirstRun() {
   const store = useAppStore();
   const due = useStore(store, (s) => !!s.memberRelay && wouldRelay(s.memberRelay) && !s.memberRelay.disclosureSeen);
-  const ask = useStore(store, (s) => !!s.memberRelay?.portMap?.ask && !blockingReason(s.memberRelay));
+  // Never to a minor, in relay-only, under global off, or while paused (UX #649).
+  const ask = useStore(store, (s) => !!s.memberRelay?.portMap?.ask && !blockingReason(s.memberRelay) && !isPause(s.memberRelay?.reason));
   const [dismissed, setDismissed] = useState(false);
   const [askDismissed, setAskDismissed] = useState(false);
   return (
@@ -107,6 +108,13 @@ function PortMapAsk({ open, onClose }: { open: boolean; onClose: () => void }) {
   const store = useAppStore();
   // The upgrade prompt for "on"; under "auto" the ask means this computer hasn't been reachable.
   const chosenOn = useStore(store, (st) => st.memberRelay?.setting === 'on');
+  // PO: a yes shows the home IP, so the safe choice has the focus (after showModal moves it).
+  const notNowRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => notNowRef.current?.focus());
+    return () => clearTimeout(t);
+  }, [open]);
   const intl = useIntl();
   const bodyId = useId();
   const answer = async (on: boolean) => {
@@ -121,7 +129,7 @@ function PortMapAsk({ open, onClose }: { open: boolean; onClose: () => void }) {
     <Dialog open={open} onClose={onClose} title={intl.formatMessage({ id: 'portMap.ask.title' })} describedBy={bodyId}>
       <div id={bodyId}>
         <p>
-          <FormattedMessage id={chosenOn ? 'portMap.ask.bodyOn' : 'portMap.ask.body'} />
+          <FormattedMessage id={chosenOn ? 'portMap.ask.upgrade' : 'portMap.ask.unreachable'} />
         </p>
         <p className="muted small">
           <FormattedMessage id="portMap.hint" />
@@ -131,7 +139,8 @@ function PortMapAsk({ open, onClose }: { open: boolean; onClose: () => void }) {
         <button type="button" className="primary" onClick={() => void answer(true)}>
           <FormattedMessage id="portMap.ask.yes" />
         </button>
-        <button type="button" className="secondary" onClick={() => void answer(false)}>
+        {/* "Not now" only records that it was asked (setPortMap(false) = the default off); the switch stays the way in. */}
+        <button ref={notNowRef} type="button" className="secondary" onClick={() => void answer(false)}>
           <FormattedMessage id="portMap.ask.no" />
         </button>
       </div>

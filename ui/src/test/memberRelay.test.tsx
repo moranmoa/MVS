@@ -264,6 +264,39 @@ describe('R1b: open a port on my router (relay-in-app §3)', () => {
     expect(screen.queryByRole('dialog', { name: 'Open a port on your router?' })).toBeNull();
   });
 
+  it('the ask opens with focus on "Not now" (PO: a yes shows the home IP)', async () => {
+    await setup({ portMapAsk: true });
+    const ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    await waitFor(() => expect(document.activeElement).toBe(within(ask).getByRole('button', { name: 'Not now' })));
+  });
+
+  it('SL PM1: only the control beside the consent line sends on:true; "Not now" sends false, closing sends nothing', async () => {
+    const { core } = await setup({ portMapAsk: true });
+    const set = vi.spyOn(core, 'setPortMap');
+    let ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    // The consent line is in the dialog with the yes button.
+    expect(within(ask).getByText(HINT)).toBeTruthy();
+    await act(async () => {
+      fireEvent(ask, new Event('cancel'));
+      (ask as HTMLDialogElement).close?.();
+      fireEvent(ask, new Event('close'));
+    });
+    expect(set).not.toHaveBeenCalled();
+    document.body.innerHTML = '';
+    const second = await setup({ portMapAsk: true });
+    const set2 = vi.spyOn(second.core, 'setPortMap');
+    ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    await click(within(ask).getByRole('button', { name: 'Not now' }));
+    expect(set2).toHaveBeenCalledTimes(1);
+    expect(set2).toHaveBeenCalledWith(false);
+  });
+
+  it('no ask while paused (battery)', async () => {
+    await setup({ portMapAsk: true, memberRelayReason: 'on-battery' });
+    await act(async () => {});
+    expect(screen.queryByRole('dialog', { name: 'Open a port on your router?' })).toBeNull();
+  });
+
   it('the sanitizer: a mistyped port map is dropped on its own; an address-like field drops it too', () => {
     const base = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 };
     expect(cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 4100 }, ask: false } })?.portMap?.state).toEqual({ kind: 'on', port: 4100 });

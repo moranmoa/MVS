@@ -30,7 +30,7 @@ export function InviteBox({ link }: { link: string }) {
         </button>
       </div>
       <p className={state === 'failed' ? 'error small' : 'visually-hidden'} role="status">
-        {state === 'failed' && <FormattedMessage id="common.copyFailed" values={RICH} />}
+        {state === 'failed' && <FormattedMessage id="common.copyFailed" values={richTags()} />}
         {state === 'copied' && <FormattedMessage id="common.copied" />}
       </p>
     </div>
@@ -156,7 +156,30 @@ export function Badge({ count, label }: { count: number; label: string }) {
   );
 }
 
-/** Rich-text tags for ICU messages: a kbd tag renders as a key, always left to right. */
-export const RICH = {
-  kbd: (chunks: ReactNode[]) => <kbd dir="ltr">{chunks}</kbd>,
-};
+/**
+ * An ICU <ltr> tag: its text left to right. react-intl returns the parts as an array, so each
+ * tag needs its own key (a message may use it twice); call it once per message, per render.
+ */
+export function ltrTag() {
+  let n = 0;
+  return (chunks: ReactNode[]) => (
+    <bdi key={`ltr-${n++}`} dir="ltr">
+      {chunks}
+    </bdi>
+  );
+}
+
+/**
+ * Rich-text tags for ICU messages: a kbd tag renders as a key, always left to right. Each tag gets
+ * its own key (react-intl returns the parts as an array); call it once per message, per render.
+ */
+export function richTags() {
+  let n = 0;
+  return {
+    kbd: (chunks: ReactNode[]) => (
+      <kbd key={`kbd-${n++}`} dir="ltr">
+        {chunks}
+      </kbd>
+    ),
+  };
+}

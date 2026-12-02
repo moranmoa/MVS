@@ -11,13 +11,13 @@ The owner answered Q1–Q4 and Q6–Q8 on 2026-12-02; see "Owner decisions" at t
 | # | Item | Why this place |
 | --- | --- | --- |
 | 1 | Gossipsub latency fix (dev-sync, in progress) | Messages take 1–4 s where 0.3.1 took about 0.1 s. Everyone sees it in every chat. **The most important fix for the alpha:** ship it as a 0.6.x patch as soon as it passes |
-| 2a | Relay addresses spread relay to relay, plus the relay table | **Moved up by the owner (Q8):** a build carries only a bootstrap address, and clients learn every other relay from the network |
-| 2b | R1c → R3, with invite link v2 in parallel once R1c's record format is fixed (`docs/design/relay-in-app-v2.md`) | The owner's top goal: users are the relays |
+| 2a | Relay addresses spread relay to relay | **Moved up by the owner (Q8):** a build carries only a bootstrap address, and clients learn every other relay from the network. **It starts after item 1 lands,** so no new relay-to-relay traffic confuses the latency measurements (TL) |
+| 2b | R1c → the relay table → R3, with invite link v2 in parallel once R1c's record format is fixed (`docs/design/relay-in-app-v2.md`) | The owner's top goal: users are the relays |
 | 3 | G-81 internet calls on by default (remove the voiceP2p gate) | The largest voice gap. Needs 1 (no slow mesh) and benefits from 2 |
 | 4 | Relay health in the server header, staff only (#638, UX #663) | Needs only R1 (uptime from presence, TL on #663), so it can be built in parallel at any time |
 | 5 | T17 step 2c (#630 + dev-sync S3/S4), released as a **required update** (owner, Q3) | Finishes "a kick closes access". Writing and the required update turn on together |
 
-If 0.7.0 runs late, 4 slips first. 5 slips only together with the required update. 1, 2a and 3 don't slip.
+If 0.7.0 runs late, 4 slips first. 5 slips only together with the required update. 1, 2a and 3 don't slip. The relay table is in 2b, so it can slip without holding 2a.
 
 ## Acceptance criteria
 
@@ -32,17 +32,18 @@ Background: devops' latency hunt (2026-12-02). On today's relay, every delivery 
 - No new connection, dial or port, and nothing published beyond today's topics. If the fix is relay-side, it goes through the live relay deploy rule (from main, with the manager's OK).
 - The release notes say "messages arrive faster" only if the numbers above are met on the published build.
 
-### 2. Relays: address propagation, the relay table, R1c, R3, invite link v2
+### 2. Relays: address propagation, R1c, the relay table, R3, invite link v2
 
 **2a. Relay addresses spread relay to relay (owner, Q8)**
 - A release build carries **only a bootstrap address**: one relay, with the TCP address that hole punching (DCUtR) needs, which the 0.6.0 release smoke found missing. No relay list is baked into builds.
-- **Our relays** learn each other's addresses from the network (today's PEER_RELAYS direction, #459/#569) and serve them as signed address records to any client that connects. They're public infrastructure, so this list isn't members-only.
+- **Our relays' list is signed by a relay-list key that the owner holds offline.** Only its public key is pinned in the build; that's the only key material that ships, and there are no addresses. The private half never goes in the repo, CI or a relay's environment. Generating the key is an owner step (TL).
+- **Clients fetch the list from our relays over a small request-response protocol,** off the gossipsub mesh and off the DHT. Relays may seed their list from PEER_RELAYS (#459/#569) and merge each other's signed lists, but clients don't depend on the relay-to-relay Kademlia path, which is a suspect in item 1 (TL). Our relays are public infrastructure, so this list isn't members-only.
 - **Member relays** stay members-only. Their addresses travel as R1c records (below), never in our relays' list.
-- A client keeps the relay addresses it learned in a local, verified peer cache (TL amendment on #561), so a later start works even when the bootstrap relay is down.
+- A client keeps the relay addresses it learned in a local, verified peer cache (TL amendment on #561), so a later start works even when the bootstrap relay is down. The cache is on the device only: it's never synced, backed up or in diagnostics, the same rule as the relay table.
 - **Tests:**
-  - A fresh install with only the bootstrap address learns the other relay(s) and can reserve on one within **60 s**.
+  - A fresh install with only the bootstrap address learns the other relay(s) and reserves on a relay **other than the bootstrap** within **60 s**, which proves it learned.
   - With the bootstrap relay then turned off, a client that started once before reconnects through another relay from its cache, with no new build.
-  - A record with a bad signature or a past expiry is dropped. The list is capped, so one relay can't flood clients with addresses.
+  - A record with a bad signature or a past expiry is dropped, and so is a list that isn't signed by the pinned key. **A relay that isn't in the signed list can't add itself.** The list is capped, so one relay can't flood clients with addresses.
   - No private domain, LAN address or IP appears in the build config. The bootstrap address is a public hostname that isn't the private domain.
 
 
@@ -53,7 +54,7 @@ Background: devops' latency hunt (2026-12-02). On today's relay, every delivery 
 - **With a single member relay,** its move is recorded as "falls back to our relays when they're on". There's no 2-minute target for that case.
 - A record with a bad signature, a lower sequence number or a past expiry is dropped. A LAN address is never published as reachable.
 
-**The relay table (with 2a)**
+**The relay table (2b, before R3)**
 - Each client keeps the RTT and uptime of the relays it uses, over 24 h, as rolling buckets, on the device only. It's never sent or synced, and never in diagnostics, reports or backups (SL).
 - It's measured only on connections that are already open. No new dials just to measure.
 
@@ -119,12 +120,12 @@ The full criteria are in `docs/reviews/po-0.6.0-scope.md`, section "0.6.x / 0.7:
 
 ## The closed alpha on 0.6.x (owner, Q6 and Q7)
 
-The owner starts the alpha himself this week or next, with 2–3 friends, over the internet. There's no hosted machine: our relays stay on the owner's server. It may start on 0.6.x, before 0.7.0.
+The owner starts the alpha this week or next, with 2–3 friends, over the internet. There's no hosted machine: our relays stay on the owner's server. It may start on 0.6.x, before 0.7.0.
 
 **The minimum for that alpha, in order:**
 1. **The gossipsub latency fix (item 1), as a 0.6.x patch.** This matters most. Today every message waits 1–4 s, and that's the first thing friends will notice. The item 1 criteria apply.
 2. **A working bootstrap address in the build:** reachable from outside the owner's network, and with the TCP address hole punching needs (2a, first bullet). Without it, friends on other networks stay relayed or can't punch.
-3. **If it's ready in time:** clients learn our other relay from the bootstrap relay (2a), so one relay going down doesn't stop the alpha. If it isn't, the alpha runs on one relay, and the owner knows a relay outage stops new messages until it's back. The Docker auto-start fix on the owner's server matters here.
+3. **A second relay, pending the owner's OK.** 2a is unlikely to be ready this week: it's a new protocol plus an infra change and an SL review, and it starts after item 1. The stopgap is to ship our second relay's address in the build's existing relay list (up to 4) for the 0.6.x alpha build only. That's a list in the build, which Q8 rules out for the design, so it needs the owner's OK. **Without it,** the alpha runs on one relay, and a relay outage stops new messages until it's back. The Docker auto-start fix on the owner's server matters here.
 
 **Known for an alpha on 0.6.x** (tell the friends):
 - Calls work only on the same network. Internet calls are still behind the voiceP2p gate (item 3).
@@ -146,7 +147,7 @@ The owner starts the alpha himself this week or next, with 2–3 friends, over t
 | Q4 | R2: relaying for strangers | **Not for now.** Later: relay for people invited to the same server who haven't joined yet | R2 is dropped; a backlog item replaces it |
 | **Q5** | **MVS_ABUSE_ADDRESS: which address, stored how** | **Still open.** PO recommendation: a dedicated public mailbox that doesn't expose the private domain, stored as a repo secret | Until it's set, About shows only the 105 line, and #582 stays a draft |
 | Q6 | Where the alpha relay and seeder run | **The owner's own server.** The alpha is the owner and 2–3 friends over the internet. No hosted machine | "The closed alpha on 0.6.x" |
-| Q7 | The alpha go | **The owner starts it himself, this week or next.** It may be on 0.6.x | The latency fix ships as a 0.6.x patch first |
+| Q7 | The alpha go | **The owner starts it, this week or next.** It may be on 0.6.x | The latency fix ships as a 0.6.x patch first |
 | Q8 | Relay addresses in the build | **No list in builds.** Relay addresses spread relay to relay through the network, and a build carries only a bootstrap address | Item 2a, moved up |
 
 ## Out of 0.7.0

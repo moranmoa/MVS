@@ -75,6 +75,13 @@ describe('member relays, slice 1', () => {
     expect(document.getElementById('member-relay-reason')).toBeNull();
   });
 
+  it('the sanitizer ignores an unknown field (a newer core) and keeps only the known ones', () => {
+    const r = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048, somethingNew: { x: 1 } };
+    expect(cleanMemberRelay(r)).toEqual({ setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048, reachable: false });
+    // An unknown value of a known field still drops it.
+    expect(cleanMemberRelay({ ...r, setting: 'sometimes' })).toBeNull();
+  });
+
   it('the sanitizer keeps on-battery (core #640) instead of dropping the whole state', () => {
     const r = { setting: 'on', effective: false, reason: 'on-battery', role: true, disclosureSeen: true, dailyCapMb: 2048 };
     expect(cleanMemberRelay(r)?.reason).toBe('on-battery');
@@ -218,6 +225,16 @@ describe('R1b: open a port on my router (relay-in-app §3)', () => {
     await click(portSwitch());
     expect(set).toHaveBeenLastCalledWith(false);
     await waitFor(() => expect(document.getElementById('port-map-status')).toBeNull());
+  });
+
+  it('a failed switch says the router setting did not change (its own string, not the invite one)', async () => {
+    const { core } = await setup();
+    await openPrivacy();
+    vi.spyOn(core, 'setPortMap').mockRejectedValueOnce(new Error('boom'));
+    await click(portSwitch());
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe("Couldn't change the router setting. Try again.");
+    expect(portSwitch().checked).toBe(false);
   });
 
   it.each([

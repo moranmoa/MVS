@@ -213,7 +213,7 @@ function PortMapSetting({ relay }: { relay: MemberRelay }) {
       )}
       {failed && (
         <p className="error small" role="alert">
-          <FormattedMessage id="invite.failed" />
+          <FormattedMessage id="portMap.failed" />
         </p>
       )}
     </div>

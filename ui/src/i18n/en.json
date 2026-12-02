@@ -678,6 +678,7 @@
   "memberRelay.reason.globalOff": "Turned off for everyone for now.",
   "memberRelay.paused": "Paused: this computer is on battery or a metered connection. Relaying resumes when that changes.",
   "portMap.label": "Open a port on my router",
+  "portMap.failed": "Couldn't change the router setting. Try again.",
   "portMap.hint": "MVS will ask your router to open one port so other members can reach you. Your home IP is then visible to the members you relay for.",
   "portMap.status.asking": "Asking your router…",
   "portMap.status.on": "Port open (<ltr>{port}</ltr>).",

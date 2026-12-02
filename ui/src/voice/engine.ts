@@ -804,6 +804,10 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
    */
   function reofferIfDue(p: Peer, retry = false) {
     // A retry may find the failed send's offer still set locally (it never went out): offer again from there.
+    // If that "failed" offer did reach the peer, its late answer lands on the retry's offer (same connection,
+    // same ICE/DTLS parameters, same m-line) and the retry's own answer is then ignored (not in
+    // have-local-offer). Rare residual: if the answerer's mic lands between its two answers, the first
+    // (recvonly) answer is the one that stays, and that answerer still gets rejoin-to-talk.
     const st = p.pc.signalingState;
     if (!p.reofferOwed || p.closed || !p.offerer || !p.verified || (st !== 'stable' && !(retry && st === 'have-local-offer'))) return;
     p.reofferOwed = false;

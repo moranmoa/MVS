@@ -6027,7 +6027,13 @@ impl Task {
 
     /// The live TCP mapping: (internal, external) port.
     fn mapped_tcp(&self) -> Option<(u16, u16)> {
-        self.port_map.live.get(&crate::portmap::Proto::Tcp).map(|(internal, granted, ..)| (*internal, granted.port))
+        // A lapsed entry is never ours, even before the next sweep (SL on #646).
+        let now = Instant::now();
+        self.port_map
+            .live
+            .get(&crate::portmap::Proto::Tcp)
+            .filter(|(.., lapses)| now < *lapses)
+            .map(|(internal, granted, ..)| (*internal, granted.port))
     }
 
     /// The live mapping's PCP nonce, for its renewal or delete (TL B2).
@@ -6056,6 +6062,10 @@ impl Task {
     /// (TL B3, SL on #646: PM5).
     fn portmap_forget(&mut self, proto: crate::portmap::Proto) {
         let Some((_, granted, ..)) = self.port_map.live.remove(&proto) else { return };
+        if proto == crate::portmap::Proto::Tcp {
+            // Not mapped any more; a refusal, if that's why, says so after.
+            self.port_map.state = PortMapState::Unavailable;
+        }
         let via_mapping = proto == crate::portmap::Proto::Tcp
             && self.reachable.as_ref().is_some_and(|(addr, _)| addr.iter().any(|p| p == Protocol::Tcp(granted.port)));
         if via_mapping {

@@ -23,6 +23,7 @@ const READ_ONLY = Object.freeze(
     'listMembers',
     'getUpdateNeeded',
     'countAgeAffected',
+    'relayHealth',
     'listInvites',
     'cancelJoin',
     'getMessageCount',

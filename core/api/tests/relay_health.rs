@@ -136,3 +136,23 @@ fn measuring_blocks_good_and_no_data_removes_the_chip() {
     owner.core.sync_now().unwrap();
     assert!(changes(&owner, &server).is_empty());
 }
+
+/// TL on #667: a kicked member's offer doesn't count, though sync still
+/// holds it.
+#[test]
+fn a_kicked_relay_does_not_count() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let six = relays(&world, &server, 6);
+    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    owner.core.sync_now().unwrap();
+    assert_eq!(owner.core.relay_health(&server.id).unwrap().unwrap().colour, RelayColour::Good);
+    owner.core.kick_member(&server.id, &hex::encode(six[0].as_bytes())).unwrap();
+    advance(&world, TICK_MS);
+    owner.core.sync_now().unwrap();
+    let health = owner.core.relay_health(&server.id).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(health).unwrap()["countBucket"], 5);
+    assert_eq!(health.colour, RelayColour::Fair);
+}

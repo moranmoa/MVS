@@ -1845,10 +1845,6 @@ impl Core {
         })
     }
 
-    /// G-52 `countAgeAffected(serverId, ageRestriction)`: how many members
-    /// other than me a change to `ageRestriction` would lock out: for `18+`,
-    /// those without an accepted 18+ claim; 0 otherwise (the app's minimum
-    /// is 16). No names. The owner or an admin (`not-allowed`).
     /// `relayHealth(serverId)` (#663): the last tick's snapshot for the
     /// owner and admins, never a fresh computation (SL: reopening a server
     /// mustn't bypass the fixed tick). `null` for anyone below admin (the
@@ -1865,6 +1861,10 @@ impl Core {
         Ok(inner.relay_health.get(&server).copied())
     }
 
+    /// G-52 `countAgeAffected(serverId, ageRestriction)`: how many members
+    /// other than me a change to `ageRestriction` would lock out: for `18+`,
+    /// those without an accepted 18+ claim; 0 otherwise (the app's minimum
+    /// is 16). No names. The owner or an admin (`not-allowed`).
     pub fn count_age_affected(&self, server_id: &str, limit: AgeRestriction) -> CoreResult<AgeAffected> {
         let server = parse_server(server_id)?;
         let mut inner = self.lock();
@@ -4366,7 +4366,9 @@ impl Inner {
             if due {
                 match &presence {
                     Some(p) => {
-                        let members = view.state.members.clone();
+                        // Current members only, kicked ones out (as may_type and relay_role).
+                        let members: BTreeSet<PublicKey> =
+                            view.state.members.iter().filter(|m| !view.is_kicked(m)).copied().collect();
                         self.relay_health.insert(server, crate::relay_health::compute(p, &members, me));
                     }
                     None => {

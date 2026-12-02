@@ -721,7 +721,8 @@ plus a relaunch through the launcher.
 
 | Event | Payload | When |
 | --- | --- | --- |
-| `update.ready` (exists: `UpdateInfo`) | `{ "version": "1.3.0", "waitingForCall": false }` | after a stage, and again when a call ends |
+| `update.ready` (exists: `UpdateInfo`) | `{ "version": "1.3.0", "waitingForCall": false, "notes": "plain text" \| null }` | after a stage, and again when a call ends. `notes` (0.7.0, the required-update banner's "What's new"): the staged version's signed notes in the profile's language, chosen as for `update.installed`. The UI shows it as **text only** |
+| `update.progress` (new, 0.7.0) | `{ "version": "1.3.0", "percent": 0 \| 25 \| 50 \| 75 \| 100 \| null }` | while a payload downloads: `0` first, then each 25 % step reached, at most 5 per download; `null` when that download stopped with an error. Main turns it into `update.gate.downloadPercent` (desktop); the UI reads the gate, not this event |
 | `update.installed` (new) | `{ "version": "1.3.0", "notes": "plain text" \| null }` | once, after `markHealthy` commits a new version; `notes` comes from `ManifestBody::notes_for(<UI language>)`. The UI shows it as **text only** |
 | `update.rolledBack` (new) | `{ "failed": "1.3.0", "running": "1.2.0" }` | once, on the first healthy start after the launcher rolled back |
 | `update.required` (new) | `{ "version": "1.3.0" \| null }` | when a required update turns on (an accepted manifest revoked the running version), or when the version on offer changes; `null`: none yet |

@@ -357,6 +357,9 @@ function startCore() {
         return;
       }
       if (name === 'update.required') requiredGate.set(payload);
+      // 0.7.0: the banner's progress (update.gate.downloadPercent); staged clears it.
+      if (name === 'update.progress') requiredGate.progress(payload);
+      if (name === 'update.ready') requiredGate.progress(null);
       callGate.onEvent(name, payload);
       syncCall();
       if (appLock.forwards(name)) toPages(name, payload);

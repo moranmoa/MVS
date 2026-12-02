@@ -46,7 +46,7 @@ describe('server update-needed (#589)', () => {
     act(() => emit('server.updated', { ...server, updateNeeded: true }));
     await screen.findByText(TEXT);
     expect(screen.queryByRole('button', { name: 'Restart and update' })).toBeNull();
-    act(() => emit('update.ready', { version: '9.9.9', waitingForCall: false }));
+    act(() => emit('update.ready', { version: '9.9.9', waitingForCall: false, notes: null }));
     fireEvent.click(await screen.findByRole('button', { name: 'Restart and update' }));
     expect(restart).toHaveBeenCalledTimes(1);
   });

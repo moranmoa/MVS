@@ -815,7 +815,13 @@ const EVENT_CLEANERS: { [E in CoreEventName]?: (p: CoreEvents[E]) => CoreEvents[
       ...(s?.voiceP2p === true ? { voiceP2p: true } : {}),
     };
   },
-  'update.ready': (u) => ({ version: cleanName(u.version, 32), waitingForCall: u.waitingForCall === true }),
+  // 0.7.0: the notes for the required-update banner's "What's new", the same
+  // plain text rule as update.installed.
+  'update.ready': (u) => ({
+    version: cleanName(u.version, 32),
+    waitingForCall: u.waitingForCall === true,
+    notes: typeof u.notes === 'string' ? cleanText(u.notes, 2000, 30).text : null,
+  }),
   // Release notes come from the signed manifest, but they are still shown as
   // plain text only, clipped like a message.
   'update.installed': (u) => ({
@@ -834,6 +840,8 @@ export function cleanUpdateGate(g: UpdateGate | null | undefined): UpdateGate {
     active: g?.active === true,
     phase: g?.phase === 'gated' ? 'gated' : 'none',
     endedCall: g?.endedCall === true,
+    // Only main's 25 % steps; anything else reads as "not downloading".
+    downloadPercent: [0, 25, 50, 75, 100].includes(g?.downloadPercent as number) ? (g?.downloadPercent as number) : null,
   };
 }
 

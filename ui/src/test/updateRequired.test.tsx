@@ -17,7 +17,7 @@ vi.mock('../voice', () => ({
 
 const en: Settings = { locale: 'en', theme: 'light', uiScale: 1, fontSize: 15 };
 const REASON = 'Update MVS to do this.';
-const REQUIRED: CoreEvents['update.gate'] = { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false };
+const REQUIRED: CoreEvents['update.gate'] = { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null };
 
 type Emit = { emit: <E extends keyof CoreEvents>(e: E, p: CoreEvents[E]) => void };
 const emit = <E extends keyof CoreEvents>(core: MockCore, e: E, p: CoreEvents[E]) => act(() => (core as unknown as Emit).emit(e, p));

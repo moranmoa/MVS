@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use updater::client::{CheckStatus, UpdateError, UpdateEvent, Updater, UpdaterConfig};
+use updater::client::{CheckStatus, Progress, UpdateError, UpdateEvent, Updater, UpdaterConfig};
 use updater::source::{SourceError, UpdateSource};
 use updater::{Baseline, Freshness, TrustRoot, UpdateDirs, Version};
 
@@ -165,10 +165,18 @@ impl Updates {
     }
 
     /// `downloadUpdate`: verified, unpacked and staged, or an error.
-    pub fn download(&self, ui: UpdateChannel, now: u64) -> CoreResult<Outcome> {
+    /// `update.ready` carries the notes in `lang`; `progress` hears the
+    /// payload download (`update.progress`) while it runs.
+    pub fn download(
+        &self,
+        ui: UpdateChannel,
+        now: u64,
+        lang: &str,
+        progress: &mut dyn FnMut(Progress),
+    ) -> CoreResult<Outcome> {
         let up = self.updater(ui)?;
         let _one = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
-        let d = up.download(now).map_err(|e| logged("download", e))?;
+        let d = up.download_with(now, lang, progress).map_err(|e| logged("download", e))?;
         Ok(Outcome { ok: json!({ "version": d.version.to_string() }), events: d.events })
     }
 
@@ -216,8 +224,14 @@ impl Updates {
 
     /// One background round: check and download whatever is available.
     /// Errors are logged, never shown (the UI only hears `update.ready`).
-    pub fn background_round(&self, ui: UpdateChannel, now: u64) -> Vec<UpdateEvent> {
-        match self.download(ui, now) {
+    pub fn background_round(
+        &self,
+        ui: UpdateChannel,
+        now: u64,
+        lang: &str,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Vec<UpdateEvent> {
+        match self.download(ui, now, lang, progress) {
             Ok(o) => o.events,
             Err(_) => vec![],
         }

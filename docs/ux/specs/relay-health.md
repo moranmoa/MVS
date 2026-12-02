@@ -1,0 +1,97 @@
+# Relay health in the chat header (0.6.x / 0.7)
+
+**Status:** ready for dev-ui once the core data exists (dev-sync). **Source:** PO criteria in `docs/reviews/po-0.6.0-scope.md` ("relay health", #638), with the SL and UX reviews there. **Depends on:** R1 (#565) and R1b. **Screenshots:** 610–619.
+
+**Open owner question: who sees it.** The default, per SL condition 1, is **owners and admins only**. The open question is whether other members see **nothing** or **the state only** (colour, icon and word, never the count). §3 specifies the members' view so it's ready either way. Until the owner answers, build only the staff chip (§2) and keep the members' chip (§3) behind the same flag the core uses.
+
+## 1. What it shows
+
+A small chip that tells staff how well this server works through its members' computers, without the MVS relay.
+
+- **The count:** this server's members who can relay right now. That means their member relay is on, and R1 confirmed they're reachable. Members behind CGNAT never count. The count is capped at **6+**.
+- **The state:** the core sends the colour and the measuring flag. The UI only maps them to one of four states, as below; it never computes thresholds.
+
+| State | When | Icon (shape differs per state) | Colour token |
+| --- | --- | --- | --- |
+| good | at least 6 relays at ≥95% uptime over the last 24 h | filled circle with a check | `--success` |
+| fair | anything that's neither good nor low | triangle with "!" | `--warning-text` on `--warning-bg` |
+| low | 0–2 relays; shown at once, even while measuring | octagon with "×" | `--danger` on `--danger-soft` |
+| measuring | `measuring` is true and the colour isn't low (the core never sends good while measuring) | open circle, dashed outline | `--text-muted` |
+
+- **Measuring only blocks "good".** With 0–2 relays, the chip shows "low" at once, without the measuring word. With 3+ relays and under 24 h of data, it shows "measuring", never "good".
+- **The refresh:** the count and the state change at most once every 10 minutes (SL). The chip doesn't animate when they change, and there's no toast or sound.
+- **Data shape:** the UI gets only `{ countBucket, colour, measuring }` (SL), where `countBucket` is 0–5 or `'6+'`. `countBucket` is `null` for anyone below admin. If the whole object is missing (an older core, or no R1), the chip isn't shown at all.
+
+## 2. The staff chip (owners and admins)
+
+**Where:** in the chat header (`.chat-header`), at the end side, right before the members button. It sits on the left in Hebrew and on the right in English. It's 28px tall, a pill like the other header buttons, and uses the same focus ring.
+
+```
+┌ chat header ───────────────────────────────────────────────────┐
+│ # כללי   topic…                       [⚠ 4 ממסרים · חלקי] [👥] │  ≥ 40rem
+│ # כללי                                              [⚠ 4] [👥] │  < 40rem
+└────────────────────────────────────────────────────────────────┘
+```
+
+- **Contents:**
+  - From 40rem up: the icon, the count text and the state word, as "⚠ ⁨4 ממסרים⁩ · חלקי".
+  - Under 40rem: the icon and the bare number ("6+" at the cap).
+  - At phone width (under 30rem): the icon only.
+- **It isn't a button and opens nothing.** There's no per-relay surface anywhere (SL). It's a `<span tabindex="0">` with a tooltip, so keyboard users can reach the hint. The tooltip shows on hover and on focus, can be dismissed with Escape, and stays while hovered (WCAG 1.4.13).
+- **Accessible name:** `relayHealth.label`. The icon is `aria-hidden`. The chip isn't a live region, because it changes at most every 10 minutes and announcing that would be noise.
+- **Tooltip:** `relayHealth.hint`. While measuring, add `relayHealth.measuringHint` on a second line.
+- **Contrast:** the text and icon meet AA (4.5:1 for text, 3:1 for the icon, WCAG 1.4.11) on both themes. The state is never shown by colour alone (WCAG 1.4.1): each state has its own icon shape and word.
+- **Reduced motion:** nothing animates anyway.
+
+## 3. The members' chip (only if the owner picks "state only")
+
+- It sits in the same place and has the same look, **with no number**: the icon and the state word from 40rem up, and the icon only below that.
+- **Accessible name:** `relayHealth.labelState`. **Tooltip:** `relayHealth.hintMember`, plus `relayHealth.measuringHint` while measuring.
+- It opens nothing, like the staff chip.
+- If the owner picks "nothing", members see no chip and the header doesn't change.
+
+## 4. Strings
+
+| Key | Hebrew | English |
+| --- | --- | --- |
+| `relayHealth.count` | `{count, plural, =0 {אין ממסרים} one {ממסר אחד} two {שני ממסרים} other {# ממסרים}}` | `{count, plural, =0 {No relays} one {1 relay} other {# relays}}` |
+| `relayHealth.countMax` | `⁦6+⁩ ממסרים` | `6+ relays` |
+| `relayHealth.good` | `יציב` | `Steady` |
+| `relayHealth.fair` | `חלקי` | `Partial` |
+| `relayHealth.low` | `חלש` | `Weak` |
+| `relayHealth.measuring` | `בודקים…` | `Checking…` |
+| `relayHealth.label` | `ממסרים בשרת: ⁨{count}⁩, ⁨{state}⁩` | `Relays in this server: {count}, {state}` |
+| `relayHealth.labelState` | `מצב הממסרים בשרת: ⁨{state}⁩` | `Relays in this server: {state}` |
+| `relayHealth.hint` | `כמה מחברי השרת יכולים להעביר חיבורים כרגע. ככל שיש יותר, השרת עובד טוב יותר גם בלי הממסר של MVS.` | `How many members can relay connections right now. The more there are, the better the server works without the MVS relay.` |
+| `relayHealth.hintMember` | `כמה טוב השרת עובד דרך המחשבים של חברי השרת, גם בלי הממסר של MVS.` | `How well this server works through members' computers, even without the MVS relay.` |
+| `relayHealth.measuringHint` | `המחשב הזה עוד אוסף נתונים. התמונה המלאה תהיה זמינה אחרי יום.` | `This computer is still collecting data. The full picture takes a day.` |
+
+- `{count}` in `relayHealth.label` is the formatted `relayHealth.count` (or `relayHealth.countMax`), and `{state}` is one of the four state words.
+- The bare number in the narrow chip is LTR in `<bdi dir="ltr">`.
+- Never "שרת" for a member's computer (only the community is a server), and never a name, an IP or a time.
+
+## 5. CoreApi
+
+| Change | Notes |
+| --- | --- |
+| **Contract change:** `relayHealth(serverId) → { countBucket: 0–5 \| '6+' \| null, colour: 'good' \| 'fair' \| 'low', measuring: boolean } \| null`, plus a `relayHealth.changed` event at most every 10 minutes | `countBucket` is `null` below admin. No per-relay data, ever (SL). `null` means it's not available, so there's no chip. |
+
+## 6. Screenshots (610–619)
+
+| # | File | What it shows |
+| --- | --- | --- |
+| 610 | `610-relay-health-good-he.png` | The staff chip, he, light, wide: "6+ ממסרים · יציב" |
+| 611 | `611-relay-health-fair-en-dark.png` | The staff chip, en, dark: "4 relays · Partial" |
+| 612 | `612-relay-health-low-he.png` | The staff chip, he: "ממסר אחד · חלש" (red at once, even while measuring) |
+| 613 | `613-relay-health-measuring-he.png` | Measuring with 5 relays: "5 ממסרים · בודקים…", with the tooltip open (hint plus the measuring line) |
+| 614 | `614-relay-health-narrow-he.png` | Under 40rem: icon and number only; under 30rem: icon only (two frames) |
+| 615 | `615-relay-health-member-he.png` | The members' chip (only if the owner picks "state only"): "חלקי", no number |
+
+## 7. Acceptance
+
+- Each of the four states shows its own icon shape and word, never colour alone. Both themes reach AA.
+- The thresholds match the PO tests (2/3, 5/6, 94/95%). The UI only renders the state the core sends.
+- Measuring never shows "good". With 0–2 relays it shows "low" at once.
+- The chip opens nothing, and there's no list, name or time anywhere.
+- A member below admin never sees a number. Under the default, they see no chip at all.
+- If the core returns `null`, there's no chip and no gap left in the header.

@@ -171,6 +171,10 @@ class FakePC {
     this.maybeConnect();
   }
   async setRemoteDescription(d: RTCSessionDescriptionInit) {
+    // Like Chromium: an answer applies only to my own pending offer.
+    if (d.type === 'answer' && this.signalingState !== 'have-local-offer') {
+      throw Object.assign(new Error('Called in wrong state: stable'), { name: 'InvalidStateError' });
+    }
     this.remoteDescription = { type: d.type, sdp: this.rewriteRemote ? this.rewriteRemote(d.sdp!) : d.sdp };
     this.signalingState = d.type === 'offer' ? 'have-remote-offer' : 'stable';
     // Like Chromium: a transceiver added with addTransceiver before the offer
@@ -1082,6 +1086,58 @@ describe('voice engine', () => {
     expect(hx.pcs[0]!.signalingState).toBe('stable');
     await vi.advanceTimersByTimeAsync(10_000);
     expect(tried.offers).toBe(2); // nothing more once it went out
+    ex.dispose();
+    ey.dispose();
+  });
+
+  it('late mic: a "failed" send that did reach the peer: its late answer lands after the retry, and the call still completes', async () => {
+    vi.useFakeTimers();
+    const xo: { micError?: string } = { micError: 'NotAllowedError' };
+    const { hx, hy, cx, cy, ex, ey } = pair([A, B], {}, xo);
+    const errorsX = record<VoiceError>((cb) => ex.on('error', cb));
+    const errorsY = record<VoiceError>((cb) => ey.on('error', cb));
+    await ex.attach(cx.state(), A);
+    await ey.attach(cy.state(), B);
+    await vi.advanceTimersByTimeAsync(50);
+    // The first re-offer reaches B but the core reports a failure; B's answers are held.
+    const send = cx.sendSignal.bind(cx);
+    let lie = true;
+    cx.sendSignal = async (to, kind, payload) => {
+      await send(to, kind, payload);
+      if (kind === 'offer' && lie) {
+        lie = false;
+        throw new Error('timed out (but delivered)');
+      }
+      return null;
+    };
+    const held: (() => void)[] = [];
+    const wireY = cy.wire!;
+    cy.wire = (to, kind, payload) => void held.push(() => wireY(to, kind, payload));
+    delete xo.micError;
+    await ex.setInputDevice('mic1');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(held).toHaveLength(1); // B answered the first re-offer; not delivered yet
+    await vi.advanceTimersByTimeAsync(1_600); // the retry: a second offer from have-local-offer
+    expect(offers(cx)).toHaveLength(3);
+    expect(hx.pcs[0]!.signalingState).toBe('have-local-offer');
+    expect(held).toHaveLength(2); // B answered the retry too, on the same connection
+    // B's answers arrive late, in order: the first lands on the retry's offer, the second on a stable connection.
+    cy.wire = wireY;
+    for (const deliver of held.splice(0)) deliver();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(hx.pcs).toHaveLength(1);
+    expect(hy.pcs).toHaveLength(1);
+    expect(hx.pcs[0]!.closed).toBe(false);
+    expect(hy.pcs[0]!.closed).toBe(false);
+    expect(hx.pcs[0]!.signalingState).toBe('stable');
+    expect(hy.pcs[0]!.signalingState).toBe('stable');
+    expect(hx.pcs[0]!.transceivers[0]).toMatchObject({ direction: 'sendrecv' });
+    expect(hx.pcs[0]!.transceivers[0]!.sender.track).toBe(hx.mics[0]!.tracks[0]);
+    expect(String(hx.pcs[0]!.remoteDescription?.sdp)).toContain('a=sendrecv');
+    expect(errorsX).toEqual([{ code: 'mic-denied' }]); // the join's, nothing since
+    expect(errorsY).toEqual([]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(offers(cx)).toHaveLength(3); // settled: no more offers
     ex.dispose();
     ey.dispose();
   });

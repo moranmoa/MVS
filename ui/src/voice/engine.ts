@@ -1604,6 +1604,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     active = false;
     generation++;
     offering.clear();
+    latestState = null;
     micPending = null;
     for (const p of [...peers.values()]) dropPeer(p);
     stopB();

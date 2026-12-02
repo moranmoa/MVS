@@ -8,6 +8,8 @@
 # `--cfg nightly` passed by hand, fails the job.
 #
 # Run from the repo root; it asks the rustc that cargo uses in core/.
+# infra/relay/Dockerfile carries an inlined copy (its build context is
+# infra/relay, so it can't run this file): change both together.
 set -euo pipefail
 
 cd "$(dirname "$0")/../../core"

@@ -7,6 +7,20 @@ ARG CARGO_BUILD_JOBS=4
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# Stable rustc only: core/deny.toml ignores RUSTSEC-2026-0620 (curve25519-dalek's
+# nightly-only AVX-512 backend), which holds only on a stable rustc without
+# --cfg nightly. The same check as .github/scripts/check-stable-rustc.sh,
+# inlined because this build's context is infra/relay; keep the two in step.
+RUN release="$(rustc -vV | sed -n 's/^release: //p')"; \
+    if ! printf '%s' "$release" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then \
+      echo "error: rustc $release is not a stable release (RUSTSEC-2026-0620 ignore)" >&2; exit 1; \
+    fi; \
+    flags="${RUSTFLAGS:-} ${CARGO_ENCODED_RUSTFLAGS:-} ${CARGO_BUILD_RUSTFLAGS:-} $(env | sed -n 's/^CARGO_TARGET_[A-Z0-9_]*_RUSTFLAGS=//p')"; \
+    config="$(cat .cargo/config.toml .cargo/config "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config" 2>/dev/null || true)"; \
+    if printf '%s\n%s\n' "$flags" "$config" | grep -Eq -- 'cfg[^a-z]*nightly'; then \
+      echo "error: --cfg nightly is set; that enables curve25519-dalek's nightly-only backend" >&2; exit 1; \
+    fi; \
+    echo "ok: rustc $release (stable), no --cfg nightly"
 # --locked: exactly the dependency versions in the committed Cargo.lock.
 # The tests run here so the CI image build covers them.
 RUN cargo test --release --locked && cargo build --release --locked

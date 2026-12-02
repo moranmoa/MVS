@@ -2061,6 +2061,8 @@ impl Task {
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(Command::Shutdown { reply }) => {
+                        // R1b: the router mapping goes first (PM4, TL B4).
+                        self.portmap_shutdown().await;
                         drop(self.swarm);
                         drop(self.store);
                         let _ = reply.send(());
@@ -2287,7 +2289,11 @@ impl Task {
                 let _ = reply.send(self.port_map.state);
             }
             #[cfg(any(test, feature = "test-util"))]
-            Command::TestPortMapGateway { gateway, client } => self.port_map.test_gateway = Some((gateway, client)),
+            Command::TestPortMapGateway { gateway, client } => {
+                self.port_map.test_gateway = Some((gateway, client));
+                self.port_map.gateway = None;
+                self.port_map.via = None;
+            }
             Command::TestBeaconBound { reply } => {
                 let _ = reply.send(self.beacon.is_some());
             }
@@ -5958,8 +5964,9 @@ pub enum PortMapState {
 #[derive(Default)]
 struct PortMap {
     state: PortMapState,
-    /// Per transport: our internal port, the grant, when to renew.
-    live: HashMap<crate::portmap::Proto, (u16, crate::portmap::Granted, Instant)>,
+    /// Per transport: our internal port, the grant, when to renew, when it
+    /// lapses.
+    live: HashMap<crate::portmap::Proto, (u16, crate::portmap::Granted, Instant, Instant)>,
     /// The external address last granted (PM9: a change drops R1's proof).
     external: Option<std::net::Ipv4Addr>,
     /// The gateway and our LAN address used for the live mapping.
@@ -6018,19 +6025,63 @@ impl Task {
 
     /// The live TCP mapping: (internal, external) port.
     fn mapped_tcp(&self) -> Option<(u16, u16)> {
-        self.port_map.live.get(&crate::portmap::Proto::Tcp).map(|(internal, granted, _)| (*internal, granted.port))
+        self.port_map.live.get(&crate::portmap::Proto::Tcp).map(|(internal, granted, ..)| (*internal, granted.port))
     }
 
-    fn portmap_spawn(&mut self, proto: crate::portmap::Proto, port: u16, lifetime: u32) {
+    /// The live mapping's PCP nonce, for its renewal or delete (TL B2).
+    fn portmap_nonce(&self, proto: crate::portmap::Proto) -> Option<[u8; 12]> {
+        self.port_map
+            .live
+            .get(&proto)
+            .filter(|(_, granted, ..)| granted.via == crate::portmap::Via::Pcp)
+            .map(|(_, granted, ..)| granted.nonce)
+    }
+
+    fn portmap_spawn(&mut self, proto: crate::portmap::Proto, port: u16, lifetime: u32, nonce: Option<[u8; 12]>) {
         let Some((gateway, client)) = self.port_map.gateway else { return };
         let via = self.port_map.via;
         let tx = self.portmap_tx.clone();
         self.port_map.in_flight += 1;
         tokio::spawn(async move {
-            let result =
-                crate::portmap::exchange(gateway, client, proto, port, lifetime, via, crate::portmap::BUDGET).await;
+            let result = crate::portmap::exchange(gateway, client, proto, port, lifetime, via, nonce, crate::portmap::BUDGET)
+                .await;
             let _ = tx.send((proto, port, lifetime, result));
         });
+    }
+
+    /// A mapping that lapsed or couldn't be renewed: no longer ours, so its
+    /// external port no longer counts, and a proof that rested on it goes
+    /// (TL B3, SL on #646: PM5).
+    fn portmap_forget(&mut self, proto: crate::portmap::Proto) {
+        let Some((_, granted, ..)) = self.port_map.live.remove(&proto) else { return };
+        let via_mapping = proto == crate::portmap::Proto::Tcp
+            && self.reachable.as_ref().is_some_and(|(addr, _)| addr.iter().any(|p| p == Protocol::Tcp(granted.port)));
+        if via_mapping {
+            self.reachable = None;
+            self.apply_member_relay();
+        }
+        if self.port_map.live.is_empty() {
+            self.port_map.external = None;
+        }
+    }
+
+    /// Shutdown (TL B4): delete what is mapped, waiting at most about 2 s.
+    /// A mapping left behind lapses within its lease (at most 1 h); at the
+    /// next start our request for the same port takes it over (NAT-PMP,
+    /// UPnP), and a PCP one, whose nonce isn't kept, lapses (SL on #646).
+    async fn portmap_shutdown(&mut self) {
+        let Some((gateway, client)) = self.port_map.gateway else { return };
+        let via = self.port_map.via;
+        let deletes: Vec<_> = self
+            .port_map
+            .live
+            .drain()
+            .map(|(proto, (internal, granted, ..))| {
+                let nonce = (granted.via == crate::portmap::Via::Pcp).then_some(granted.nonce);
+                crate::portmap::exchange(gateway, client, proto, internal, 0, via, nonce, Duration::from_secs(1))
+            })
+            .collect();
+        let _ = tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(deletes)).await;
     }
 
     /// Every second: ask, renew at half the lease, or remove.
@@ -6055,11 +6106,20 @@ impl Task {
             self.port_map.next_try = Some(now + Duration::from_secs(600));
             return;
         }
+        // A lease that ran out without a renewal: gone (TL B3).
+        let lapsed: Vec<crate::portmap::Proto> =
+            self.port_map.live.iter().filter(|(_, (.., lapses))| now >= *lapses).map(|(proto, _)| *proto).collect();
+        for proto in lapsed {
+            self.portmap_forget(proto);
+        }
         let lease = crate::portmap::LEASE.as_secs() as u32;
         for (proto, port) in self.map_ports() {
-            let due = self.port_map.live.get(&proto).is_none_or(|(internal, _, renew)| now >= *renew || *internal != port);
+            let due = self.port_map.live.get(&proto).is_none_or(|(internal, _, renew, _)| now >= *renew || *internal != port);
             if due {
-                self.portmap_spawn(proto, port, lease);
+                // A renewal of the same port reuses the mapping's nonce (B2).
+                let same = self.port_map.live.get(&proto).is_some_and(|(internal, ..)| *internal == port);
+                let nonce = if same { self.portmap_nonce(proto) } else { None };
+                self.portmap_spawn(proto, port, lease, nonce);
             }
         }
         if self.port_map.in_flight > 0 && self.port_map.live.is_empty() {
@@ -6071,12 +6131,20 @@ impl Task {
     /// say-so gone), best effort, and forgets it. A confirmation that rested
     /// on it goes too (PM9).
     fn portmap_stop(&mut self) {
-        let live: Vec<(crate::portmap::Proto, u16, u16)> =
-            self.port_map.live.drain().map(|(proto, (internal, granted, _))| (proto, internal, granted.port)).collect();
-        for (proto, internal, _) in &live {
-            self.portmap_spawn(*proto, *internal, 0);
+        let live: Vec<(crate::portmap::Proto, u16, u16, Option<[u8; 12]>)> = self
+            .port_map
+            .live
+            .drain()
+            .map(|(proto, (internal, granted, ..))| {
+                let nonce = (granted.via == crate::portmap::Via::Pcp).then_some(granted.nonce);
+                (proto, internal, granted.port, nonce)
+            })
+            .collect();
+        for (proto, internal, _, nonce) in &live {
+            // The delete carries the mapping's own PCP nonce (TL B2).
+            self.portmap_spawn(*proto, *internal, 0, *nonce);
         }
-        let mapped_tcp = live.iter().find(|(p, ..)| *p == crate::portmap::Proto::Tcp).map(|(.., ext)| *ext);
+        let mapped_tcp = live.iter().find(|(p, ..)| *p == crate::portmap::Proto::Tcp).map(|(_, _, ext, _)| *ext);
         let via_mapping = self.reachable.as_ref().is_some_and(|(addr, _)| {
             mapped_tcp.is_some_and(|ext| addr.iter().any(|p| p == Protocol::Tcp(ext)))
         });
@@ -6096,8 +6164,9 @@ impl Task {
         }
         // Stopped meanwhile: undo it.
         if !self.port_map_allowed() {
-            if result.is_ok() {
-                self.portmap_spawn(proto, internal, 0);
+            if let Ok(granted) = &result {
+                let nonce = (granted.via == crate::portmap::Via::Pcp).then_some(granted.nonce);
+                self.portmap_spawn(proto, internal, 0, nonce);
             }
             return;
         }
@@ -6106,12 +6175,23 @@ impl Task {
             Ok(granted) => {
                 // PM2: compared with what members (2 or more) observe for us;
                 // with fewer it's unverified, and only R1 can prove it (A3).
-                let observed: Vec<std::net::IpAddr> =
-                    self.observed_by.iter().filter(|(_, seen)| seen.len() >= 2).map(|(ip, _)| *ip).collect();
+                // Only how the internet sees us: a LAN or loopback view says
+                // nothing (a shared 100.64/10 view still counts: CGNAT).
+                let internet = |ip: &std::net::IpAddr| match ip {
+                    std::net::IpAddr::V4(v4) => !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()),
+                    std::net::IpAddr::V6(_) => false,
+                };
+                let observed: Vec<std::net::IpAddr> = self
+                    .observed_by
+                    .iter()
+                    .filter(|(ip, seen)| seen.len() >= 2 && internet(ip))
+                    .map(|(ip, _)| *ip)
+                    .collect();
                 if !crate::portmap::external_ok(granted.external, &observed) {
                     debug!("port mapping: double NAT or CGNAT, removed");
-                    self.portmap_spawn(proto, internal, 0);
-                    self.port_map.live.clear();
+                    let nonce = (granted.via == crate::portmap::Via::Pcp).then_some(granted.nonce);
+                    self.portmap_spawn(proto, internal, 0, nonce);
+                    self.portmap_stop();
                     self.port_map.state = PortMapState::NotPossible;
                     self.port_map.next_try = Some(now + Duration::from_secs(1800));
                     return;
@@ -6123,11 +6203,17 @@ impl Task {
                 }
                 self.port_map.external = Some(granted.external);
                 self.port_map.via = Some(granted.via);
-                self.port_map.live.insert(proto, (internal, granted, now + granted.lifetime / 2));
+                self.port_map.live.insert(proto, (internal, granted, now + granted.lifetime / 2, now + granted.lifetime));
                 if let Some((_, external)) = self.mapped_tcp() {
                     self.port_map.state = PortMapState::On { port: external };
                 }
                 debug!(external_port = granted.port, "port mapping granted");
+            }
+            // A failed renewal: the mapping is no longer ours (TL B3).
+            Err(_) if self.port_map.live.contains_key(&proto) => {
+                self.portmap_forget(proto);
+                self.port_map.state = PortMapState::Refused;
+                self.port_map.next_try = Some(now + Duration::from_secs(600));
             }
             Err(crate::portmap::Refusal::Refused) => {
                 self.port_map.state = PortMapState::Refused;

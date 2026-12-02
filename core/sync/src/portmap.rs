@@ -48,6 +48,9 @@ pub(crate) struct Granted {
     pub port: u16,
     pub lifetime: Duration,
     pub via: Via,
+    /// PCP: the nonce this mapping was made with; its renewals and its
+    /// delete must carry it (RFC 6887 §11.2; TL B2 on #646). Zero otherwise.
+    pub nonce: [u8; 12],
 }
 
 /// Why no mapping.
@@ -114,7 +117,7 @@ pub(crate) fn pcp_answer(b: &[u8], nonce: [u8; 12], proto: Proto, port: u16) -> 
     let external_port = u16::from_be_bytes([b[42], b[43]]);
     let ip: [u8; 16] = b[44..60].try_into().ok()?;
     let external = Ipv6Addr::from(ip).to_ipv4_mapped()?;
-    Some(Ok(Granted { external, port: external_port, lifetime: Duration::from_secs(lifetime.into()), via: Via::Pcp }))
+    Some(Ok(Granted { external, port: external_port, lifetime: Duration::from_secs(lifetime.into()), via: Via::Pcp, nonce }))
 }
 
 // ---- NAT-PMP (RFC 6886) ---------------------------------------------------
@@ -263,6 +266,7 @@ fn lease_ok(granted: Granted, asked: u32) -> Result<Granted, Refusal> {
 /// SL A1 on #646: the socket is bound to `client` (the LAN interface) and
 /// connected to `gateway` (the default gateway, port 5351), so the system
 /// drops anything from another source; it's closed when this returns.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn exchange(
     gateway: SocketAddr,
     client: Ipv4Addr,
@@ -270,12 +274,13 @@ pub(crate) async fn exchange(
     port: u16,
     lifetime: u32,
     prefer: Option<Via>,
+    nonce: Option<[u8; 12]>,
     budget: Duration,
 ) -> Result<Granted, Refusal> {
     let pcp = if prefer == Some(Via::Upnp) {
         Err(Refusal::NoAnswer)
     } else {
-        pcp_natpmp(gateway, client, proto, port, lifetime, prefer, budget).await
+        pcp_natpmp(gateway, client, proto, port, lifetime, prefer, nonce, budget).await
     };
     // R1b-2: neither PCP nor NAT-PMP here; UPnP IGD, the common case.
     let granted = match (pcp, gateway.ip()) {
@@ -286,6 +291,9 @@ pub(crate) async fn exchange(
     granted.and_then(|g| lease_ok(g, lifetime))
 }
 
+/// PCP then NAT-PMP. `nonce`: the mapping's own, to renew or delete it
+/// (TL B2); `None` makes a fresh one for a new mapping.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn pcp_natpmp(
     gateway: SocketAddr,
     client: Ipv4Addr,
@@ -293,14 +301,18 @@ pub(crate) async fn pcp_natpmp(
     port: u16,
     lifetime: u32,
     prefer: Option<Via>,
+    nonce: Option<[u8; 12]>,
     budget: Duration,
 ) -> Result<Granted, Refusal> {
     let deadline = tokio::time::Instant::now() + budget;
     let socket = tokio::net::UdpSocket::bind((client, 0)).await.map_err(|_| Refusal::NoAnswer)?;
     socket.connect(gateway).await.map_err(|_| Refusal::NoAnswer)?;
     if prefer != Some(Via::NatPmp) {
-        let mut nonce = [0u8; 12];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        let nonce = nonce.unwrap_or_else(|| {
+            let mut fresh = [0u8; 12];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut fresh);
+            fresh
+        });
         let request = pcp_request(client, nonce, proto, port, lifetime);
         match ask(&socket, &request, deadline, |b| pcp_answer(b, nonce, proto, port)).await {
             Some(Err(Refusal::NoAnswer)) | None => {}
@@ -315,7 +327,7 @@ pub(crate) async fn pcp_natpmp(
     };
     let request = natpmp_request(proto, port, lifetime);
     match ask(&socket, &request, deadline, |b| natpmp_answer(b, proto, port)).await {
-        Some(Ok((mapped, lifetime))) => Ok(Granted { external, port: mapped, lifetime, via: Via::NatPmp }),
+        Some(Ok((mapped, lifetime))) => Ok(Granted { external, port: mapped, lifetime, via: Via::NatPmp, nonce: [0; 12] }),
         Some(Err(e)) => Err(e),
         None => Err(Refusal::NoAnswer),
     }
@@ -337,12 +349,21 @@ async fn ask<T>(
         }
         let _ = socket.send(request).await;
         let until = (tokio::time::Instant::now() + wait).min(deadline);
-        while let Ok(Ok(len)) = tokio::time::timeout_at(until, socket.recv(&mut buf)).await {
-            if let Some(answer) = read(&buf[..len]) {
-                return Some(answer);
+        loop {
+            match tokio::time::timeout_at(until, socket.recv(&mut buf)).await {
+                Ok(Ok(len)) => {
+                    if let Some(answer) = read(&buf[..len]) {
+                        return Some(answer);
+                    }
+                }
+                // ICMP "port unreachable" (ConnectionRefused or Reset): no
+                // server here. No answer at once, never a resend spin (TL B1
+                // on #646).
+                Ok(Err(_)) => return None,
+                Err(_) => break,
             }
         }
-        wait *= 2;
+        wait = (wait * 2).min(Duration::from_secs(1));
     }
 }
 
@@ -370,7 +391,7 @@ mod tests {
         let req = pcp_request(lan, nonce, Proto::Tcp, 4100, 3600);
         assert_eq!((req[0], req[1], &req[8..24]), (2, 1, &mapped_v6(lan)[..]));
         let ok = pcp_answer(&pcp_reply(&req, 0, ext, 4100), nonce, Proto::Tcp, 4100);
-        assert_eq!(ok, Some(Ok(Granted { external: ext, port: 4100, lifetime: LEASE, via: Via::Pcp })));
+        assert_eq!(ok, Some(Ok(Granted { external: ext, port: 4100, lifetime: LEASE, via: Via::Pcp, nonce })));
         // Another nonce, protocol or port, or a short answer: not ours.
         assert_eq!(pcp_answer(&pcp_reply(&req, 0, ext, 4100), [8; 12], Proto::Tcp, 4100), None);
         assert_eq!(pcp_answer(&pcp_reply(&req, 0, ext, 4100), nonce, Proto::Udp, 4100), None);
@@ -424,9 +445,20 @@ mod tests {
         assert_eq!(parse_proc_route("Iface\tDestination\tGateway\tFlags\n"), None);
     }
 
+    #[tokio::test]
+    async fn icmp_unreachable_is_no_answer_at_once() {
+        // A closed port: the system reports ICMP unreachable on receive
+        // (TL B1 on #646: no resend spin, no overflow).
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let start = std::time::Instant::now();
+        let got = pcp_natpmp(closed, Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, None, Duration::from_secs(10)).await;
+        assert_eq!(got, Err(Refusal::NoAnswer));
+        assert!(start.elapsed() < Duration::from_secs(9), "waited out the budget: {:?}", start.elapsed());
+    }
+
     #[test]
     fn granted_leases_are_capped_and_absurd_ones_refused() {
-        let g = |secs| Granted { external: Ipv4Addr::new(203, 0, 113, 9), port: 1, lifetime: Duration::from_secs(secs), via: Via::Pcp };
+        let g = |secs| Granted { external: Ipv4Addr::new(203, 0, 113, 9), port: 1, lifetime: Duration::from_secs(secs), via: Via::Pcp, nonce: [0; 12] };
         assert_eq!(lease_ok(g(1800), 3600), Ok(g(1800)));
         assert_eq!(lease_ok(g(7200), 3600), Ok(g(3600)));
         assert_eq!(lease_ok(g(0), 3600), Err(Refusal::Refused));
@@ -458,12 +490,12 @@ mod tests {
                 let _ = gw.send_to(&reply, from).await;
             }
         });
-        let got = pcp_natpmp(at, Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, BUDGET).await;
-        assert_eq!(got, Ok(Granted { external: Ipv4Addr::new(203, 0, 113, 9), port: 4100, lifetime: LEASE, via: Via::NatPmp }));
+        let got = pcp_natpmp(at, Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, None, BUDGET).await;
+        assert_eq!(got, Ok(Granted { external: Ipv4Addr::new(203, 0, 113, 9), port: 4100, lifetime: LEASE, via: Via::NatPmp, nonce: [0; 12] }));
         // Nothing listening: no answer, within the budget.
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let start = std::time::Instant::now();
-        let got = pcp_natpmp(silent.local_addr().unwrap(), Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, Duration::from_millis(600)).await;
+        let got = pcp_natpmp(silent.local_addr().unwrap(), Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, None, Duration::from_millis(600)).await;
         assert_eq!(got, Err(Refusal::NoAnswer));
         assert!(start.elapsed() < Duration::from_secs(2));
     }

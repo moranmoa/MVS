@@ -255,7 +255,7 @@ pub(crate) async fn map_with(service: &Service, client: Ipv4Addr, proto: Proto, 
         let args = [("NewRemoteHost", String::new()), ("NewExternalPort", port.to_string()), ("NewProtocol", protocol)];
         let (status, _) = http(service.host, soap(service, "DeletePortMapping", &args)).await.ok_or(Refusal::NoAnswer)?;
         return if status == 200 {
-            Ok(Granted { external: Ipv4Addr::UNSPECIFIED, port, lifetime: Duration::ZERO, via: Via::Upnp })
+            Ok(Granted { external: Ipv4Addr::UNSPECIFIED, port, lifetime: Duration::ZERO, via: Via::Upnp, nonce: [0; 12] })
         } else {
             Err(Refusal::Refused)
         };
@@ -281,7 +281,7 @@ pub(crate) async fn map_with(service: &Service, client: Ipv4Addr, proto: Proto, 
         // Includes 725 (only permanent leases): never mapped forever (PM4).
         return Err(Refusal::Refused);
     }
-    Ok(Granted { external, port, lifetime: Duration::from_secs(LEASE.min(lifetime).into()), via: Via::Upnp })
+    Ok(Granted { external, port, lifetime: Duration::from_secs(LEASE.min(lifetime).into()), via: Via::Upnp, nonce: [0; 12] })
 }
 
 /// The whole UPnP path: discover, read the description, then map or

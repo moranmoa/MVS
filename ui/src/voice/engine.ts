@@ -92,6 +92,8 @@ export interface PeerDiagnostics {
    * (our relay), `member-circuit` (a member's relay), `none` (no path yet).
    */
   route: VoiceRoute;
+  /** QA P1: attaching a late mic to this connection failed; the error's name only (e.g. InvalidStateError). */
+  micAttachError?: string;
 }
 
 export type VoiceRoute = 'lan-webrtc' | 'direct' | 'circuit' | 'member-circuit' | 'none';
@@ -276,6 +278,8 @@ interface Peer {
   recovery: { giveUp: ReturnType<typeof setTimeout>; resend: ReturnType<typeof setInterval> | null } | null;
   /** Offerer: a late mic made the transceiver sendrecv; re-offer once the connection is verified and stable. */
   reofferOwed?: boolean;
+  /** Diagnostics: a late mic's replaceTrack failed; the error's name only. */
+  micAttachError?: string;
   /** A short wait on `disconnected` before restarting: it often comes back by itself. */
   grace: ReturnType<typeof setTimeout> | null;
   /** G-81 diagnostics: when this connection started, how long to connect, what I gathered. */
@@ -746,15 +750,27 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
    * same connection (after the current exchange, if one is in flight); as the
    * answerer I can't (glare rule), so the user is asked to rejoin to talk.
    */
+  /** A DOMException's name for diagnostics; nothing else from the error (it can carry device labels). */
+  function errorName(e: unknown): string {
+    const name = (e as { name?: unknown })?.name;
+    return typeof name === 'string' && /^[A-Za-z]{1,40}$/.test(name) ? name : 'Error';
+  }
+
   function attachLateMic() {
     const track = micTrack();
     if (!track || !local) return;
     let answererStuck = false;
     for (const p of peers.values()) {
       if (p.closed) continue;
+      // An answerer that hasn't answered yet binds the mic in bindAnswerTransceiver.
+      if (!p.offerer && p.pc.signalingState === 'have-remote-offer') continue;
       const t = p.pc.getTransceivers().find((x) => x.currentDirection !== 'stopped' && (x.receiver.track?.kind ?? 'audio') === 'audio');
       if (!t) continue;
-      if (t.sender.track !== track) void t.sender.replaceTrack(track).catch(() => {});
+      if (t.sender.track !== track) {
+        void t.sender.replaceTrack(track).catch((e: unknown) => {
+          p.micAttachError = errorName(e);
+        });
+      }
       try {
         t.sender.setStreams?.(local);
       } catch {
@@ -1139,11 +1155,16 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     await core.sendSignal(peer.id, kind, sdp);
   }
 
+  /** The mic start() is opening, bounded by micWaitMs. */
+  function waitForMic(): Promise<unknown> {
+    return Promise.race([micPending, new Promise((r) => setTimeout(r, micWaitMs))]);
+  }
+
   async function offerTo(id: Id, attempt = 1) {
     if (micPending && attempt === 1) {
       const gen = generation;
       offering.add(id);
-      await Promise.race([micPending, new Promise((r) => setTimeout(r, micWaitMs))]);
+      await waitForMic();
       offering.delete(id);
       if (gen !== generation || !active || peers.has(id) || !members.has(id) || refused.has(id)) return;
     }
@@ -1253,6 +1274,11 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
         const peer = createPeer(signal.from, false);
         if (!(await applyRemote(peer, 'offer', signal.payload))) return;
         if (peer.closed) return;
+        // QA P1: my mic is still opening (I joined just now): answer with it, not receive-only.
+        if (micPending) {
+          await waitForMic();
+          if (peer.closed) return;
+        }
         if (!(await bindAnswerTransceiver(peer))) return dropPeer(peer, 'peer-failed');
         if (peer.closed) return;
         await sendDescription(peer, 'answer');
@@ -1690,6 +1716,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
           gatherMs: p.gatherMs,
           setupMs: p.setupMs,
           route: 'lan-webrtc',
+          ...(p.micAttachError ? { micAttachError: p.micAttachError } : {}),
         };
         if (stunConfigured && p.gathered) out.stunAnswered = out.stunAnswered === true || p.gathered.srflx > 0;
       }

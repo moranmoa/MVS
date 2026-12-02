@@ -1051,20 +1051,84 @@ describe('voice engine', () => {
     ey.dispose();
   });
 
-  it('late mic: an answerer whose mic lands after it answered keeps the rejoin-to-talk path', async () => {
-    const { hx, hy, cx, cy, ex, ey, errorsY } = await lateMicPair({ micDelayMs: 800, answererLate: true });
+  it('late mic: an answerer (higher identity) whose mic is still opening answers with it: sendrecv, no rejoin', async () => {
+    const { hx, hy, cx, cy, ex, ey, errorsY } = await lateMicPair({ micDelayMs: 500, answererLate: true });
     const joining = ey.attach(cy.state(), B);
     await flush();
-    cy.emitState(cy.state()); // call.state mid-open: B knows A and answers its offer
+    cy.emitState(cy.state()); // call.state mid-open: B knows A and gets its offer
     await ex.attach(cx.state(), A);
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(cy.sent).toEqual([]); // not answered receive-only
+    await joining;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(hy.pcs).toHaveLength(1);
+    expect(hy.pcs[0]!.transceivers[0]).toMatchObject({ direction: 'sendrecv' });
+    expect(hy.pcs[0]!.transceivers[0]!.sender.track).toBe(hy.mics[0]!.tracks[0]);
+    const answers = cy.sent.filter((x) => x.kind === 'answer');
+    expect(answers).toHaveLength(1);
+    expect(answers[0]!.payload).toContain('a=sendrecv');
+    expect(errorsY).toEqual([]);
+    expect(offers(cy)).toEqual([]); // the answerer never offers (glare rule)
+    expect(hx.pcs).toHaveLength(1);
+    expect(hx.audios).toHaveLength(1); // A hears B
+    ex.dispose();
+    ey.dispose();
+  });
+
+  it('late mic: an offerer that left while the answerer waited for its mic gets no answer', async () => {
+    const { hy, cx, cy, ex, ey, errorsY } = await lateMicPair({ micDelayMs: 600, answererLate: true });
+    const joining = ey.attach(cy.state(), B);
+    await flush();
+    cy.emitState(cy.state());
+    await ex.attach(cx.state(), A);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(hy.pcs).toHaveLength(1);
+    cy.emitState({ ...cy.state(), participants: cy.state().participants.filter((x) => x.identity !== A) });
+    expect(hy.pcs[0]!.closed).toBe(true);
+    const bound = hy.pcs[0]!.transceivers[0]!.sender;
+    await joining;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(cy.sent).toEqual([]);
+    expect(bound.track).toBeNull(); // the closed connection was left alone
+    expect(errorsY).toEqual([]);
+    ex.dispose();
+    ey.dispose();
+  });
+
+  it('late mic: an answerer whose mic lands after the wait keeps the rejoin-to-talk path', async () => {
+    const { hx, hy, cx, cy, ex, ey, errorsY } = await lateMicPair({ micDelayMs: 500, micWaitMs: 30, answererLate: true });
+    const joining = ey.attach(cy.state(), B);
+    await flush();
+    cy.emitState(cy.state());
+    await ex.attach(cx.state(), A);
+    await new Promise((r) => setTimeout(r, 200));
     expect(hy.pcs).toHaveLength(1);
     expect(hy.pcs[0]!.transceivers[0]).toMatchObject({ direction: 'recvonly' });
     await joining;
     await flush();
     expect(errorsY).toEqual([{ code: 'rejoin-to-talk' }]);
-    expect(offers(cy)).toEqual([]); // the answerer never offers (glare rule)
+    expect(offers(cy)).toEqual([]);
     expect(hx.pcs).toHaveLength(1);
+    ex.dispose();
+    ey.dispose();
+  });
+
+  it('late mic: a failed replaceTrack shows in the diagnostics, by error name only', async () => {
+    const { hx, cx, cy, ex, ey } = await lateMicPair({ micDelayMs: 800, micWaitMs: 30 });
+    await ey.attach(cy.state(), B);
+    const joining = ex.attach(cx.state(), A);
+    await flush();
+    cx.emitState(cx.state());
+    await new Promise((r) => setTimeout(r, 150));
+    const sender = hx.pcs[0]!.transceivers[0]!.sender;
+    sender.replaceTrack = async () => {
+      throw Object.assign(new Error('Built-in Mic (secret label)'), { name: 'InvalidStateError' });
+    };
+    await joining;
+    await flush();
+    const d = await ex.diagnostics();
+    expect(d.peers[B]!.micAttachError).toBe('InvalidStateError');
+    expect(JSON.stringify(d)).not.toContain('secret');
     ex.dispose();
     ey.dispose();
   });

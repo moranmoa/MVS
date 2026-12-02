@@ -5,7 +5,7 @@
 // language decides, as the renderer's own default does ("system, else English").
 
 const TEXT = {
-  he: { open: 'פתיחה', cancel: 'ביטול', message: 'לפתוח את הקישור בדפדפן?' },
+  he: { open: 'פתיחה', cancel: 'ביטול', message: 'לפתוח את הקישור בדפדפן?\u200f' },
   en: { open: 'Open', cancel: 'Cancel', message: 'Open this link in your browser?' },
 };
 

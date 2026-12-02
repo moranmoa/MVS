@@ -11,7 +11,7 @@ const HREF = 'https://xn--80ak6aa92e.com/';
 
 test('Hebrew: the prompt, Open and Cancel in Hebrew; Cancel is the default; the link as parsed', () => {
   const o = confirmOptions('he', HREF);
-  assert.equal(o.message, 'לפתוח את הקישור בדפדפן?');
+  assert.equal(o.message, 'לפתוח את הקישור בדפדפן?\u200f');
   assert.deepEqual(o.buttons, ['פתיחה', 'ביטול']);
   assert.equal(o.defaultId, 1);
   assert.equal(o.cancelId, 1);

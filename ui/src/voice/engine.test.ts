@@ -378,7 +378,7 @@ interface Harness {
 }
 
 function fakeEnv(
-  opts: { micError?: string; micDelayMs?: number; webAudio?: { sinkFails?: boolean; loopback?: boolean } } = {},
+  opts: { micError?: string; micDelayMs?: number; micDelays?: number[]; webAudio?: { sinkFails?: boolean; loopback?: boolean } } = {},
 ): Harness {
   let onChange: (() => void) | null = null;
   let onNet: (() => void) | null = null;
@@ -407,7 +407,8 @@ function fakeEnv(
       return pc as unknown as RTCPeerConnection;
     },
     getUserMedia: async (c) => {
-      if (opts.micDelayMs) await new Promise((r) => setTimeout(r, opts.micDelayMs));
+      const delay = opts.micDelays?.shift() ?? opts.micDelayMs;
+      if (delay) await new Promise((r) => setTimeout(r, delay));
       if (opts.micError) throw Object.assign(new Error('no'), { name: opts.micError });
       const wanted = ((c.audio as MediaTrackConstraints | undefined)?.deviceId as { exact?: string } | undefined)?.exact;
       h.asked.push(wanted);
@@ -910,6 +911,18 @@ describe('voice engine', () => {
   }
   const offers = (c: FakeCore) => c.sent.filter((x) => x.kind === 'offer');
 
+  /** The first getUserMedia takes `ms`; later ones are immediate. */
+  const slowFirst = <T extends (...a: never[]) => Promise<unknown>>(f: T, ms: number): T => {
+    let first = true;
+    return (async (...a: Parameters<T>) => {
+      if (first) {
+        first = false;
+        await new Promise((r) => setTimeout(r, ms));
+      }
+      return f(...a);
+    }) as T;
+  };
+
   /** Connections in this environment never reach DTLS (stay unverified). */
   const neverConnects = (h: Harness) => {
     const make = h.env.createPeerConnection;
@@ -994,6 +1007,109 @@ describe('voice engine', () => {
     ex.dispose();
     ey.dispose();
   });
+
+
+  it('late mic (TL B1): a device chosen while the mic is still opening waits for it; every track stops on leave()', async () => {
+    // The join's open is slow; the device change's open would land first.
+    const h = fakeEnv({ micDelays: [400, 20] });
+    const core = new FakeCore(A, [A, B]);
+    const engine = createVoiceEngine(core, { env: h.env });
+    const joining = engine.attach(core.state(), A);
+    await flush(2);
+    const choosing = engine.setInputDevice('mic1');
+    await joining;
+    await choosing;
+    await flush();
+    expect(h.mics.length).toBeGreaterThan(0);
+    await engine.leave();
+    for (const m of h.mics) for (const t of m.tracks) expect(t.stopped).toBe(true);
+    engine.dispose();
+  });
+
+  it('late mic (TL S1): a quick rejoin while an offer waited for the mic still offers to everyone', async () => {
+    const { hx, cx, cy, ex, ey } = await lateMicPair({ micDelayMs: 0 });
+    (hx as unknown as { env: { getUserMedia: unknown } }).env.getUserMedia = slowFirst(hx.env.getUserMedia, 400);
+    await ey.attach(cy.state(), B);
+    void ex.attach(cx.state(), A);
+    await flush();
+    cx.emitState(cx.state()); // an offer to B now waits for the mic
+    await flush(2);
+    ex.detach();
+    await ex.attach(cx.state(), A); // rejoin: this mic opens at once
+    await new Promise((r) => setTimeout(r, 600)); // the first wait ends too
+    expect(offers(cx)).toHaveLength(1);
+    expect(hx.pcs.filter((pc) => !pc.closed)).toHaveLength(1);
+    ex.dispose();
+    ey.dispose();
+  });
+
+  it('late mic (TL S2): a re-offer whose send failed stays owed and goes out after the next answer', async () => {
+    vi.useFakeTimers();
+    const xo: { micError?: string } = { micError: 'NotAllowedError' };
+    const { hx, hy, cx, cy, ex, ey } = pair([A, B], {}, xo);
+    await ex.attach(cx.state(), A);
+    await ey.attach(cy.state(), B);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(hx.pcs[0]!.connectionState).toBe('connected');
+    const send = cx.sendSignal.bind(cx);
+    let failNext = true;
+    cx.sendSignal = async (to, kind, payload) => {
+      if (kind === 'offer' && failNext) {
+        failNext = false;
+        throw new Error('core busy');
+      }
+      return send(to, kind, payload);
+    };
+    delete xo.micError;
+    await ex.setInputDevice('mic1');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(offers(cx)).toHaveLength(1); // the re-offer failed to go out
+    // The next exchange (an ICE restart) releases it.
+    for (const pc of [hx.pcs[0]!, hy.pcs[0]!]) {
+      pc.connectionState = 'disconnected';
+      (pc.onconnectionstatechange as (() => void) | null)?.();
+    }
+    await vi.advanceTimersByTimeAsync(2_100);
+    const after = offers(cx);
+    expect(after.length).toBeGreaterThanOrEqual(3); // the restart's offer, then the owed one
+    expect(after.at(-1)!.payload).toContain('a=sendrecv');
+    expect(hx.pcs).toHaveLength(1);
+    ex.dispose();
+    ey.dispose();
+  });
+
+  for (const cert of ['same', 'other'] as const) {
+    it(`late mic (SL): a re-offer renegotiated before the certificate check plays nothing until it passes (${cert} certificate)`, async () => {
+      const { hy, cx, cy, ex, ey } = pair();
+      neverConnects(hy);
+      const errorsY = record<VoiceError>((cb) => ey.on('error', cb));
+      await ex.attach(cx.state(), A);
+      await ey.attach(cy.state(), B);
+      await flush();
+      const pc = hy.pcs[0]!;
+      cy.emitSignal({ from: A, kind: 'offer', payload: offers(cx)[0]!.payload, fingerprintVerified: true });
+      await flush();
+      expect(hy.pcs).toHaveLength(1); // renegotiated, not yet verified
+      pc.ontrack?.({ track: new FakeTrack(), streams: [new FakeStream()] }); // A's audio arrives
+      await flush();
+      expect(hy.audios).toHaveLength(0); // nothing plays before the check
+      if (cert === 'other') pc.presentedFingerprint = newFingerprint().split(' ').at(-1)!;
+      pc.connectionState = 'connected';
+      (pc.onconnectionstatechange as (() => void) | null)?.();
+      await flush();
+      if (cert === 'same') {
+        expect(pc.closed).toBe(false);
+        expect(hy.audios).toHaveLength(1);
+        expect(errorsY).toEqual([]);
+      } else {
+        expect(pc.closed).toBe(true);
+        expect(hy.audios).toHaveLength(0);
+        expect(errorsY).toEqual([{ code: 'fingerprint-mismatch', peer: A }]);
+      }
+      ex.dispose();
+      ey.dispose();
+    });
+  }
 
   it('late mic: a mic later than the wait re-offers on the same connection, sendrecv, no rejoin', async () => {
     const { hx, hy, cx, cy, ex, ey, errorsX } = await lateMicPair({ micDelayMs: 800, micWaitMs: 30 });

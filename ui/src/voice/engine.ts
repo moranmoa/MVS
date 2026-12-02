@@ -446,7 +446,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
    */
   let micPending: Promise<unknown> | null = null;
   const micWaitMs = options.micWaitMs ?? 2_000;
-  /** Offers waiting for the microphone, so reconcile() doesn't start a second one. */
+  /** Offers waiting for the microphone, so reconcile() doesn't start a second one. This generation only (cleared in stop()). */
   const offering = new Set<Id>();
 
   // ---- G-81 B state ----------------------------------------------------------
@@ -798,7 +798,9 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
   function reofferIfDue(p: Peer) {
     if (!p.reofferOwed || p.closed || !p.offerer || !p.verified || p.pc.signalingState !== 'stable') return;
     p.reofferOwed = false;
-    void sendDescription(p, 'offer').catch(() => {});
+    void sendDescription(p, 'offer').catch(() => {
+      if (!p.closed) p.reofferOwed = true; // TL S2: retried on the next answer or verification
+    });
   }
 
     function micTrack(): MediaStreamTrack | null {
@@ -1165,8 +1167,9 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
       const gen = generation;
       offering.add(id);
       await waitForMic();
+      if (gen !== generation) return; // stop() cleared it; a rejoin's own wait may hold the id now
       offering.delete(id);
-      if (gen !== generation || !active || peers.has(id) || !members.has(id) || refused.has(id)) return;
+      if (!active || peers.has(id) || !members.has(id) || refused.has(id)) return;
     }
     const peer = createPeer(id, true, attempt);
     try {
@@ -1573,6 +1576,8 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     if (!active) return;
     active = false;
     generation++;
+    offering.clear();
+    micPending = null;
     for (const p of [...peers.values()]) dropPeer(p);
     stopB();
     callId = null;
@@ -1632,6 +1637,14 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     async setInputDevice(deviceId) {
       inputId = deviceId || undefined;
       if (!active) return;
+      // TL B1: start() is still opening the mic. Wait for it (it takes the
+      // chosen device next time); otherwise two opens race for `local` and the
+      // loser's stream is never stopped (a live mic after leave()).
+      if (micPending) {
+        const gen = generation;
+        await micPending;
+        if (gen !== generation || !active) return;
+      }
       // A first microphone during the call: attachLateMic() makes the
       // connections send (re-offering where I'm the offerer; an answerer's
       // connection still asks to rejoin to talk). Still no microphone: the

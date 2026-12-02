@@ -2685,3 +2685,55 @@ async fn members_keep_meeting_when_one_of_two_relays_dies() {
         node.shutdown().await.unwrap();
     }
 }
+
+/// Latency probe (devops' latency hunt, 2026-12-02): two bound members on
+/// one relayed connection take turns appending; each delivery's time and
+/// path (gossip push or pull) is printed. The relay is `MVS_PROBE_RELAY`
+/// (a multiaddr with /p2p/), else an in-process one. Run by hand:
+/// `cargo test -p sync --test relay -- --ignored --nocapture latency_probe`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn latency_probe_over_one_relayed_connection() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("PROBE_LOG").unwrap_or_else(|_| "warn".into()))
+        .with_test_writer()
+        .try_init();
+    let (relay, _keep) = match std::env::var("MVS_PROBE_RELAY") {
+        Ok(addr) => (addr.parse::<Multiaddr>().unwrap(), None),
+        Err(_) => {
+            let (addr, handle) = voice_relay();
+            (addr, Some(handle))
+        }
+    };
+    let (a, mut ea) = bound_node_events("probe-a", &relay, 81, false, Arc::new(AcceptAll)).await;
+    let (b, mut eb) = bound_node_events("probe-b", &relay, 82, false, Arc::new(AcceptAll)).await;
+    voice_meet(&a, &b, voice_id(81), voice_id(82), false).await;
+    let met = Instant::now();
+    let records = messages(20);
+    let mut rows = Vec::new();
+    for (i, record) in records.into_iter().enumerate() {
+        let (from, to, rx, dir) = if i % 2 == 0 { (&a, &b, &mut eb, "A->B") } else { (&b, &a, &mut ea, "B->A") };
+        let _ = to;
+        let id = record.id();
+        let sent = Instant::now();
+        from.append(record).await.unwrap();
+        let via = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await {
+                    Some(NodeEvent::Stored { record, via, .. }) if record.id() == id => return via,
+                    Some(_) => {}
+                    None => panic!("events closed"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{dir} #{i} not delivered in 15 s"));
+        let row = format!("{dir} #{i:02} t+{:>5} ms  {:>5} ms  {via:?}", met.elapsed().as_millis(), sent.elapsed().as_millis());
+        eprintln!("PROBE {row}");
+        rows.push(row);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    eprintln!("PROBE direct A: {:?}", a.direct_peers().await.unwrap());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

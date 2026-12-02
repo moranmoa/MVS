@@ -77,6 +77,12 @@ describe.each([
     }
   });
 
+  it('relay health chip (relay-health.md §2): its text and icon colours on the chat header', () => {
+    // Low is --danger on the header itself: on --danger-soft the dark theme is 4.43:1, under AA.
+    for (const fg of ['success', 'danger', 'text-muted']) expect(on(fg, surface('bg-main')), `${fg} on bg-main`).toBeGreaterThanOrEqual(4.5);
+    expect(on('warning-text', rgb(t['warning-bg'], surface('bg-main'))), 'warning-text on warning-bg').toBeGreaterThanOrEqual(4.5);
+  });
+
   it('accent on accent-soft (mention chips) on the chat and the sidebar', () => {
     for (const s of ['bg-main', 'bg-sidebar']) {
       expect(on('accent', rgb(t['accent-soft'], surface(s))), `accent on accent-soft over ${s}`).toBeGreaterThanOrEqual(4.5);

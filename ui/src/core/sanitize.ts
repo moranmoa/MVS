@@ -641,7 +641,9 @@ export const MEMBER_RELAY_CAP_MAX_MB = 51200;
 
 /** Member relays (slice 1): the whole object, or null to drop it (anything unknown or mistyped). */
 export function cleanMemberRelay(r: unknown): MemberRelay | null {
-  if (!r || typeof r !== 'object' || !onlyKeys(r, ['setting', 'effective', 'reason', 'role', 'disclosureSeen', 'dailyCapMb'])) return null;
+  // Unknown fields are ignored (only the known ones are read), so a newer core's
+  // additions can't blank the Privacy row; unknown values of known fields still drop it.
+  if (!r || typeof r !== 'object') return null;
   const { setting, effective, reason, role, disclosureSeen, dailyCapMb } = r as Record<string, unknown>;
   if (typeof dailyCapMb !== 'number' || !Number.isInteger(dailyCapMb) || dailyCapMb < MEMBER_RELAY_CAP_MIN_MB || dailyCapMb > MEMBER_RELAY_CAP_MAX_MB) return null;
   if (setting !== 'auto' && setting !== 'on' && setting !== 'off') return null;

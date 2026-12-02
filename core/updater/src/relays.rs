@@ -23,6 +23,7 @@
 //! that has moved or been handed to someone else) stops being trusted.
 
 use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -130,14 +131,119 @@ impl RelayListBody {
                 return bad(format!("relay {} needs 1 to {MAX_ADDRS} addresses", r.peer));
             }
             for a in &r.addrs {
-                let printable = a.chars().all(|c| c.is_ascii_graphic());
-                if !a.starts_with('/') || a.len() > MAX_ADDR_LEN || !printable || a.contains("/p2p/") {
-                    return bad(format!("bad address {a:?} for relay {}: a multiaddr without /p2p/", r.peer));
+                if let Err(why) = check_addr(a) {
+                    return bad(format!("bad address {a:?} for relay {}: {why}", r.peer));
                 }
             }
         }
         Ok(())
     }
+}
+
+/// The only address shapes a list may carry: a host, then one transport, and
+/// nothing after it (no `/p2p/`, no `/ws`, no circuit):
+///
+/// - host: `/ip4/<a>`, `/ip6/<a>`, `/dns4/<name>`, `/dns6/<name>` or `/dns/<name>`;
+/// - transport: `/tcp/<port>` or `/udp/<port>/quic-v1`.
+///
+/// IP literals must be public: private, loopback, link-local, CGNAT,
+/// unique-local, multicast, documentation, benchmarking, reserved and
+/// unspecified ranges are refused, so a LAN address is never signed or served.
+pub fn check_addr(addr: &str) -> Result<(), String> {
+    if addr.len() > MAX_ADDR_LEN {
+        return Err(format!("longer than {MAX_ADDR_LEN} bytes"));
+    }
+    let parts: Vec<&str> = addr.split('/').collect();
+    // "", host proto, host, transport, port [, "quic-v1"]
+    let transport_ok = match parts.as_slice() {
+        ["", _, _, "tcp", port] => check_port(port),
+        ["", _, _, "udp", port, "quic-v1"] => check_port(port),
+        _ => return Err("not /<ip4|ip6|dns4|dns6|dns>/<host>/tcp/<port> or .../udp/<port>/quic-v1".into()),
+    };
+    transport_ok?;
+    let host = parts[2];
+    match parts[1] {
+        "ip4" => {
+            let ip: Ipv4Addr = host.parse().map_err(|_| format!("{host:?} is not an IPv4 address"))?;
+            check_ipv4(ip)
+        }
+        "ip6" => {
+            let ip: Ipv6Addr = host.parse().map_err(|_| format!("{host:?} is not an IPv6 address"))?;
+            check_ipv6(ip)
+        }
+        "dns4" | "dns6" | "dns" => check_dns_name(host),
+        other => Err(format!("unsupported protocol /{other}")),
+    }
+}
+
+fn check_port(port: &str) -> Result<(), String> {
+    let ok = !port.is_empty() && !port.starts_with('0') && port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit());
+    match port.parse::<u32>() {
+        Ok(n) if ok && (1..=65_535).contains(&n) => Ok(()),
+        _ => Err(format!("bad port {port:?}")),
+    }
+}
+
+fn check_ipv4(ip: Ipv4Addr) -> Result<(), String> {
+    let [a, b, c, _] = ip.octets();
+    let refused = ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || a == 0 // "this network"
+        || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments 192.0.0.0/24
+        || (a == 198 && (b == 18 || b == 19)) // benchmarking 198.18.0.0/15
+        || a >= 240; // reserved 240.0.0.0/4
+    if refused {
+        return Err(format!("{ip} is not a public address"));
+    }
+    Ok(())
+}
+
+fn check_ipv6(ip: Ipv6Addr) -> Result<(), String> {
+    let seg = ip.segments();
+    // Global unicast only (2000::/3): that excludes loopback, unspecified,
+    // IPv4-mapped, unique-local (fc00::/7), link-local (fe80::/10) and
+    // multicast (ff00::/8) in one rule. Then documentation (2001:db8::/32)
+    // and the 6to4 / Teredo tunnels that embed some other address.
+    let refused = (seg[0] & 0xe000) != 0x2000
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || (seg[0] == 0x2001 && seg[1] == 0x0000)
+        || seg[0] == 0x2002;
+    if refused {
+        return Err(format!("{ip} is not a public address"));
+    }
+    Ok(())
+}
+
+/// A public DNS name: lower-case letters, digits and hyphens, at least two
+/// labels, a non-numeric top label (so no IP literal hides here), and none
+/// of the names that only resolve on a local network.
+fn check_dns_name(name: &str) -> Result<(), String> {
+    let labels: Vec<&str> = name.split('.').collect();
+    let label_ok = |l: &&str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    if name.len() > 253 || labels.len() < 2 || !labels.iter().all(label_ok) {
+        return Err(format!("{name:?} is not a lower-case DNS name"));
+    }
+    let top = labels[labels.len() - 1];
+    if top.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("{name:?} looks like an IP address, use /ip4"));
+    }
+    const LOCAL: [&str; 7] = ["localhost", "local", "lan", "home", "internal", "intranet", "corp"];
+    if LOCAL.contains(&top) || name.ends_with(".home.arpa") {
+        return Err(format!("{name:?} only resolves on a local network"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,12 +435,104 @@ mod tests {
         assert!(with(&|b| b.relays[0].peer = "not a peer id".into()).is_err(), "peer charset");
         assert!(with(&|b| b.relays[0].peer = "0OIl".into()).is_err(), "not base58");
         assert!(with(&|b| b.relays[0].addrs.clear()).is_err(), "no address");
-        assert!(with(&|b| b.relays[0].addrs = vec!["/ip4/192.0.2.1/tcp/1".into(); MAX_ADDRS + 1]).is_err(), "too many addrs");
+        assert!(with(&|b| b.relays[0].addrs = vec!["/dns4/relay.example.org/tcp/1".into(); MAX_ADDRS + 1]).is_err(), "too many addrs");
         assert!(with(&|b| b.relays[0].addrs[0] = "relay.example.org:4001".into()).is_err(), "not a multiaddr");
         assert!(with(&|b| b.relays[0].addrs[0] = format!("/dns4/relay.example.org/tcp/4001/p2p/{PEER}")).is_err(), "/p2p/ suffix");
         assert!(with(&|b| b.relays[0].addrs[0] = "/dns4/a b/tcp/1".into()).is_err(), "whitespace");
         // Signing refuses a bad body too, so the owner never ships one.
         assert!(SignedRelayList::new(&RelayListBody { v: 1, ..list(NOW, 0) }).is_err());
+    }
+
+    #[test]
+    fn only_public_host_then_one_transport() {
+        // Accepted shapes. The IP literals are arbitrary public addresses,
+        // not ours.
+        for ok in [
+            "/dns4/relay.example.org/tcp/4001",
+            "/dns6/relay.example.org/udp/4001/quic-v1",
+            "/dns/relay-2.example.org/tcp/443",
+            "/ip4/11.1.2.3/tcp/4001",
+            "/ip4/11.1.2.3/udp/65535/quic-v1",
+            "/ip6/2a01:4f8::1/tcp/4001",
+        ] {
+            assert!(check_addr(ok).is_ok(), "{ok} should pass: {:?}", check_addr(ok));
+        }
+        let refused = [
+            // Shape: other protocols, extra or missing parts.
+            "/dns4/relay.example.org/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN",
+            "/dns4/relay.example.org/tcp/443/wss",
+            "/dns4/relay.example.org/tcp/443/ws",
+            "/dns4/relay.example.org/udp/4001",
+            "/dns4/relay.example.org/udp/4001/quic",
+            "/dns4/relay.example.org/udp/4001/quic-v1/webtransport",
+            "/dns4/relay.example.org",
+            "/unix/tmp/relay.sock",
+            "/dnsaddr/relay.example.org/tcp/4001",
+            "/ip4/11.1.2.3/tcp/4001/p2p-circuit",
+            "dns4/relay.example.org/tcp/4001",
+            "relay.example.org:4001",
+            // Ports.
+            "/dns4/relay.example.org/tcp/0",
+            "/dns4/relay.example.org/tcp/65536",
+            "/dns4/relay.example.org/tcp/04001",
+            "/dns4/relay.example.org/tcp/",
+            "/dns4/relay.example.org/tcp/-1",
+            // IPv4 that is not public.
+            "/ip4/10.0.0.1/tcp/4001",
+            "/ip4/172.16.5.4/tcp/4001",
+            "/ip4/192.168.1.10/tcp/4001",
+            "/ip4/127.0.0.1/tcp/4001",
+            "/ip4/169.254.1.1/tcp/4001",
+            "/ip4/100.64.0.1/tcp/4001",
+            "/ip4/100.127.255.254/tcp/4001",
+            "/ip4/224.0.0.1/tcp/4001",
+            "/ip4/192.0.2.1/tcp/4001",
+            "/ip4/198.51.100.1/tcp/4001",
+            "/ip4/203.0.113.1/tcp/4001",
+            "/ip4/198.18.0.1/tcp/4001",
+            "/ip4/0.0.0.0/tcp/4001",
+            "/ip4/0.1.2.3/tcp/4001",
+            "/ip4/255.255.255.255/tcp/4001",
+            "/ip4/240.0.0.1/tcp/4001",
+            "/ip4/192.0.0.8/tcp/4001",
+            "/ip4/010.0.0.1/tcp/4001",
+            // IPv6 that is not public.
+            "/ip6/::1/tcp/4001",
+            "/ip6/::/tcp/4001",
+            "/ip6/fd00::1/tcp/4001",
+            "/ip6/fe80::1/tcp/4001",
+            "/ip6/ff02::1/tcp/4001",
+            "/ip6/2001:db8::1/tcp/4001",
+            "/ip6/::ffff:192.168.1.1/tcp/4001",
+            "/ip6/::ffff:11.1.2.3/tcp/4001",
+            "/ip6/2002:c0a8:101::1/tcp/4001",
+            "/ip6/2001:0:4136:e378::1/tcp/4001",
+            // DNS names that are not public names.
+            "/dns4/localhost/tcp/4001",
+            "/dns4/relay.local/tcp/4001",
+            "/dns4/relay.lan/tcp/4001",
+            "/dns4/nas.home.arpa/tcp/4001",
+            "/dns4/relay.internal/tcp/4001",
+            "/dns4/192.168.1.10/tcp/4001",
+            "/dns4/Relay.Example.org/tcp/4001",
+            "/dns4/relay_1.example.org/tcp/4001",
+            "/dns4/-relay.example.org/tcp/4001",
+            "/dns4/relay..example.org/tcp/4001",
+            "/dns4/relay/tcp/4001",
+        ];
+        for bad in refused {
+            assert!(check_addr(bad).is_err(), "{bad} should be refused");
+        }
+        // And a signed list can't carry one: check() runs inside verify().
+        let mut b = list(NOW, 30);
+        b.relays[0].addrs = vec!["/ip4/192.168.1.10/tcp/4001".into()];
+        assert!(SignedRelayList::new(&b).is_err(), "never signed");
+        let k = key();
+        let mut l = signed(&list(NOW, 30), &k);
+        l.signed = serde_json::to_string(&b).unwrap();
+        l.signatures.clear();
+        l.sign(&k);
+        assert!(matches!(l.verify(&[k.verifying_key()], NOW), Err(Error::Malformed(_))), "never accepted");
     }
 
     #[test]

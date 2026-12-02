@@ -56,12 +56,22 @@ keys"): no agent and no CI job ever creates, sees or holds it.
 
 ## Signing a list (owner, every ≤ 90 days)
 
-`relays.json` lists our public relays (no `/p2p/` suffix; the peer ID goes in
-`peer`):
+`relays.json` lists our public relays. The peer ID goes in `peer`, not in the
+address:
 
 ```json
 [ { "peer": "12D3KooW...", "addrs": [ "/dns4/relay.example.org/tcp/4001" ] } ]
 ```
+
+Each address is a host and one transport, nothing more:
+- the host is `/ip4/…`, `/ip6/…`, `/dns4/…`, `/dns6/…` or `/dns/…`;
+- the transport is `/tcp/<port>` or `/udp/<port>/quic-v1`.
+
+IP literals must be public. Private (LAN), loopback, link-local, CGNAT,
+unique-local, multicast, documentation and other reserved ranges are refused,
+and so are names that only resolve locally (`localhost`, `.local`, `.lan`,
+`.home.arpa`, …). An accidental LAN address can't be signed: the check runs
+before signing, and again in every client's verification.
 
 ```powershell
 # Dry run: checks the list and shows what would be signed; the key isn't read.

@@ -4185,3 +4185,13 @@ input.switch:disabled {
 .port-map-ask-hint {
   margin-block-start: 0.5rem;
 }
+
+/* update-required.md §1: "Download manually", a plain link on the warning bar. */
+.update-required-manual {
+  margin-block-start: 0.25rem !important;
+}
+
+.update-required-manual a {
+  color: inherit;
+  text-decoration: underline;
+}

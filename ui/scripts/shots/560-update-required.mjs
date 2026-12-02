@@ -11,11 +11,13 @@ async function bannerShot(query, line, name, opts) {
 }
 
 export default async function run() {
-  // ---- #577 / #622: the required update, read-only with a banner (560-565) ----
+  // ---- #577 / #622: the required update, read-only with a banner (560-566) ----
   await bannerShot('lang=he&theme=light&required=downloading', 'מורידים את העדכון', '560-update-required-downloading-he');
   await bannerShot('lang=he&theme=light&required=ready', 'העדכון מוכן', '561-update-required-ready-he');
   await bannerShot('lang=en&theme=dark&required=offline', "Can't reach updates", '562-update-required-offline-en-dark', { colorScheme: 'dark' });
   await bannerShot('lang=he&theme=light&required=not-available', 'עדיין אין גרסה חדשה', '563-update-required-not-available-he');
+  // The failed line with "Download manually" (§1–2).
+  await bannerShot('lang=he&theme=light&required=failed', 'העדכון לא הצליח', '566-update-required-failed-he');
   {
     // update=300: the update is already staged, so the toast carries "Restart and update".
     const p = await chat('?demo=1&still=1&lang=he&theme=light&update=300&requiredInCall=600', 'x');

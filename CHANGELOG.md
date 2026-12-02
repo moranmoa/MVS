@@ -17,12 +17,16 @@ Never put the relay domain or any IP address here.
 - **Report to the owners:** report a message or a member to the server's owner and admins. Only they see the report, and they also see that you sent it. Reports about a minor or sexual content are shown only after a click, and never to staff under 18.
 - **Update notice for servers:** if others in a server are on a newer version of MVS, the server tells you to update so you can keep getting and sending messages there.
 - **Server icon and description:** server owners can give a server an icon and a short description.
-- **Changing a server's age limit:** server owners can change the age limit after creating the server. Raising it removes members below the new age, after a confirmation that says how many, and each removed member sees why. Lowering it removes nobody. TBD: confirm the settings screen is in this release.
-- **Member relays:** a member with an open connection can help others in a server reach each other. It starts only after you've seen what it means, and you can turn it off. TBD: if port mapping (R1b) isn't in, add "At home, this needs an open port." TBD: only if #565 (R1) is merged before release.
+- **Changing a server's age limit:** server owners can change the age limit after creating the server. Raising it removes members below the new age, after a confirmation that says how many, and each removed member sees why. Lowering it removes nobody. All of the server's General settings now save with one Save button.
+- **Member relays:** a member with an open connection can help others in a server reach each other. It starts only after you've seen what it means, and you can turn it off. At home, this needs an open port. TBD: remove this line if #565 (R1) doesn't merge before release.
 
 ### Fixed
 - On the same network, a member's very first message could fail to reach the others. Fixed.
 - The diagnostics file (for bug reports) now shows only rounded sizes and times, and network counts as ranges and shares. It never shows an address, an ID or a name.
+- Someone who joined a call could sometimes not be heard by the others. Fixed.
+- On a slow start, MVS could show the lock screen even with no app lock set. Fixed.
+- In "relay only" mode, MVS no longer opens a port on the local network.
+- Member relaying now shows as paused on battery or a metered connection, instead of looking switched off.
 
 ### Known
 - Calls across the internet without a server are built but still switched off while they're tested. Calls work between people on the same network.

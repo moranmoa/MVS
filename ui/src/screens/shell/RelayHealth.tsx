@@ -1,6 +1,7 @@
 // Relay health, the staff chip in the chat header (docs/ux/specs/relay-health.md §2).
 // It shows what the core sends and opens nothing: no list, name or time anywhere.
-// The members' view (§3, countBucket null) waits for the owner's answer: no chip.
+// Staff only (owner, Q2): members see nothing, ever. The core returns null below
+// admin; a value without a count renders nothing too.
 
 import { useEffect, useId, useState, type KeyboardEvent } from 'react';
 import { useIntl } from 'react-intl';

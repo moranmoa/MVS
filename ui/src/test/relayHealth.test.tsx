@@ -1,6 +1,6 @@
 // Relay health, the staff chip (docs/ux/specs/relay-health.md §1, §2), against the local stub.
 
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
 import type { Settings } from '../app/settings';
@@ -92,7 +92,7 @@ describe('the staff chip', () => {
     expect(chip()!.querySelector('.rh-narrow')?.textContent).toBe('6+');
   });
 
-  it('no chip: null (below admin, an older core, no R1), a members-only value (countBucket null), or a bad value', async () => {
+  it('no chip: null (below admin, an older core, no R1), a value without a count (members see nothing, owner Q2), or a bad value', async () => {
     for (const h of [null, { countBucket: null, colour: 'fair', measuring: false }, { countBucket: 3, colour: 'good', measuring: true }]) {
       const { chip } = await setup(h);
       expect(chip(), JSON.stringify(h)).toBeNull();
@@ -153,5 +153,55 @@ describe('the staff chip', () => {
     const { chip } = await setup({ countBucket: 1, colour: 'low', measuring: false }, he);
     expect(chip()!.querySelector('.rh-wide')?.textContent).toBe('ממסר אחד · חלש');
     expect(chip()!.getAttribute('aria-label')).toBe('ממסרים בשרת: ⁨ממסר אחד⁩, ⁨חלש⁩');
+  });
+});
+
+// TL: relayHealth.changed isn't replayed, so the chip asks the core itself on
+// mount and again after an unlock. Path A reloads the page (a fresh mount);
+// path B (locked during a call) unmounts the content and mounts it again.
+describe('the chip asks on mount and after an unlock', () => {
+  type Listener = (event: string, payload: unknown) => void;
+  function lockBridge() {
+    const listeners = new Set<Listener>();
+    let state: Record<string, unknown> = { enabled: true, locked: false, pending: false, path: null };
+    const b = {
+      onEvent: (cb: Listener) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      lock: { state: vi.fn(async () => state), unlock: vi.fn(async () => 'ok'), now: vi.fn(async () => true) },
+      emit(next: Record<string, unknown>) {
+        state = next;
+        act(() => listeners.forEach((cb) => cb('lock.state', next)));
+      },
+    };
+    (window as unknown as { mvs: unknown }).mvs = b;
+    return b;
+  }
+  afterEach(() => Reflect.deleteProperty(window, 'mvs'));
+
+  it('on mount: one ask for the open server, and the chip shows its answer without any event', async () => {
+    const { asked, chip } = await setup({ countBucket: 3, colour: 'fair', measuring: false });
+    expect(asked.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(asked).size).toBe(1);
+    expect(chip()!.className).toContain('rh-fair');
+  });
+
+  it('after a path B unlock: asked again, and the answer given while locked (no event) shows', async () => {
+    const b = lockBridge();
+    const { asked, chip } = await setup({ countBucket: 3, colour: 'fair', measuring: false });
+    const serverId = asked.at(-1)!;
+    const before = asked.length;
+    b.emit({ enabled: true, locked: true, pending: false, path: 'B', inCall: true });
+    await screen.findByRole('dialog', { name: 'MVS is locked' });
+    expect(chip()).toBeNull();
+    // A tick while locked: the value changes, and no event reaches the page.
+    relayHealthStub.set(serverId, { countBucket: 1, colour: 'low', measuring: false }, false);
+    b.emit({ enabled: true, locked: false, pending: false, path: null });
+    await screen.findByRole('textbox', { name: /^Message / });
+    await act(async () => {});
+    expect(asked.length).toBeGreaterThan(before);
+    expect(asked.at(-1)).toBe(serverId);
+    await waitFor(() => expect(chip()?.className).toContain('rh-low'));
   });
 });

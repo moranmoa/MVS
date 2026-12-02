@@ -2,7 +2,7 @@ import { chat, page, shot, PHONE } from './lib.mjs';
 
 // ---- Relay health, the staff chip in the chat header (docs/ux/specs/relay-health.md §6): 610–614 ----
 // The demo stub: ?relayHealth=good|fair|low&relays=0..6&measuring=1 (6 is "6+").
-// 615 (the members' view) waits for the owner's answer.
+// Members see nothing (owner, Q2), so there's no 615.
 
 const BASE = '?demo=1&still=1&update=999999';
 

@@ -13,7 +13,7 @@ export type RelayCountBucket = 0 | 1 | 2 | 3 | 4 | 5 | '6+';
 export type RelayHealthColour = 'good' | 'fair' | 'low';
 
 export interface RelayHealth {
-  /** null below admin, only if the owner picks "state only" (§3). */
+  /** Never null for staff; members get no value at all (owner, Q2). A null count renders nothing. */
   countBucket: RelayCountBucket | null;
   colour: RelayHealthColour;
   /** This computer's data covers under 24 h; never sent with 'good'. */

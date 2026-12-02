@@ -31,6 +31,11 @@ const COMMANDS = Object.freeze({
   joinServer: ['link'],
   cancelJoin: ['link'],
   renameServer: ['serverId', 'name'],
+  setAgeRestriction: ['serverId', 'ageRestriction'],
+  countAgeAffected: ['serverId', 'ageRestriction'],
+  // G-51 server icon and description
+  setServerIcon: ['serverId', 'dataUrl'],
+  setServerDescription: ['serverId', 'description'],
   leaveServer: ['serverId'],
   closeServer: ['serverId'],
   getUpdateNeeded: ['serverId', 'cap'],
@@ -98,6 +103,7 @@ const COMMANDS = Object.freeze({
   getMemberRelay: [],
   setMemberRelay: ['setting'],
   setMemberRelayCap: ['mb'],
+  setPortMap: ['on'],
   markMemberRelayDisclosureSeen: [],
   restartToUpdate: [],
 });

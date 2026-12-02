@@ -69,6 +69,10 @@ export interface ServerSummary {
    * newer MVS and this computer may miss what it adds. The UI asks to update.
    */
   updateNeeded?: boolean;
+  /** G-51: the server's icon, a still PNG or WebP data URL (at most 128 px, 8 KiB). */
+  iconDataUrl?: string;
+  /** G-51: plain text, up to 5 lines; shown as is (never Markdown or links). */
+  description?: string;
 }
 
 export interface Channel {
@@ -118,6 +122,11 @@ export interface Member {
   isOwner: boolean;
   /** Blocked by me: their messages are collapsed on this device only. */
   blocked?: boolean;
+  /**
+   * G-52 (core #616): in an 18+ server, a member without an 18+ claim. Only in
+   * the owner's and admins' member lists, so they can remove them; absent = nothing to show.
+   */
+  notAdult?: true;
   bio?: string;
   /** #359: the member's small picture (data:image/webp|png), from their profile post. */
   avatarDataUrl?: string;
@@ -184,7 +193,11 @@ export interface CoreError {
     /** G-48: nobody can receive the report (the owner is reported and there are no admins). */
     | 'no-recipient'
     /** #594: the name, small picture and colour together don't fit one profile post; nothing was saved. */
-    | 'profile-too-large';
+    | 'profile-too-large'
+    /** G-52 (core #590): 18+ chosen by an owner under 18. */
+    | 'too-young'
+    /** #577: a required update is pending; main refuses everything that writes or connects. */
+    | 'update-required';
   /** With `core-unavailable` (desktop shell, T8-01): why the core is not answering. */
   detail?: CoreDownDetail;
   /** 1-based word positions that were not recognised (restore). */
@@ -275,6 +288,18 @@ export interface UpdateInfo {
   version: string;
   /** While in a voice call the update waits until the call ends. */
   waitingForCall: boolean;
+}
+
+/**
+ * Desktop shell (#577, #626): the required-update gate, on every change and on
+ * every page load. `endedCall` stays true once the gate ended a call.
+ */
+export interface UpdateGate {
+  required: boolean;
+  version: string | null;
+  active: boolean;
+  phase: 'none' | 'gated';
+  endedCall: boolean;
 }
 
 export type UpdateChannel = 'stable' | 'beta';
@@ -456,7 +481,30 @@ export interface VoiceRoom {
 /** Member relays, slice 1 (design #368): relaying for my servers' members. */
 export type MemberRelaySetting = 'auto' | 'on' | 'off';
 /** Why it is off whatever the setting (first match). */
-export type MemberRelayReason = 'global-off' | 'minor' | 'relay-only' | 'metered';
+/**
+ * Why relaying is off. 'minor', 'relay-only' and 'global-off' turn the switch off;
+ * 'metered' and 'on-battery' (core #640) only pause it (UX #574, relay-in-app.md §2).
+ */
+export type MemberRelayReason = 'global-off' | 'minor' | 'relay-only' | 'metered' | 'on-battery';
+/**
+ * R1b: what the router did. Never an address (PM11). "on" carries the external port;
+ * refused/unavailable may carry this computer's TCP listen port, to forward by hand (#657).
+ */
+export type PortMapState =
+  | { kind: 'off' }
+  | { kind: 'asking' }
+  | { kind: 'on'; port: number }
+  | { kind: 'refused'; port?: number }
+  | { kind: 'not-possible' }
+  | { kind: 'unavailable'; port?: number };
+
+/** R1b: the person's choice (off by default, never turned on by the core), the state, and the one-time ask. */
+export interface PortMap {
+  on: boolean;
+  state: PortMapState;
+  ask: boolean;
+}
+
 export interface MemberRelay {
   setting: MemberRelaySetting;
   /** Relaying now. */
@@ -468,6 +516,10 @@ export interface MemberRelay {
   disclosureSeen: boolean;
   /** The daily byte cap in MB: 256–51200, default 2048. */
   dailyCapMb: number;
+  /** R1: a member's dial-back proved this computer reachable (false while not effective, or from an older core). */
+  reachable: boolean;
+  /** R1b (UX relay-in-app §3, PM1–PM11): the router port mapping. Absent from an older core. */
+  portMap?: PortMap;
 }
 
 /** Device link (device-link-slice.md), new device: what to show to the signed-in device. */

@@ -43,6 +43,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core
+      # The RUSTSEC-2026-0620 ignore in core/deny.toml holds only on stable.
+      - name: stable rustc only
+        run: bash .github/scripts/check-stable-rustc.sh
       - run: cargo test --release --locked
         working-directory: core
       # The shipped code as release.yml builds it: no test targets, so no
@@ -60,6 +63,11 @@ jobs:
       - name: api test hooks
         run: cargo test --release --locked -p api --features test-hooks --test reports --test secret_rotation
         working-directory: core
+      # The required-update chain end to end, with a throwaway test key:
+      # keygen -> manifest-body --require-from -> sign -> the core goes
+      # required and quiet; the newer version clears it.
+      - name: required update end to end
+        run: bash .github/scripts/e2e-required-update.sh
       # Lints, warnings as errors, over every crate and target (tests too).
       - name: clippy
         run: |
@@ -82,6 +90,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: core
+      - name: stable rustc only
+        run: bash .github/scripts/check-stable-rustc.sh
+        shell: bash
       - run: cargo test --release --locked -p updater -p sync -p api
         working-directory: core
 

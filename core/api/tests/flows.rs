@@ -8,7 +8,7 @@ use std::sync::Arc;
 use api::*;
 use common::{Peer, World};
 use identity::MemoryStore;
-use records::{Draft, Kind, PublicKey, Scope, ServerId, SigningKey};
+use records::{Draft, Kind, PublicKey, RecordId, Scope, ServerId, SigningKey};
 
 const LEGAL: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
@@ -2055,6 +2055,164 @@ fn a_message_sent_before_a_join_arrived_is_re_sealed_for_the_joiner() {
     assert_eq!(edits_in(&world, &server), 1);
 }
 
+/// LM-2 × B7-k (Tech Lead, child safety): an 18+ channel turned plain
+/// re-seals nothing from its 18+ time to a minor who joins just after,
+/// though it is inside the 60 s window; what was written after it turned
+/// plain is re-sealed as usual. Real cipher.
+#[test]
+fn an_adult_channel_turned_plain_re_seals_nothing_from_its_18_time_to_a_minor() {
+    use api::crypto::GroupKeysCipher;
+    let world = World::new();
+    let person = |name: &str, birth_date: &str| {
+        let peer = world.peer_with(Arc::new(MemoryStore::new()), None, Arc::new(GroupKeysCipher::locked()));
+        let input = NewIdentityInput { locale: Locale::He, country: "IL".into(), birth_date: birth_date.into() };
+        let created = peer.core.create_identity(input).unwrap();
+        let positions = peer.core.get_recovery_challenge().unwrap().positions;
+        let answers = positions.iter().map(|p| (*p, created.words[p - 1].clone())).collect();
+        assert!(peer.core.check_recovery_words(answers).unwrap().ok);
+        let profile = ProfileInput { display_name: name.into(), bio: None, avatar_data_url: None, avatar_small: None, color: None };
+        peer.core.update_profile(profile).unwrap();
+        peer
+    };
+    let owner = person("Owner", "1990-05-01");
+    let server = owner.core.create_server("Den", AgeRestriction::None).unwrap();
+    let den = owner.core.create_channel(&server.id, "den", true).unwrap().id;
+    owner.core.sync_now().unwrap();
+    owner.core.send_message(&den, "late, 18+ time", None).unwrap();
+    owner.core.update_channel(&den, None, Some(false)).unwrap();
+    owner.core.send_message(&den, "plain now", None).unwrap();
+    advance(&world, 100);
+    // A 17-year-old joins right after; the owner hasn't seen the Join yet.
+    let minor = person("Minor", "2009-06-01");
+    minor.core.join_server(&server.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    advance(&world, 100);
+    owner.core.sync_now().unwrap();
+    let shown: Vec<String> = shown_messages(&minor, &den).into_iter().map(|m| m.body).collect();
+    assert!(shown.iter().any(|b| b == "plain now"), "re-sealed as usual: {shown:?}");
+    assert!(!shown.iter().any(|b| b == "late, 18+ time"), "nothing from the 18+ time: {shown:?}");
+}
+
+/// The same with a modified minor client that backdates its `Join.ts` to
+/// widen LM-2's window to about 10 min (Security Lead): the rule follows
+/// where the message sits in the log, not the clock, so the 18+ time's
+/// message is never re-sealed; one written after the channel turned plain
+/// is.
+#[test]
+fn a_backdated_join_gets_nothing_from_an_18_time_either() {
+    use api::crypto::GroupKeysCipher;
+    let world = World::new();
+    let owner = world.peer_with(Arc::new(MemoryStore::new()), None, Arc::new(GroupKeysCipher::locked()));
+    let input = NewIdentityInput { locale: Locale::He, country: "IL".into(), birth_date: "1990-05-01".into() };
+    let created = owner.core.create_identity(input).unwrap();
+    let positions = owner.core.get_recovery_challenge().unwrap().positions;
+    let answers = positions.iter().map(|p| (*p, created.words[p - 1].clone())).collect();
+    assert!(owner.core.check_recovery_words(answers).unwrap().ok);
+    let profile = ProfileInput { display_name: "Owner".into(), bio: None, avatar_data_url: None, avatar_small: None, color: None };
+    owner.core.update_profile(profile).unwrap();
+    let server = owner.core.create_server("Den", AgeRestriction::None).unwrap();
+    let id = server_key(&server);
+    let den = owner.core.create_channel(&server.id, "den", true).unwrap().id;
+    owner.core.sync_now().unwrap();
+    let late_at = *world.clock.0.lock().unwrap();
+    owner.core.send_message(&den, "late, 18+ time", None).unwrap();
+    advance(&world, 5 * 60_000);
+    owner.core.update_channel(&den, None, Some(false)).unwrap();
+    owner.core.send_message(&den, "plain now", None).unwrap();
+    let message = |body_ts_after: u64| -> RecordId {
+        world
+            .network
+            .fetch(id)
+            .into_iter()
+            .filter(|r| r.kind() == Kind::Message && r.ts() >= body_ts_after)
+            .min_by_key(|r| r.ts())
+            .unwrap()
+            .id()
+    };
+    let late = message(late_at);
+    // A minor's modified client: no 18+ claim, and a Join dated 4 min
+    // before the 18+ message, so its ts is well inside the window.
+    let minor = records::SigningKey::from_bytes(&[91; 32]);
+    let invite = {
+        let link = server.invite_link.trim_start_matches("mvs://join/");
+        RecordId::from_bytes(hex::decode(link.split('/').nth(1).unwrap()).unwrap().try_into().unwrap())
+    };
+    let mut deps: BTreeSet<RecordId> =
+        world.network.fetch(id).iter().filter(|r| r.scope() == Scope::Control).map(|r| r.id()).collect();
+    deps.insert(invite);
+    let backdated = late_at.saturating_sub(4 * 60_000);
+    let join = authority::sign_control(&minor, id, 1, deps.into_iter().collect(), backdated, &authority::Action::Join { invite })
+        .unwrap();
+    world.network.publish(&join);
+    advance(&world, 100);
+    owner.core.sync_now().unwrap();
+    advance(&world, 100);
+    owner.core.sync_now().unwrap();
+    let resealed: Vec<RecordId> = world
+        .network
+        .fetch(id)
+        .into_iter()
+        .filter(|r| r.kind() == Kind::MessageEdit)
+        .filter_map(|r| r.body().get(..32).map(|t| RecordId::from_bytes(t.try_into().unwrap())))
+        .collect();
+    assert!(!resealed.is_empty(), "the message from after it turned plain is re-sealed");
+    assert!(!resealed.contains(&late), "never the one from the 18+ time");
+}
+
+/// Security Lead: when no single edit back to plain has every other one in
+/// its past (two concurrent ones, here from two of the owner's devices),
+/// which came last can't be told, so a minor joiner gets no re-seal from
+/// that channel at all.
+#[test]
+fn concurrent_edits_to_plain_re_seal_nothing_to_a_minor() {
+    use api::crypto::GroupKeysCipher;
+    let world = World::new();
+    // An adult owner, whose key the test signs with too.
+    let owner = world.peer_with(Arc::new(MemoryStore::new()), None, Arc::new(GroupKeysCipher::locked()));
+    let input = NewIdentityInput { locale: Locale::He, country: "IL".into(), birth_date: "1990-05-01".into() };
+    let created = owner.core.create_identity(input).unwrap();
+    let positions = owner.core.get_recovery_challenge().unwrap().positions;
+    let answers = positions.iter().map(|p| (*p, created.words[p - 1].clone())).collect();
+    assert!(owner.core.check_recovery_words(answers).unwrap().ok);
+    let profile = ProfileInput { display_name: "Owner".into(), bio: None, avatar_data_url: None, avatar_small: None, color: None };
+    owner.core.update_profile(profile).unwrap();
+    let server = owner.core.create_server("Twice", AgeRestriction::None).unwrap();
+    let id = server_key(&server);
+    let den = owner.core.create_channel(&server.id, "den", true).unwrap().id;
+    let den_id = records::ChannelId::from_bytes(hex::decode(&den).unwrap().try_into().unwrap());
+    owner.core.sync_now().unwrap();
+    // Two edits back to plain on the same heads, signed apart.
+    let key = identity::RecoveryPhrase::parse(&created.words.join(" ")).unwrap().identity();
+    let heads: Vec<RecordId> = {
+        let control: Vec<records::Record> =
+            world.network.fetch(id).into_iter().filter(|r| r.scope() == Scope::Control).collect();
+        let referenced: BTreeSet<RecordId> = control.iter().flat_map(|r| r.deps().to_vec()).collect();
+        let mut heads: Vec<RecordId> = control.iter().map(|r| r.id()).filter(|r| !referenced.contains(r)).collect();
+        heads.sort();
+        heads
+    };
+    for (seq, name) in [(10_000, "den"), (10_001, "lounge")] {
+        let edit = authority::Action::ChannelEdit { channel: den_id, adult: false, name: name.into() };
+        world.network.publish(&authority::sign_control(key.signing_key(), id, seq, heads.clone(), 1, &edit).unwrap());
+    }
+    owner.core.sync_now().unwrap();
+    assert!(!owner.core.list_channels(&server.id).unwrap().iter().find(|c| c.id == den).unwrap().adult);
+    // The owner writes after both, before it sees the minor's Join.
+    owner.core.send_message(&den, "after both", None).unwrap();
+    let minor = world.peer_with(Arc::new(MemoryStore::new()), None, Arc::new(GroupKeysCipher::locked()));
+    let input = NewIdentityInput { locale: Locale::He, country: "IL".into(), birth_date: "2009-06-01".into() };
+    let created = minor.core.create_identity(input).unwrap();
+    let positions = minor.core.get_recovery_challenge().unwrap().positions;
+    let answers = positions.iter().map(|p| (*p, created.words[p - 1].clone())).collect();
+    assert!(minor.core.check_recovery_words(answers).unwrap().ok);
+    minor.core.join_server(&server.invite_link).unwrap();
+    advance(&world, 100);
+    owner.core.sync_now().unwrap();
+    advance(&world, 100);
+    owner.core.sync_now().unwrap();
+    assert_eq!(edits_in(&world, &server), 0, "fail closed: nothing re-sealed from that channel");
+}
+
 /// LM-2, the D30 bound (SL): an honest Join gets only messages from at
 /// most 60 s before it; older ones, though they don't reach the Join, stay
 /// closed. A message I edited before seeing the Join isn't re-sealed (TL).
@@ -3293,11 +3451,23 @@ struct RelayOnlyNet {
     applied: std::sync::Mutex<Vec<bool>>,
     /// Each member relay setting (on, daily cap) it was given.
     relays: std::sync::Mutex<Vec<(bool, u32, bool)>>,
+    /// R1b: each port-mapping instruction it was given.
+    port_maps: std::sync::Mutex<Vec<bool>>,
+    /// R1b: the mapping state and R1 verdict it reports.
+    map_state: std::sync::Mutex<PortMapStatus>,
+    reachable: std::sync::atomic::AtomicBool,
 }
 
 impl RelayOnlyNet {
     fn new(world: &Arc<LoopbackNetwork>) -> Arc<RelayOnlyNet> {
-        Arc::new(RelayOnlyNet { world: world.clone(), applied: Default::default(), relays: Default::default() })
+        Arc::new(RelayOnlyNet {
+            world: world.clone(),
+            applied: Default::default(),
+            relays: Default::default(),
+            port_maps: Default::default(),
+            map_state: Default::default(),
+            reachable: Default::default(),
+        })
     }
 
     fn applied(&self) -> Vec<bool> {
@@ -3321,6 +3491,103 @@ impl Network for RelayOnlyNet {
     fn set_member_relay(&self, on: bool, daily_cap_mb: u32, role: bool) {
         self.relays.lock().unwrap().push((on, daily_cap_mb, role));
     }
+
+    fn set_port_map(&self, on: bool) {
+        self.port_maps.lock().unwrap().push(on);
+    }
+
+    fn port_map_state(&self) -> PortMapStatus {
+        *self.map_state.lock().unwrap()
+    }
+
+    fn relay_reachable(&self) -> bool {
+        self.reachable.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// R1b (PM1, SL and TL on #646, owner v2 §1): the router is asked only by
+/// the person's choice and only while relaying is effective; relay-only (or
+/// any pause) removes it at once. The state shows only while mapping; the
+/// one-time ask comes under "auto" after 5 min unreachable, and goes once
+/// answered.
+#[test]
+fn port_mapping_follows_the_choice_and_the_relay_gate() {
+    let world = World::new();
+    let net = RelayOnlyNet::new(&world.network);
+    let owner = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
+    sign_up(&owner, "Owner");
+    owner.core.create_server("Relay", AgeRestriction::None).unwrap();
+    owner.core.mark_member_relay_disclosure_seen().unwrap();
+    // The shell's reports (metered and on battery fail closed until sent).
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    let maps = || net.port_maps.lock().unwrap().clone();
+    let pm = |peer: &Peer| peer.core.get_member_relay().unwrap().port_map;
+    // Off by default, never turned on by the core; no ask while reachable
+    // is unknown for less than 5 min.
+    assert!(owner.core.get_member_relay().unwrap().effective);
+    assert_eq!(pm(&owner), PortMap { on: false, state: PortMapStatus::Off, ask: false });
+    assert!(!maps().contains(&true));
+
+    // Unreachable while relaying, for 5 min under "auto": asked once.
+    owner.core.sync_now().unwrap();
+    advance(&world, 5 * 60_000 + 1);
+    owner.core.sync_now().unwrap();
+    assert!(pm(&owner).ask, "no one-time ask");
+    // The answer is the choice; the ask is gone either way.
+    owner.core.set_port_map(true).unwrap();
+    assert_eq!((pm(&owner).on, pm(&owner).ask), (true, false));
+    assert_eq!(maps().last(), Some(&true), "the router wasn't asked");
+    *net.map_state.lock().unwrap() = PortMapStatus::On { port: 4100 };
+    owner.core.sync_now().unwrap();
+    assert_eq!(pm(&owner).state, PortMapStatus::On { port: 4100 });
+    // "Port open, checking…" until R1 proves it (PM5), then reachable.
+    assert!(!owner.core.get_member_relay().unwrap().reachable);
+    net.reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+    owner.core.sync_now().unwrap();
+    assert!(owner.core.get_member_relay().unwrap().reachable);
+
+    // A pause (relay-only here): removed at once, state off, choice kept.
+    owner.core.set_relay_only(true).unwrap();
+    assert_eq!(maps().last(), Some(&false), "still mapped while relay-only");
+    assert_eq!((pm(&owner).on, pm(&owner).state), (true, PortMapStatus::Off));
+    owner.core.set_relay_only(false).unwrap();
+    assert_eq!(maps().last(), Some(&true));
+    // On battery (RR2) is a pause too: unmapped, then mapped again.
+    owner.core.set_on_battery(true).unwrap();
+    assert_eq!(maps().last(), Some(&false), "still mapped on battery");
+    assert_eq!((pm(&owner).on, pm(&owner).state), (true, PortMapStatus::Off));
+    owner.core.set_on_battery(false).unwrap();
+    assert_eq!(maps().last(), Some(&true), "not mapped again off battery");
+    // Turned off: removed, never asked again.
+    owner.core.set_port_map(false).unwrap();
+    assert_eq!(maps().last(), Some(&false));
+    advance(&world, 10 * 60_000);
+    owner.core.sync_now().unwrap();
+    assert!(!pm(&owner).ask);
+
+    // Over the wire: a boolean only.
+    let wire = |args: &str| -> serde_json::Value {
+        serde_json::from_str(&owner.core.handle(&format!(r#"{{"cmd":"setPortMap","args":{args}}}"#))).unwrap()
+    };
+    assert_eq!(wire(r#"{"on":true}"#)["ok"]["portMap"]["on"], true);
+    for bad in [r#"{"on":"yes"}"#, r#"{}"#, r#"{"on":true,"x":1}"#] {
+        assert_eq!(wire(bad)["error"]["code"], "bad-request", "{bad}");
+    }
+
+    // Refused and unavailable carry the listen port for the UX's manual
+    // forwarding line; left out while not listening.
+    let state = || -> serde_json::Value {
+        owner.core.sync_now().unwrap();
+        let got: serde_json::Value = serde_json::from_str(&owner.core.handle(r#"{"cmd":"getMemberRelay"}"#)).unwrap();
+        got["ok"]["portMap"]["state"].clone()
+    };
+    *net.map_state.lock().unwrap() = PortMapStatus::Refused { port: Some(4001) };
+    assert_eq!(state(), serde_json::json!({ "kind": "refused", "port": 4001 }));
+    *net.map_state.lock().unwrap() = PortMapStatus::Unavailable { port: Some(4001) };
+    assert_eq!(state(), serde_json::json!({ "kind": "unavailable", "port": 4001 }));
+    *net.map_state.lock().unwrap() = PortMapStatus::Unavailable { port: None };
+    assert_eq!(state(), serde_json::json!({ "kind": "unavailable" }));
 }
 
 /// The rooms of every `voice.rooms` event, in order.
@@ -5558,6 +5825,11 @@ fn member_relay_follows_my_role_and_is_forced_off() {
     sign_up(&owner, "Owner");
     let bob = world.peer();
     let bob_id = sign_up(&bob, "Bob").id;
+    // The shell says "not on battery" at start (RR2: on until it does).
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    bob.core.set_on_battery(false).unwrap();
+    bob.core.set_metered(false).unwrap();
 
     // No server yet: auto, off, no role, the defaults.
     let r = relay_of(&owner);
@@ -5640,6 +5912,8 @@ fn member_relay_is_off_on_a_metered_network() {
     let world = World::new();
     let owner = world.peer();
     sign_up(&owner, "Owner");
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
     owner.core.create_server("Relay", AgeRestriction::None).unwrap();
     owner.core.mark_member_relay_disclosure_seen().unwrap();
     assert!(relay_of(&owner).effective);
@@ -5677,6 +5951,44 @@ fn member_relay_is_off_on_a_metered_network() {
     }
 }
 
+/// RR2 (relay in the app, SL): on battery, member relaying is off with
+/// reason `on-battery`. It fails closed: a core counts as on battery from
+/// start until the shell's first `setOnBattery`, and clearing it restores
+/// the value with one event. Metered, earlier in the order, wins.
+#[test]
+fn member_relay_is_off_on_battery_until_the_shell_says_otherwise() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    owner.core.set_metered(false).unwrap();
+    owner.core.create_server("Relay", AgeRestriction::None).unwrap();
+    owner.core.mark_member_relay_disclosure_seen().unwrap();
+    let r = relay_of(&owner);
+    assert_eq!((r.effective, r.reason), (false, Some(MemberRelayReason::OnBattery)), "not until the shell says");
+    owner.events.take();
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    let ev = relay_events(&owner);
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0].effective && ev[0].reason.is_none());
+    owner.core.set_on_battery(true).unwrap();
+    assert_eq!(relay_of(&owner).reason, Some(MemberRelayReason::OnBattery));
+    owner.core.set_metered(true).unwrap();
+    assert_eq!(relay_of(&owner).reason, Some(MemberRelayReason::Metered));
+    owner.core.set_metered(false).unwrap();
+
+    let wire = |args: &str| -> serde_json::Value {
+        let request = format!(r#"{{"cmd":"setOnBattery","args":{args}}}"#);
+        serde_json::from_str(&owner.core.handle(&request)).unwrap()
+    };
+    let reply = wire(r#"{"onBattery":false}"#);
+    assert_eq!(reply["ok"], serde_json::Value::Null, "{reply}");
+    assert!(relay_of(&owner).effective);
+    for bad in [r#"{"onBattery":"no"}"#, r#"{}"#, r#"{"on_battery":false}"#, r#"{"onBattery":false,"x":1}"#] {
+        assert_eq!(wire(bad)["error"]["code"], "bad-request", "{bad}");
+    }
+}
+
 /// Member relays: a minor (no trusted adult birth date) stays off even with
 /// "on", and even as an owner.
 #[test]
@@ -5705,6 +6017,8 @@ fn member_relay_cap_and_setting_survive_a_restart() {
     {
         let peer = world.peer_with(secrets.clone(), Some(db.clone()), Arc::new(PendingGroupKeys));
         sign_up(&peer, "Kept");
+        peer.core.set_on_battery(false).unwrap();
+        peer.core.set_metered(false).unwrap();
         assert_eq!(relay_of(&peer).daily_cap_mb, 2_048);
         for bad in [0, 255, 51_201] {
             assert_eq!(peer.core.set_member_relay_cap(bad).unwrap_err().code, ErrorCode::BadRequest, "{bad}");
@@ -5721,7 +6035,13 @@ fn member_relay_cap_and_setting_survive_a_restart() {
     let peer = world.peer_with(secrets, Some(db), Arc::new(PendingGroupKeys));
     let r = relay_of(&peer);
     assert_eq!((r.setting, r.daily_cap_mb, r.disclosure_seen), (MemberRelaySetting::On, 51_200, true));
-    assert!(r.effective, "on, for an adult with no server");
+    // RR2 (SL on #640): metered and on battery again at every start, until
+    // the shell says; metered comes first in the order.
+    assert_eq!((r.effective, r.reason), (false, Some(MemberRelayReason::Metered)), "the metered flag survived a restart");
+    peer.core.set_metered(false).unwrap();
+    assert_eq!(relay_of(&peer).reason, Some(MemberRelayReason::OnBattery), "the battery flag survived a restart");
+    peer.core.set_on_battery(false).unwrap();
+    assert!(relay_of(&peer).effective, "on, for an adult with no server");
     drop(peer);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -5917,6 +6237,8 @@ fn the_network_follows_the_member_relay_setting() {
     let net = RelayOnlyNet::new(&world.network);
     let owner = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
     sign_up(&owner, "Owner");
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
     let relays = || net.relays.lock().unwrap().clone();
     assert_eq!(relays(), [(false, 2_048, false)], "told at start");
     owner.core.create_server("Relay", AgeRestriction::None).unwrap();

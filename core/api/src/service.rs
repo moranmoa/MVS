@@ -54,6 +54,11 @@ const MAX_DEVICE_NOTICES: usize = 32;
 /// the one-time disclosure seen (`[1]`); the daily cap in MB (u32le).
 const KV_MEMBER_RELAY: &str = "member-relay";
 const KV_MEMBER_RELAY_SEEN: &str = "member-relay-disclosure-seen";
+/// R1b: the port-mapping choice, "on" or "off"; unset until chosen.
+const KV_PORT_MAP: &str = "member-relay-port-map";
+/// R1b: under "auto", the port-mapping question comes after R1 has found
+/// this computer unreachable this long while relaying (owner v2 §1).
+const PORT_MAP_ASK_AFTER_MS: u64 = 5 * 60_000;
 const KV_MEMBER_RELAY_CAP: &str = "member-relay-cap-mb";
 /// Slice 3b: the last verified `memberRelayOff` from the signed `flags.json`.
 /// Written only by the update loop; there is no command for it.
@@ -348,8 +353,24 @@ struct Inner {
     /// when it differs). `None` until first worked out.
     member_relay: Option<MemberRelay>,
     /// Slice 3a: the shell says the network is metered (`setMetered`). In
-    /// memory only: the shell sets it at every start.
+    /// memory only, and fail-closed (SL on #640): metered from every start
+    /// until the shell first says otherwise.
     metered: bool,
+    /// R1b: the router mapping's state as of the last sync round (the
+    /// network is never asked under a command).
+    port_map_state: crate::types::PortMapStatus,
+    /// R1b: since when (ms) relaying has been on but R1 found us not
+    /// reachable, for the one-time ask under "auto".
+    unreachable_since: Option<u64>,
+    /// R1: whether a member's dial-back confirmed us reachable, as of the
+    /// last sync round.
+    reachable: bool,
+    /// R1b: what the network was last told about mapping.
+    port_map_told: Option<bool>,
+    /// RR2 (SL): the shell says this device runs on battery (`setOnBattery`).
+    /// In memory only, and fails closed: on battery from every start until
+    /// the shell says otherwise.
+    on_battery: bool,
     /// Device link, the new device: my one link.
     device_link: Option<NewLink>,
     /// Device link, the approving device: by link (the QR's key or the
@@ -705,7 +726,12 @@ impl Core {
             me: None,
             keyring_unavailable: false,
             member_relay: None,
-            metered: false,
+            metered: true,
+            on_battery: true,
+            port_map_state: crate::types::PortMapStatus::Off,
+            unreachable_since: None,
+            reachable: false,
+            port_map_told: None,
             device_link: None,
             approvals: HashMap::new(),
             approving: None,
@@ -1788,6 +1814,59 @@ impl Core {
             events.push(Event::ServerUpdated(summary.clone()));
             Ok(summary)
         })
+    }
+
+    /// G-52 `setAgeRestriction(serverId, 'none' | '16+' | '18+')`
+    /// (`docs/design/server-age-limit.md`): the owner only (`not-allowed`);
+    /// `18+` only while my effective age is 18 or more (`too-young`, PO on
+    /// #512); behind `lv:1` (`update-needed`: an older core would ignore the
+    /// limit and keep keying minors). The current value signs nothing. A
+    /// raise to 18+ re-keys every channel for the adult members at once
+    /// (Security Lead Q2 on #590); a lowering re-keys forward only, so
+    /// nothing written while it was 18+ opens to 16- and 17-year-olds.
+    pub fn set_age_restriction(&self, server_id: &str, limit: AgeRestriction) -> CoreResult<ServerSummary> {
+        let server = parse_server(server_id)?;
+        let _ = self.sync_now();
+        self.run(|inner, ports, events| {
+            inner.load_mine(server)?;
+            inner.lifecycle_role(server, authority::Role::Owner)?;
+            if inner.view(server)?.age_limit() == limit {
+                return inner.counted_summary(&*ports.cipher, server);
+            }
+            let now = ports.clock.now_ms();
+            let me = inner.me.as_ref().ok_or(ErrorCode::NotFound)?;
+            if limit == AgeRestriction::Eighteen && me.profile.effective_age(now).is_none_or(|age| age < 18) {
+                return Err(ErrorCode::TooYoung.into());
+            }
+            inner.cap_gate(server, model::LEVEL_CAP)?;
+            inner.publish_control(ports, server, &Action::ServerAgeLimit { min: limit.min_age() as u8 })?;
+            // The readers changed: re-key now rather than at the next send.
+            if inner.rekey(ports, server, events).is_err() {
+                events.push(Event::Notice { kind: NoticeKind::RekeyWaiting, server_id: server_id.to_owned() });
+            }
+            let summary = inner.counted_summary(&*ports.cipher, server)?;
+            events.push(Event::ServerUpdated(summary.clone()));
+            Ok(summary)
+        })
+    }
+
+    /// G-52 `countAgeAffected(serverId, ageRestriction)`: how many members
+    /// other than me a change to `ageRestriction` would lock out: for `18+`,
+    /// those without an accepted 18+ claim; 0 otherwise (the app's minimum
+    /// is 16). No names. The owner or an admin (`not-allowed`).
+    pub fn count_age_affected(&self, server_id: &str, limit: AgeRestriction) -> CoreResult<AgeAffected> {
+        let server = parse_server(server_id)?;
+        let mut inner = self.lock();
+        inner.load_mine(server)?;
+        inner.lifecycle_role(server, authority::Role::Admin)?;
+        if limit != AgeRestriction::Eighteen {
+            return Ok(AgeAffected { count: 0 });
+        }
+        let me = inner.me.as_ref().ok_or(ErrorCode::NotFound)?.key();
+        let view = inner.view(server)?;
+        let state = view.state;
+        let count = state.members.iter().filter(|m| **m != me && !state.adults.contains(*m)).count();
+        Ok(AgeAffected { count: u32::try_from(count).unwrap_or(u32::MAX) })
     }
 
     /// `leaveServer`: any member but the owner (`not-allowed`; the owner
@@ -2909,10 +2988,22 @@ impl Core {
         // Device link, the new device: its link moves on even before sign-in.
         self.poll_device_link();
         let result = self.sync_round();
+        // R1b: the router mapping's state and R1's verdict, read here once a
+        // round (the network may be asked; never under a command).
+        let map_state = self.ports.network.port_map_state();
+        let reachable = self.ports.network.relay_reachable();
         // Member relays: a role read from the log, a leave, a birth date
-        // whose 30 days ended.
+        // whose 30 days ended; R1b's state and the one-time ask.
         let mut events = Vec::new();
-        self.lock().check_member_relay(&self.ports, &mut events);
+        {
+            let mut inner = self.lock();
+            inner.port_map_state = map_state;
+            let now = self.ports.clock.now_ms();
+            let relaying = inner.member_relay.as_ref().is_some_and(|r| r.effective);
+            inner.unreachable_since = if relaying && !reachable { inner.unreachable_since.or(Some(now)) } else { None };
+            inner.reachable = reachable;
+            inner.check_member_relay(&self.ports, &mut events);
+        }
         self.emit(events);
         result
     }
@@ -2986,6 +3077,12 @@ impl Core {
                 if inner.view(server)?.state.closed.is_some() {
                     inner.close_locally(ports, server, events)?;
                     continue;
+                }
+                // G-52: raised above my age; I leave (never aborts the round).
+                match inner.leave_if_under_limit(ports, server, events) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => eprintln!("mvs-core: an age-limit leave wasn't sent: {:?}", e.code),
                 }
                 let meta_changed = {
                     let view = inner.view(server)?;
@@ -3282,6 +3379,23 @@ impl Core {
         })
     }
 
+    /// R1b: the person's port-mapping choice (the settings switch, or the
+    /// answer to the one-time ask). Shown with its consent line (PM1); the
+    /// router is asked only while relaying is effective too.
+    /// R1b: quitting or after sign-out: the router mapping is removed and
+    /// waited for (bounded, PM4; SL on #647). `mvs-core` calls it when it
+    /// stops serving.
+    pub fn close_port_map(&self) {
+        self.ports.network.close_port_map();
+    }
+
+    pub fn set_port_map(&self, on: bool) -> CoreResult<MemberRelay> {
+        self.run(|inner, ports, _| {
+            inner.db.set(KV_PORT_MAP, if on { b"on" } else { b"off" })?;
+            inner.member_relay_now(ports.clock.now_ms())
+        })
+    }
+
     /// The daily cap in MB, [`MEMBER_RELAY_CAP_MB`], else `bad-request`.
     pub fn set_member_relay_cap(&self, mb: u32) -> CoreResult<MemberRelay> {
         if !MEMBER_RELAY_CAP_MB.contains(&mb) {
@@ -3299,6 +3413,17 @@ impl Core {
     pub fn set_metered(&self, metered: bool) -> CoreResult<()> {
         self.run(|inner, _, _| {
             inner.metered = metered;
+            Ok(())
+        })
+    }
+
+    /// RR2 (relay in the app, SL): the desktop shell's on-battery flag
+    /// (shell only, never the page). Kept in memory, and on until the shell
+    /// first says otherwise, at every start: forces member relaying off
+    /// with reason `on-battery` while set.
+    pub fn set_on_battery(&self, on_battery: bool) -> CoreResult<()> {
+        self.run(|inner, _, _| {
+            inner.on_battery = on_battery;
             Ok(())
         })
     }
@@ -4142,7 +4267,7 @@ impl Inner {
             let server_id = model::hex_id(server.as_bytes());
             let name = view.state.server_name.clone().unwrap_or_else(|| view.genesis.name.clone());
             let owner = view.state.role(key) == authority::Role::Owner;
-            if view.genesis.age_restriction.min_age() > age {
+            if view.age_limit().min_age() > age {
                 let loss = AgeLoss { server_id, name, channel: None };
                 if owner { owned.push(loss) } else { out.push(loss) }
             } else if age < 18 && view.state.adults.contains(&key) {
@@ -4175,7 +4300,7 @@ impl Inner {
                 continue;
             }
             let was_adult = view.state.adults.contains(&key);
-            let leave = view.genesis.age_restriction.min_age() > age && view.state.role(key) != authority::Role::Owner;
+            let leave = view.age_limit().min_age() > age && view.state.role(key) != authority::Role::Owner;
             let adult_channels: Vec<(String, String)> = view
                 .state
                 .channels
@@ -4188,12 +4313,7 @@ impl Inner {
                 ports.network.publish(&claim);
             }
             if leave {
-                let record = self.publish_control(ports, server, &Action::Leave { cut: Cut::default() })?;
-                self.db.set_leave(server, &record)?;
-                if self.cap_gate(server, model::SERVER_LIFECYCLE_CAP).is_ok() {
-                    ports.network.publish(&record);
-                }
-                self.purge_server(ports, server, RemovedReason::Age, &[], true, events)?;
+                self.leave_for_age(ports, server, events)?;
             } else if was_adult && age < 18 {
                 let server_id = model::hex_id(server.as_bytes());
                 for (channel_id, name) in adult_channels {
@@ -4207,6 +4327,34 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    /// G-77: I'm under `server`'s age limit and not its owner: the `Leave`
+    /// goes through the leave outbox, and the server leaves this device
+    /// (`server.removed`, reason `age`, with the limit as `required`).
+    fn leave_for_age(&mut self, ports: &Ports, server: ServerId, events: &mut Events) -> CoreResult<()> {
+        let record = self.publish_control(ports, server, &Action::Leave { cut: Cut::default() })?;
+        self.db.set_leave(server, &record)?;
+        if self.cap_gate(server, model::SERVER_LIFECYCLE_CAP).is_ok() {
+            ports.network.publish(&record);
+        }
+        self.purge_server(ports, server, RemovedReason::Age, &[], true, events)
+    }
+
+    /// G-52: a raise read by sync left me under the server's limit (spec
+    /// §4, B7): I leave it as for a lowered birth date. Only with a known
+    /// age (a restored device without its birth date keeps the claim the
+    /// server holds), and never as the owner.
+    fn leave_if_under_limit(&mut self, ports: &Ports, server: ServerId, events: &mut Events) -> CoreResult<bool> {
+        let Some(me) = self.me.as_ref() else { return Ok(false) };
+        let (key, age) = (me.key(), me.profile.effective_age(ports.clock.now_ms()));
+        let view = self.view(server)?;
+        let under = age.is_some_and(|age| age < view.age_limit().min_age());
+        if !under || !view.state.is_member(key) || view.state.role(key) == authority::Role::Owner {
+            return Ok(false);
+        }
+        self.leave_for_age(ports, server, events)?;
+        Ok(true)
     }
 
     /// B6-p: every full record an accepted delete or edit replaced is pruned
@@ -4656,7 +4804,8 @@ impl Inner {
     /// Member relays (#368, slice 1): the setting, and what it comes to now.
     /// Forced off, whatever the setting, by the first reason that applies:
     /// the global flag (the signed `flags.json`, slice 3b), then a minor, then
-    /// relay-only, then a metered network (the shell's `setMetered`).
+    /// relay-only, then a metered network (the shell's `setMetered`), then
+    /// on battery (the shell's `setOnBattery`; on until it first says).
     fn member_relay_now(&mut self, now: u64) -> CoreResult<MemberRelay> {
         let setting = match self.db.get(KV_MEMBER_RELAY)?.as_deref() {
             Some(b"on") => MemberRelaySetting::On,
@@ -4686,6 +4835,8 @@ impl Inner {
             Some(MemberRelayReason::RelayOnly)
         } else if self.metered {
             Some(MemberRelayReason::Metered)
+        } else if self.on_battery {
+            Some(MemberRelayReason::OnBattery)
         } else {
             None
         };
@@ -4694,16 +4845,34 @@ impl Inner {
             MemberRelaySetting::Off => false,
             MemberRelaySetting::Auto => role,
         };
+        // PO on #387: never relaying before the one-time disclosure was
+        // acknowledged, whatever the setting (fails closed: slice 2's relay
+        // reads only `effective`).
+        let effective = self.me.is_some() && reason.is_none() && wanted && disclosure_seen;
+        // R1b (PM1, SL on #639 and #646): mapping only by the person's own
+        // choice, and only while relaying is effective (so never a minor,
+        // relay-only, metered, on battery or under the global off switch).
+        let choice = self.db.get(KV_PORT_MAP)?;
+        let port_on = choice.as_deref() == Some(b"on");
+        let unreachable_long = self.unreachable_since.is_some_and(|since| now.saturating_sub(since) >= PORT_MAP_ASK_AFTER_MS);
+        let ask = choice.is_none()
+            && effective
+            && match setting {
+                MemberRelaySetting::On => true,
+                MemberRelaySetting::Auto => unreachable_long,
+                MemberRelaySetting::Off => false,
+            };
+        let state = if effective && port_on { self.port_map_state } else { crate::types::PortMapStatus::Off };
         Ok(MemberRelay {
             setting,
-            // PO on #387: never relaying before the one-time disclosure was
-            // acknowledged, whatever the setting (fails closed: slice 2's
-            // relay reads only `effective`).
-            effective: self.me.is_some() && reason.is_none() && wanted && disclosure_seen,
+            effective,
             reason,
             role,
             disclosure_seen,
             daily_cap_mb,
+            // R1: proven reachable (PM5); only meaningful while relaying.
+            reachable: effective && self.reachable,
+            port_map: crate::types::PortMap { on: port_on, state, ask },
         })
     }
 
@@ -4737,8 +4906,20 @@ impl Inner {
                     events.push(Event::MemberRelayChanged(now.clone()));
                 }
                 // Slice 2: the network relays for members only while this
-                // says so (the first check, at start, sets it too).
-                ports.network.set_member_relay(now.effective, now.daily_cap_mb, now.role);
+                // says so (the first check, at start, sets it too). Only
+                // when what it reads changes: a reason swapped for another
+                // (on battery at start, then metered) tells it nothing new.
+                let told = |r: &MemberRelay| (r.effective, r.daily_cap_mb, r.role);
+                if self.member_relay.as_ref().map(told) != Some(told(&now)) {
+                    ports.network.set_member_relay(now.effective, now.daily_cap_mb, now.role);
+                }
+                // R1b: the router mapping follows the same gate, and goes the
+                // moment relaying stops or pauses (PM1, PM4).
+                let map = now.effective && now.port_map.on;
+                if self.port_map_told != Some(map) {
+                    ports.network.set_port_map(map);
+                    self.port_map_told = Some(map);
+                }
                 self.member_relay = Some(now);
             }
             Ok(_) => {}
@@ -5121,6 +5302,63 @@ impl Inner {
                     touched.insert(of);
                 }
             }
+            // B7-k (Tech Lead, child safety): for a joiner who isn't an adult,
+            // a channel that was ever 18+ re-seals only messages whose deps
+            // reach its latest edit back to plain; none without one. Nothing
+            // from its 18+ time ever reaches them.
+            // Each ever-18+ channel's latest edit back to plain, found once per
+            // Join (dev-sync on #635): the one with every other plain edit
+            // for that channel in its past; None (none, or concurrent ones)
+            // fails closed.
+            let latest_plain: HashMap<ChannelId, Option<RecordId>> = if view.state.adults.contains(&joiner) {
+                HashMap::new()
+            } else {
+                let mut plain: HashMap<ChannelId, Vec<RecordId>> = HashMap::new();
+                for e in log.records.iter().filter(|e| view.state.accepted.contains(&e.id())) {
+                    if let Some(Action::ChannelEdit { channel, adult: false, .. }) = Action::from_record(e) {
+                        plain.entry(channel).or_default().push(e.id());
+                    }
+                }
+                view.state
+                    .adult_edits
+                    .keys()
+                    .map(|channel| {
+                        let edits = plain.remove(channel).unwrap_or_default();
+                        let latest =
+                            edits.iter().find(|p| edits.iter().all(|o| o == *p || log.resolver.reaches(*o, &[**p])));
+                        (*channel, latest.copied())
+                    })
+                    .collect()
+            };
+            let after_plain = |r: &Record, channel: ChannelId| match latest_plain.get(&channel) {
+                None => true,
+                Some(Some(edit)) => log.resolver.reaches(*edit, r.auth_deps()),
+                Some(None) => false,
+            };
+            // G-52 (forward-only lowering): for a joiner who isn't an adult,
+            // in a server that was ever 18+, only messages written after the
+            // latest lowering, so their deps reach it; nothing from the 18+
+            // time is ever re-sealed to them.
+            let ever_adult = log.genesis_min >= 18 || view.state.age_raise.is_some();
+            let lowered_at = if ever_adult && !view.state.adults.contains(&joiner) {
+                let lowerings: Vec<RecordId> = log
+                    .records
+                    .iter()
+                    .filter(|r| view.state.accepted.contains(&r.id()))
+                    .filter(|r| matches!(Action::from_record(r), Some(Action::ServerAgeLimit { min }) if min < 18))
+                    .map(|r| r.id())
+                    .collect();
+                // The owner signs them in a chain: the latest reaches the rest.
+                let latest = lowerings.iter().find(|l| lowerings.iter().all(|o| o == *l || log.resolver.reaches(*o, &[**l])));
+                Some(latest.copied())
+            } else {
+                None
+            };
+            let after_lowering = |r: &Record| match lowered_at {
+                None => true,
+                Some(Some(lowering)) => log.resolver.reaches(lowering, r.auth_deps()),
+                Some(None) => false,
+            };
             let mut by_channel: BTreeMap<ChannelId, Vec<(RecordId, u64)>> = BTreeMap::new();
             for r in &log.channel {
                 let Scope::Channel(channel) = r.scope() else { continue };
@@ -5130,7 +5368,9 @@ impl Inner {
                     && applied_at.saturating_sub(r.ts()) <= RESEAL_SENT_WITHIN_MS
                     && !done.contains(&r.id())
                     && !touched.contains(&r.id())
-                    && !log.resolver.reaches(join, r.auth_deps());
+                    && !log.resolver.reaches(join, r.auth_deps())
+                    && after_plain(r, channel)
+                    && after_lowering(r);
                 if fits && channel_readers(&view, channel).contains(&joiner) {
                     by_channel.entry(channel).or_default().push((r.id(), r.ts()));
                 }
@@ -6006,7 +6246,7 @@ impl Inner {
     ) -> CoreResult<()> {
         // G-77: an age removal says which restriction I'm now under.
         let required = (reason == RemovedReason::Age)
-            .then(|| self.view(server).ok().map(|v| v.genesis.age_restriction))
+            .then(|| self.view(server).ok().map(|v| v.age_limit()))
             .flatten();
         // T17: the leave-seen times go with the server (TL and SL on #630).
         self.forget_leaves_seen(server, |_| true)?;
@@ -6204,6 +6444,9 @@ impl Inner {
         let server_id = model::hex_id(view.id.as_bytes());
         let mut out = Vec::new();
         let looks = view.looks();
+        // G-52: the owner and admins see who isn't an adult in an 18+ server.
+        let staff = me.is_some_and(|me| view.state.role(me) >= authority::Role::Admin);
+        let adult_server = view.age_limit() == AgeRestriction::Eighteen;
         // Profile save (#378): my own row shows my saved profile at once,
         // not what my last profile post said (it may still be waiting).
         let mine = self.me.as_ref().map(|me| {
@@ -6244,6 +6487,7 @@ impl Inner {
                 bio: None,
                 avatar_data_url: avatar,
                 color,
+                not_adult: (staff && adult_server && !view.state.adults.contains(&member.key)).then_some(true),
             });
         }
         Ok(out)
@@ -6290,7 +6534,7 @@ impl Inner {
         // new computer): no new join, and nothing that would overwrite what
         // the server already holds about me.
         let member = view.state.is_member(key);
-        let required = view.genesis.age_restriction;
+        let required = view.age_limit();
         // As it counts now: at most 17 while a raise waits its 30 days.
         let age = me.profile.effective_age(ports.clock.now_ms());
         // A member's earlier age claim stands while this device has no birth
@@ -6379,7 +6623,7 @@ impl ServerView<'_> {
             initials: model::initials(&name),
             name,
             color: model::color_for(self.id.as_bytes()),
-            age_restriction: self.genesis.age_restriction,
+            age_restriction: self.age_limit(),
             owner_id: model::hex_id(self.owner.as_bytes()),
             invite_link,
             unread: false,
@@ -6451,7 +6695,8 @@ impl ServerView<'_> {
 /// members, and for an 18+ channel only those with an accepted 18+ claim.
 fn channel_readers(view: &ServerView, channel: ChannelId) -> BTreeSet<PublicKey> {
     let members = view.state.members.iter().copied();
-    if view.state.channels.get(&channel).is_some_and(|c| c.adult) {
+    // G-52: while the server is 18+, every channel is read by its adults only.
+    if view.age_limit() == AgeRestriction::Eighteen || view.state.channels.get(&channel).is_some_and(|c| c.adult) {
         members.filter(|m| view.state.adults.contains(m)).collect()
     } else {
         members.collect()

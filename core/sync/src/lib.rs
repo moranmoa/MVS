@@ -41,11 +41,15 @@ mod report;
 mod typing;
 mod voice;
 mod voice_media;
+mod dialback;
+pub(crate) mod portmap;
+mod upnp;
+pub mod netstats;
 #[cfg(test)]
 pub(crate) mod testutil;
 
 pub use access::{binding_message, Binder, Handle, ReadGate, ServerSecret};
-pub use node::{Access, Node, NodeConfig, NodeEvent, PresenceState, Reachability, Via, VoiceCall, VoicePath};
+pub use node::{Access, Node, NodeConfig, NodeEvent, PortMapState, PresenceState, Reachability, Via, VoiceCall, VoicePath};
 pub use voice_media::{VoiceFrame, MAX_OPUS as MAX_VOICE_OPUS};
 pub use records::{ChannelId, Record, RecordId, Scope, ServerId, Stub};
 pub use backup::MAX_BACKUP;

@@ -506,6 +506,42 @@ impl VoiceNet for SyncNetwork {
 }
 
 impl Network for SyncNetwork {
+    /// NC-1 (a): the node's counters, a cheap copy (atomics; this runs
+    /// under the core lock, TL on #620), in the file's typed vocabulary.
+    fn net_counters(&self) -> crate::netdiag::RawCounters {
+        use crate::netdiag::{NetPath, NetPurpose, Reachability};
+        use sync::netstats as s;
+        let snap = self.node.net_stats();
+        let paths = snap
+            .paths
+            .into_iter()
+            .map(|(purpose, path, n)| {
+                let purpose = match purpose {
+                    s::NetPurpose::Join => NetPurpose::Join,
+                    s::NetPurpose::Sync => NetPurpose::Sync,
+                    s::NetPurpose::Call => NetPurpose::Call,
+                };
+                let path = match path {
+                    s::NetPath::DirectLan => NetPath::DirectLan,
+                    s::NetPath::DirectHolepunch => NetPath::DirectHolepunch,
+                    s::NetPath::DirectPublic => NetPath::DirectPublic,
+                    s::NetPath::OurRelay => NetPath::OurRelay,
+                    s::NetPath::MemberRelay => NetPath::MemberRelay,
+                    s::NetPath::None => NetPath::None,
+                };
+                (purpose, path, n)
+            })
+            .collect();
+        let reachability = match snap.reachability {
+            s::NetReach::Unknown => Reachability::Unknown,
+            s::NetReach::Public => Reachability::Public,
+            s::NetReach::PortMapped => Reachability::PortMapped,
+            s::NetReach::Nat => Reachability::Nat,
+            s::NetReach::CgnatLikely => Reachability::CgnatLikely,
+        };
+        crate::netdiag::RawCounters { paths, reachability }
+    }
+
     fn link_counts(&self) -> Option<(usize, usize)> {
         let peers = self.runtime.block_on(self.node.peers()).ok()?.len();
         Some((peers, self.direct_peers().len()))
@@ -528,6 +564,33 @@ impl Network for SyncNetwork {
         if let Err(e) = self.node.set_member_relay(on, daily_cap_mb, role) {
             tracing::warn!(%e, "member relay setting not applied");
         }
+    }
+
+    fn set_port_map(&self, on: bool) {
+        if let Err(e) = self.node.set_port_map(on) {
+            tracing::warn!(%e, "port mapping setting not applied");
+        }
+    }
+
+    fn port_map_state(&self) -> crate::types::PortMapStatus {
+        use crate::types::PortMapStatus as S;
+        match self.runtime.block_on(self.node.port_map_state()) {
+            Ok(sync::PortMapState::Off) | Err(_) => S::Off,
+            Ok(sync::PortMapState::Asking) => S::Asking,
+            Ok(sync::PortMapState::On { port }) => S::On { port },
+            Ok(sync::PortMapState::Refused { port }) => S::Refused { port },
+            Ok(sync::PortMapState::NotPossible) => S::NotPossible,
+            Ok(sync::PortMapState::Unavailable { port }) => S::Unavailable { port },
+        }
+    }
+
+    fn close_port_map(&self) {
+        let close = tokio::time::timeout(std::time::Duration::from_secs(3), self.node.close_port_map());
+        let _ = self.runtime.block_on(close);
+    }
+
+    fn relay_reachable(&self) -> bool {
+        matches!(self.runtime.block_on(self.node.relay_reachable()), Ok(Some(_)))
     }
 
     /// The server must have been opened (`open_server`): logs are never

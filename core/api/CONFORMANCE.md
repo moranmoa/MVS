@@ -451,14 +451,32 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
       1. `global-off`: the signed manifest's flag. Reserved; slice 3, never set yet.
       2. `minor`: no trusted adult birth date (the age claim's rule: a restored date counts only once it agrees or its 30 days are up).
       3. `relay-only`: relay-only is on.
-      4. `metered`: the desktop shell reports a metered connection (`setMetered`, below).
+      4. `metered`: the desktop shell reports a metered connection (`setMetered`, below), and also at every start until the shell first reports (it fails closed).
+      5. `on-battery`: the desktop shell reports running on battery (`setOnBattery`, below), and also at every start until the shell first reports (it fails closed).
     - Without an identity, `effective` is false.
     - `dailyCapMb` defaults to 2048.
   - `getMemberRelay()` returns `MemberRelay`.
   - `setMemberRelay(setting)` returns `MemberRelay`. A setting other than those three is `bad-request`.
   - `setMemberRelayCap(mb: number)` returns `MemberRelay`. Values from 256 to 51200 are accepted; anything else is `bad-request`.
   - `markMemberRelayDisclosureSeen()` returns `null`.
-  - `setMetered(metered: boolean)` returns `null` (slice 3a). The desktop shell sends it, never the page: it is not in the renderer's allow-list or `CoreCommands`. Kept in memory only; the shell sets it whenever a core comes up, then on every change (it checks at start, every 60 s and when the network changes, and any error counts as not metered). A non-boolean or an extra field is `bad-request`.
+  - R1b, router port mapping (UPnP IGD, NAT-PMP, PCP; UX spec §3, the SL's PM1–PM11): `MemberRelay.portMap: { on: boolean, state, ask: boolean }`.
+    - `on` is the person's choice. It's off by default, and the core never turns it on (PM1).
+    - `state` is one of these, and never carries an address (PM11):
+      - `{ kind: 'off' }`;
+      - `{ kind: 'asking' }`;
+      - `{ kind: 'on', port: number }`, where `port` is the external port;
+      - `{ kind: 'refused', port?: number }`;
+      - `{ kind: 'not-possible' }` (double NAT or CGNAT, PM2);
+      - `{ kind: 'unavailable', port?: number }` (no router that answers).
+      - The external port (`on`) or this computer's TCP listen port (`refused`, `unavailable`, for forwarding it by hand) is the only technical detail shown. The listen port is left out while the node isn't listening.
+    - The router is asked only while `on` and `effective` are both true, so never for a minor, relay-only, metered, on battery or under the global off switch. Anything else shows `off`, and the mapping is removed at once (PM4).
+    - `on` isn't proof of reachability; R1's dial-back still decides (PM5).
+    - The state is read once per sync round. A change is a `memberRelay.changed`.
+    - `ask` is the one-time question. It's true while no choice has been made and relaying is effective, and either the setting is `'on'` (the upgrade prompt) or, under `'auto'`, R1 hasn't found this computer reachable for 5 minutes. Any `setPortMap` answers it.
+  - `MemberRelay.reachable: boolean` (R1): a member's dial-back has proven this computer reachable, so it relays (PM5). It's read once per sync round, and false while relaying isn't effective. With `portMap.state` `on`, false means "checking" (UX: "Port open ({port}). Checking that this computer can be reached…").
+  - `setPortMap(on: boolean)` returns `MemberRelay`. The page sends it from the switch, whose hint is the consent text, or from the one-time ask. It's stored in the core database. A non-boolean or an extra field is `bad-request`.
+  - `setMetered(metered: boolean)` returns `null` (slice 3a). The desktop shell sends it, never the page: it is not in the renderer's allow-list or `CoreCommands`. Kept in memory only, and it fails closed (SL on #640): from every start the core counts as metered until the shell first sends it. The shell sets it whenever a core comes up, then on every change (it checks at start, every 60 s and when the network changes, and any error counts as not metered). A non-boolean or an extra field is `bad-request`.
+  - `setOnBattery(onBattery: boolean)` returns `null` (relay in the app, RR2). Like `setMetered`, the desktop shell sends it, never the page; it is kept in memory only. It fails closed: from every start the core counts as on battery until the shell first sends it, so the shell sends it whenever a core comes up (`false` on a machine with no battery), then on every change. A non-boolean or an extra field is `bad-request`.
   - Event `memberRelay.changed`, with a `MemberRelay` payload. It fires once whenever any field differs from the last value announced, and never otherwise. That covers:
     - a role read from the log (promote, demote, ownership);
     - a join or leave;
@@ -554,6 +572,9 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - **The form:** a `MessageEdit` with the same text and the original's `ts`. It's sealed for the current readers once the join re-key covers the joiner.
   - **Limits:** at most 50 per channel per Join, and 100 a minute.
   - **Never re-sent:** to a joiner removed meanwhile, or anything from before that window (D30).
+  - **18+ channels turned plain (PO, child safety):** a message written while its channel was 18+ never reaches a joiner who isn't an adult. It stays hidden like pre-join history, with no placeholder.
+    - Where the message sits decides, not its time: for such a joiner, in a channel that was ever 18+ (it has a `State.adult_edits` entry), only messages whose `auth_deps` reach the channel's latest accepted edit back to plain are re-sent. A backdated `Join.ts` (a window of about 10 min) changes nothing.
+    - It fails closed: with no edit back to plain, or concurrent ones none of which has the others in its past, nothing from that channel is re-sent to them.
   - Display, for every core from this one on:
     - **A reader who can open both the original and the edit:** `editedAt` is absent when the texts are equal, so there's no "edited" label, no `message.updated` and no second unread. With a different text it's an ordinary edit, even when its `ts` equals the original's.
     - **A reader who can't open the original (the joiner):** the edit's text shows in the message's place. `editedAt` is absent when the edit's `ts` equals the original's. Unread and mentions count once, as for a new message.
@@ -585,9 +606,21 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - `lv:N` is per release, not per feature (Tech Lead on #590). It means "this core decodes every kind introduced up to level N".
     - The first release that ships a new kind posts the next level, and every kind that release introduces gates on `lv >= N`.
     - The kind codes are fixed: `SecretRotation` (T17) is 25 and `ServerAgeLimit` (G-52) is 26. If both ship in one release, both gate on that release's level.
-- Server age limit (G-52, planned; design `docs/design/server-age-limit.md`, Security Lead on #590):
-  - After a raise to 18+, every channel's readers are members ∩ adults. The receiver rule's `reaches` must cover the later of the server-wide raise and the channel's own 18+ edit.
-  - **Accepted residual:** a minor's core that refuses to leave keeps the sync secret, so it can read the plaintext control log and metadata. T17's leave rotation never fires for it. Such members show as not adult to the owner and admins, who can kick them, and the kick rotates the secret.
+- Server age limit (G-52; design `docs/design/server-age-limit.md`, Security Lead and Tech Lead on #590; records and authority #610):
+  - `setAgeRestriction(serverId, 'none' | '16+' | '18+')` returns the updated `ServerSummary` and sends `server.updated`.
+    - The owner only (`not-allowed`); `not-found` for a server I'm not in; `bad-request` for any other value.
+    - `18+` only while my effective age is 18 or more (`too-young`, PO on #512).
+    - Behind `lv:1` (`update-needed` while a member's latest profile lacks it; `getUpdateNeeded(serverId, 'lv:1')` lists who): an older core would ignore the limit and keep keying minors.
+    - The current value signs nothing. The UI confirms raises and lowerings before calling (spec §2, §3); the core takes no "confirmed" flag.
+  - `countAgeAffected(serverId, ageRestriction)` returns `{ count }`: for `18+`, the members other than me without an accepted 18+ claim; 0 otherwise. No names. The owner or an admin (`not-allowed`).
+  - The effective limit (the latest accepted change, else the genesis value) replaces the genesis value everywhere: `ServerSummary.ageRestriction`, the join preview and `AgeBlocked`, birth-date corrections and `server.removed`'s `required`.
+  - **While the server is 18+:**
+    - every channel's readers are members ∩ adults, so the next rotation (at once, in the owner's call) leaves minors out;
+    - the receiver rule applies to every channel: deps that don't reach the raise, and the channel's own 18+ edit where there is one, count only from an adult now. A server 18+ from its genesis counts as raised there;
+    - a member's core under the limit leaves (`server.removed`, reason `age`, `required: '18+'`), unless its age is unknown (a restored device without a birth date) or it is the owner.
+  - **Lowering** re-keys forward only: 16- and 17-year-olds get no key to anything sealed while it was 18+. 18+ channels keep their own readers.
+  - `Member.notAdult?: true`: in an 18+ server, a member without an accepted 18+ claim, shown to the owner and admins only.
+  - **Accepted residual (Security Lead on #590):** a minor's core that refuses to leave keeps the sync secret, so it can read the plaintext control log and metadata, and T17's leave rotation never fires for it. Such members show as `notAdult` to the owner and admins, who can kick them; a kick rotates the secret.
 - 18+ channel keys (B7-k, Security Lead, P1 before the open alpha):
   - An 18+ channel's key rotates to the members with an accepted 18+ claim (`State.adults`) only; every other channel's key goes to all members, as before. The cipher learns the adults and the 18+ channels with the rest of its state (`GroupCipher::set_adults`, from the control log each time it syncs).
   - Someone leaving that set is a removal, as for a kick (#100): an adult whose claim goes "not adult", or a plain channel turned 18+. The next moderator round re-keys the channel for the adults, with `notice: encryption-renewed`, or `rekey-waiting` without a moderator. What's sent after can't be opened by the minor, even with the old key and the record in hand.

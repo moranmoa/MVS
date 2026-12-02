@@ -5950,7 +5950,7 @@ pub enum PortMapState {
     Refused,
     /// Double NAT or CGNAT: no mapping (PM2).
     NotPossible,
-    /// No gateway, or none that answers PCP or NAT-PMP (UPnP is R1b-2).
+    /// No gateway, or none that answers PCP, NAT-PMP or UPnP.
     Unavailable,
 }
 
@@ -6134,7 +6134,7 @@ impl Task {
                 self.port_map.next_try = Some(now + Duration::from_secs(1800));
             }
             Err(crate::portmap::Refusal::NoAnswer) => {
-                // No PCP or NAT-PMP here; UPnP comes with R1b-2.
+                // No PCP, NAT-PMP or UPnP here.
                 self.port_map.state = PortMapState::Unavailable;
                 self.port_map.via = None;
                 self.port_map.next_try = Some(now + Duration::from_secs(600));

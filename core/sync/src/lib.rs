@@ -43,6 +43,7 @@ mod voice;
 mod voice_media;
 mod dialback;
 pub(crate) mod portmap;
+mod upnp;
 pub mod netstats;
 #[cfg(test)]
 pub(crate) mod testutil;

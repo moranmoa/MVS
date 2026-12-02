@@ -1,5 +1,6 @@
 //! R1b: asking the home router for one port (PCP, RFC 6887, then NAT-PMP,
-//! RFC 6886), so a home computer can relay for members. UPnP IGD is R1b-2.
+//! RFC 6886, then UPnP IGD in `upnp`), so a home computer can relay for
+//! members.
 //!
 //! The SL's conditions (PM1–PM11, `docs/design/relay-r1b-portmap.md`):
 //! - only the default gateway is ever asked, on its port 5351 (PM6);
@@ -36,6 +37,8 @@ pub(crate) enum Proto {
 pub(crate) enum Via {
     Pcp,
     NatPmp,
+    /// UPnP IGD (R1b-2).
+    Upnp,
 }
 
 /// What the router granted.
@@ -269,10 +272,21 @@ pub(crate) async fn exchange(
     prefer: Option<Via>,
     budget: Duration,
 ) -> Result<Granted, Refusal> {
-    exchange_once(gateway, client, proto, port, lifetime, prefer, budget).await.and_then(|g| lease_ok(g, lifetime))
+    let pcp = if prefer == Some(Via::Upnp) {
+        Err(Refusal::NoAnswer)
+    } else {
+        pcp_natpmp(gateway, client, proto, port, lifetime, prefer, budget).await
+    };
+    // R1b-2: neither PCP nor NAT-PMP here; UPnP IGD, the common case.
+    let granted = match (pcp, gateway.ip()) {
+        (Err(Refusal::NoAnswer), std::net::IpAddr::V4(gw)) =>
+            crate::upnp::exchange(gw, client, proto, port, lifetime).await,
+        (other, _) => other,
+    };
+    granted.and_then(|g| lease_ok(g, lifetime))
 }
 
-async fn exchange_once(
+pub(crate) async fn pcp_natpmp(
     gateway: SocketAddr,
     client: Ipv4Addr,
     proto: Proto,
@@ -444,12 +458,12 @@ mod tests {
                 let _ = gw.send_to(&reply, from).await;
             }
         });
-        let got = exchange(at, Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, BUDGET).await;
+        let got = pcp_natpmp(at, Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, BUDGET).await;
         assert_eq!(got, Ok(Granted { external: Ipv4Addr::new(203, 0, 113, 9), port: 4100, lifetime: LEASE, via: Via::NatPmp }));
         // Nothing listening: no answer, within the budget.
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let start = std::time::Instant::now();
-        let got = exchange(silent.local_addr().unwrap(), Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, Duration::from_millis(600)).await;
+        let got = pcp_natpmp(silent.local_addr().unwrap(), Ipv4Addr::LOCALHOST, Proto::Tcp, 4100, 3600, None, Duration::from_millis(600)).await;
         assert_eq!(got, Err(Refusal::NoAnswer));
         assert!(start.elapsed() < Duration::from_secs(2));
     }

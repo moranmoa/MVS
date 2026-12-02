@@ -8,6 +8,7 @@ import { useAppStore } from '../../app/App';
 import { useStore } from '../../app/store';
 import { isCoreError, useCore } from '../../core';
 import { RefreshIcon } from '../../components/icons';
+import { paragraphs, useUiDir } from '../../app/textDir';
 
 /** The hidden reason every disabled control points at (aria-describedby). */
 export const UPDATE_REASON_ID = 'update-required-reason';
@@ -58,6 +59,7 @@ export function UpdateRequiredBanner() {
   const staged = useStore(store, (s) => s.update);
   const check = useStore(store, (s) => s.updateCheck);
   const checking = useStore(store, (s) => s.checkingUpdate);
+  const uiDir = useUiDir();
   const [running, setRunning] = useState<string | null>(null);
 
   useEffect(() => {
@@ -107,7 +109,38 @@ export function UpdateRequiredBanner() {
         </p>
         <p className="update-required-line">
           <FormattedMessage id={`update.required.${line}`} />
+          {/* §2/§6: main's 25 % steps while downloading (null: not known yet, or done). */}
+          {line === 'downloading' && gate.downloadPercent !== null && (
+            <span
+              className="update-required-progress"
+              role="progressbar"
+              aria-label={intl.formatMessage({ id: 'update.required.downloading' })}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={gate.downloadPercent}
+            >
+              <span className="update-required-bar" aria-hidden="true">
+                <span style={{ inlineSize: `${gate.downloadPercent}%` }} />
+              </span>
+              <bdi dir="ltr">{`${gate.downloadPercent}%`}</bdi>
+            </span>
+          )}
         </p>
+        {line === 'ready' && staged?.notes && (
+          // SL: the signed notes as text nodes only: no Markdown, no links, no HTML.
+          <details className="update-required-details update-required-notes">
+            <summary>
+              <FormattedMessage id="update.whatsNew" />
+            </summary>
+            <p className="update-notes">
+              {paragraphs(staged.notes, uiDir).map((l, i) => (
+                <span key={i} className="msg-line user-text" dir={l.dir}>
+                  {l.text}
+                </span>
+              ))}
+            </p>
+          </details>
+        )}
         {running && gate.version && (
           <details className="update-required-details">
             <summary>

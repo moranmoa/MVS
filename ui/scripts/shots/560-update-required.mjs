@@ -39,4 +39,16 @@ export default async function run() {
     await shot(p, '565-update-required-composer-disabled-he');
     await p.close();
   }
+  // ---- 0.7.0 (#680's data): the download step and "What's new" (567-568) ----
+  await bannerShot('lang=he&theme=light&required=downloading&requiredPercent=50', 'מורידים את העדכון', '567-update-required-progress-he');
+  {
+    const p = await chat('?demo=1&still=1&update=999999&lang=he&theme=light&required=ready&requiredNotes=1', 'x');
+    const banner = p.getByRole('region').filter({ hasText: 'העדכון מוכן' });
+    await banner.waitFor();
+    await banner.locator('.update-required-notes summary').click();
+    await p.mouse.move(0, 0);
+    await p.waitForTimeout(200);
+    await shot(p, '568-update-required-whats-new-he');
+    await p.close();
+  }
 }

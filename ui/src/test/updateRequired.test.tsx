@@ -131,3 +131,60 @@ describe('the update-required banner (#577)', () => {
     expect(banner()).toBeTruthy();
   });
 });
+
+describe("the banner's download progress and \"What's new\" (0.7.0, #680's data)", () => {
+  const bar = () => banner()!.querySelector<HTMLElement>('[role="progressbar"]');
+
+  it('downloading with a step: a progressbar with the value and "50%" (LTR); none before main knows', async () => {
+    await setup({ updateRequired: 'downloading', requiredPercent: 50 });
+    const p = bar()!;
+    expect(p.getAttribute('aria-valuenow')).toBe('50');
+    expect(p.getAttribute('aria-valuemin')).toBe('0');
+    expect(p.getAttribute('aria-valuemax')).toBe('100');
+    expect(p.getAttribute('aria-label')).toBe('Downloading the update…');
+    expect(p.querySelector('bdi')?.getAttribute('dir')).toBe('ltr');
+    expect(p.textContent).toBe('50%');
+    document.body.innerHTML = '';
+    await setup({ updateRequired: 'downloading' });
+    expect(bar()).toBeNull();
+  });
+
+  it('follows update.gate: 75, then null (failed) hides it; never outside downloading', async () => {
+    const { core } = await setup({ updateRequired: 'downloading', requiredPercent: 25 });
+    emit(core, 'update.gate', { ...REQUIRED, downloadPercent: 75 });
+    expect(bar()!.getAttribute('aria-valuenow')).toBe('75');
+    emit(core, 'update.gate', { ...REQUIRED, downloadPercent: null });
+    expect(bar()).toBeNull();
+    document.body.innerHTML = '';
+    await setup({ updateRequired: 'offline' });
+    expect(bar()).toBeNull();
+  });
+
+  it(`ready with notes: "What's new" holds them, one line each; none without notes`, async () => {
+    await setup({ updateRequired: 'ready', requiredNotes: true });
+    const b = banner()!;
+    await within(b).findByText('The update is ready.');
+    const notes = b.querySelector('.update-required-notes')!;
+    expect(within(notes as HTMLElement).getByText('What’s new').tagName).toBe('SUMMARY');
+    expect([...notes.querySelectorAll('.msg-line')].map((l) => l.textContent)).toEqual([
+      'Calls work across networks now.',
+      'קישורי הזמנה עובדים גם בלי ממסר.',
+      'Fixes for the update banner.',
+    ]);
+    document.body.innerHTML = '';
+    await setup({ updateRequired: 'ready' });
+    await within(banner()!).findByText('The update is ready.');
+    expect(banner()!.querySelector('.update-required-notes')).toBeNull();
+  });
+
+  it('SL: HTML, Markdown and URLs in the notes stay literal text (no elements, no links)', async () => {
+    const { core } = await setup({ updateRequired: 'ready' });
+    const evil = '<b>bold</b> <img src=x onerror="alert(1)"> **strong** [click](https://evil.example) https://evil.example/x';
+    emit(core, 'update.ready', { version: '0.6.0', waitingForCall: false, notes: evil });
+    const notes = banner()!.querySelector('.update-required-notes')!;
+    expect(notes.querySelector('.msg-line')!.textContent).toBe(evil);
+    expect(notes.querySelectorAll('b, img, strong, a, script').length).toBe(0);
+    expect(notes.innerHTML).not.toContain('<img');
+    expect(notes.innerHTML).toContain('&lt;img');
+  });
+});

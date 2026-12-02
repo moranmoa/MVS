@@ -77,6 +77,10 @@ export interface MockOptions {
   ageRemoved?: boolean;
   /** #577: a required update is pending from the start, in this banner state (screenshots). */
   updateRequired?: 'downloading' | 'ready' | 'offline' | 'check-clock' | 'not-available' | 'failed';
+  /** 0.7.0: while downloading, main's step (update.gate.downloadPercent; screenshots). */
+  requiredPercent?: 0 | 25 | 50 | 75 | 100;
+  /** 0.7.0: the staged required update carries release notes ("What's new"; screenshots). */
+  requiredNotes?: boolean;
   /** #622: this long after joining a call, a required update ends it (as main does). */
   requiredInCallMs?: number;
   /** Act as if in a voice call: restartToUpdate is refused with not-allowed. */
@@ -240,6 +244,9 @@ interface MockRoom {
   members: VoiceRoomMember[];
 }
 
+/** 0.7.0: the demo notes of a staged required update (both directions, like real notes). */
+const REQUIRED_NOTES = 'Calls work across networks now.\nקישורי הזמנה עובדים גם בלי ממסר.\nFixes for the update banner.';
+
 export class MockCore implements CoreApi {
   private get gapMs(): number {
     return this.options.messageGapMs ?? MESSAGE_GAP_MS;
@@ -330,7 +337,7 @@ export class MockCore implements CoreApi {
     }
     if (options.updateRequired === 'ready') {
       // #577: the required version is already downloaded and staged.
-      this.timers.push(setTimeout(() => this.emit('update.ready', { version: '0.6.0', waitingForCall: false, notes: null }), 100));
+      this.timers.push(setTimeout(() => this.emit('update.ready', { version: '0.6.0', waitingForCall: false, notes: options.requiredNotes ? REQUIRED_NOTES : null }), 100));
     }
     if (options.updateAfterMs !== undefined) {
       this.timers.push(
@@ -2114,7 +2121,8 @@ export class MockCore implements CoreApi {
   async getUpdateGate(): Promise<UpdateGate> {
     const r = this.options.updateRequired ?? (this.gateEnded ? 'downloading' : undefined);
     if (!r) return { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null };
-    return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded, downloadPercent: null };
+    const downloadPercent = r === 'downloading' ? (this.options.requiredPercent ?? null) : null;
+    return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded, downloadPercent };
   }
 
   async checkUpdate(): Promise<string> {

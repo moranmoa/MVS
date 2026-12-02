@@ -3451,11 +3451,23 @@ struct RelayOnlyNet {
     applied: std::sync::Mutex<Vec<bool>>,
     /// Each member relay setting (on, daily cap) it was given.
     relays: std::sync::Mutex<Vec<(bool, u32, bool)>>,
+    /// R1b: each port-mapping instruction it was given.
+    port_maps: std::sync::Mutex<Vec<bool>>,
+    /// R1b: the mapping state and R1 verdict it reports.
+    map_state: std::sync::Mutex<PortMapStatus>,
+    reachable: std::sync::atomic::AtomicBool,
 }
 
 impl RelayOnlyNet {
     fn new(world: &Arc<LoopbackNetwork>) -> Arc<RelayOnlyNet> {
-        Arc::new(RelayOnlyNet { world: world.clone(), applied: Default::default(), relays: Default::default() })
+        Arc::new(RelayOnlyNet {
+            world: world.clone(),
+            applied: Default::default(),
+            relays: Default::default(),
+            port_maps: Default::default(),
+            map_state: Default::default(),
+            reachable: Default::default(),
+        })
     }
 
     fn applied(&self) -> Vec<bool> {
@@ -3478,6 +3490,83 @@ impl Network for RelayOnlyNet {
 
     fn set_member_relay(&self, on: bool, daily_cap_mb: u32, role: bool) {
         self.relays.lock().unwrap().push((on, daily_cap_mb, role));
+    }
+
+    fn set_port_map(&self, on: bool) {
+        self.port_maps.lock().unwrap().push(on);
+    }
+
+    fn port_map_state(&self) -> PortMapStatus {
+        *self.map_state.lock().unwrap()
+    }
+
+    fn relay_reachable(&self) -> bool {
+        self.reachable.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// R1b (PM1, SL and TL on #646, owner v2 §1): the router is asked only by
+/// the person's choice and only while relaying is effective; relay-only (or
+/// any pause) removes it at once. The state shows only while mapping; the
+/// one-time ask comes under "auto" after 5 min unreachable, and goes once
+/// answered.
+#[test]
+fn port_mapping_follows_the_choice_and_the_relay_gate() {
+    let world = World::new();
+    let net = RelayOnlyNet::new(&world.network);
+    let owner = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
+    sign_up(&owner, "Owner");
+    owner.core.create_server("Relay", AgeRestriction::None).unwrap();
+    owner.core.mark_member_relay_disclosure_seen().unwrap();
+    // The shell's reports (metered and on battery fail closed until sent).
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    let maps = || net.port_maps.lock().unwrap().clone();
+    let pm = |peer: &Peer| peer.core.get_member_relay().unwrap().port_map;
+    // Off by default, never turned on by the core; no ask while reachable
+    // is unknown for less than 5 min.
+    assert!(owner.core.get_member_relay().unwrap().effective);
+    assert_eq!(pm(&owner), PortMap { on: false, state: PortMapStatus::Off, ask: false });
+    assert!(!maps().contains(&true));
+
+    // Unreachable while relaying, for 5 min under "auto": asked once.
+    owner.core.sync_now().unwrap();
+    advance(&world, 5 * 60_000 + 1);
+    owner.core.sync_now().unwrap();
+    assert!(pm(&owner).ask, "no one-time ask");
+    // The answer is the choice; the ask is gone either way.
+    owner.core.set_port_map(true).unwrap();
+    assert_eq!((pm(&owner).on, pm(&owner).ask), (true, false));
+    assert_eq!(maps().last(), Some(&true), "the router wasn't asked");
+    *net.map_state.lock().unwrap() = PortMapStatus::On { port: 4100 };
+    owner.core.sync_now().unwrap();
+    assert_eq!(pm(&owner).state, PortMapStatus::On { port: 4100 });
+    // "Port open, checking…" until R1 proves it (PM5), then reachable.
+    assert!(!owner.core.get_member_relay().unwrap().reachable);
+    net.reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+    owner.core.sync_now().unwrap();
+    assert!(owner.core.get_member_relay().unwrap().reachable);
+
+    // A pause (relay-only here): removed at once, state off, choice kept.
+    owner.core.set_relay_only(true).unwrap();
+    assert_eq!(maps().last(), Some(&false), "still mapped while relay-only");
+    assert_eq!((pm(&owner).on, pm(&owner).state), (true, PortMapStatus::Off));
+    owner.core.set_relay_only(false).unwrap();
+    assert_eq!(maps().last(), Some(&true));
+    // Turned off: removed, never asked again.
+    owner.core.set_port_map(false).unwrap();
+    assert_eq!(maps().last(), Some(&false));
+    advance(&world, 10 * 60_000);
+    owner.core.sync_now().unwrap();
+    assert!(!pm(&owner).ask);
+
+    // Over the wire: a boolean only.
+    let wire = |args: &str| -> serde_json::Value {
+        serde_json::from_str(&owner.core.handle(&format!(r#"{{"cmd":"setPortMap","args":{args}}}"#))).unwrap()
+    };
+    assert_eq!(wire(r#"{"on":true}"#)["ok"]["portMap"]["on"], true);
+    for bad in [r#"{"on":"yes"}"#, r#"{}"#, r#"{"on":true,"x":1}"#] {
+        assert_eq!(wire(bad)["error"]["code"], "bad-request", "{bad}");
     }
 }
 

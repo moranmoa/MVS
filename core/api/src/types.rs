@@ -1038,6 +1038,47 @@ pub struct MemberRelay {
     pub disclosure_seen: bool,
     /// The daily byte cap, 256..=51,200 MB (default 2,048).
     pub daily_cap_mb: u32,
+    /// R1b: the router port mapping (UX spec §3, PM1–PM11).
+    /// R1: a member's dial-back has proven this computer reachable, so
+    /// it relays (PM5). With a mapping `on`, false means "checking". Read
+    /// once a sync round; false while not relaying.
+    pub reachable: bool,
+    /// R1b: the router port mapping (UX spec §3, PM1–PM11).
+    pub port_map: PortMap,
+}
+
+/// R1b: the router port mapping, as the settings row shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortMap {
+    /// The person's choice (`setPortMap`): off by default, never turned on
+    /// by the core (PM1).
+    pub on: bool,
+    /// What the router did. Mapping happens only while `on` and relaying
+    /// is `effective`; otherwise `off`.
+    pub state: PortMapStatus,
+    /// Ask once (SL on #639, owner v2 §1): set while the person hasn't
+    /// chosen yet, relaying is effective, and either they chose "on" for
+    /// relaying (the upgrade prompt) or, under "auto", R1 hasn't found this
+    /// computer reachable for 5 minutes. Gone once they choose.
+    pub ask: bool,
+}
+
+/// R1b: the mapping's state. `on` carries the one detail shown: the
+/// external port (no address anywhere, PM11). "on" isn't "reachable": R1
+/// still decides (PM5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum PortMapStatus {
+    #[default]
+    Off,
+    Asking,
+    On {
+        port: u16,
+    },
+    Refused,
+    NotPossible,
+    Unavailable,
 }
 
 /// Device link (`device-link-slice.md`): `startDeviceLink`'s answer.

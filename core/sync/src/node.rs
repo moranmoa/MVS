@@ -405,6 +405,7 @@ enum Command {
     NoHolePunch,
     PortMap { on: bool },
     PortMapState { reply: oneshot::Sender<PortMapState> },
+    PortMapClose { reply: oneshot::Sender<()> },
     #[cfg(any(test, feature = "test-util"))]
     TestPortMapGateway { gateway: std::net::SocketAddr, client: std::net::Ipv4Addr },
     TestBeaconBound { reply: oneshot::Sender<bool> },
@@ -474,6 +475,7 @@ impl Command {
                 | Command::DirectPeers { .. }
                 | Command::ListenAddrs { .. }
                 | Command::PortMapState { .. }
+                | Command::PortMapClose { .. }
                 | Command::Prune { .. }
                 | Command::DropInvite { .. }
                 | Command::DropServerInvites { .. }
@@ -1418,6 +1420,15 @@ impl Node {
     /// disclosure, never a minor, relay-only, battery or metered); the node
     /// maps only while it is also meant to relay, never while relay-only or
     /// quiet, and deletes the mapping as soon as any of that stops (PM4).
+    /// R1b: quitting or signing out: remove the router mapping now and
+    /// return once it's gone (about 2 s at most); it isn't asked for again
+    /// (PM4).
+    pub async fn close_port_map(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::PortMapClose { reply })?;
+        Ok(rx.await?)
+    }
+
     pub fn set_port_map(&self, on: bool) -> Result<()> {
         self.send(Command::PortMap { on })
     }
@@ -2060,6 +2071,15 @@ impl Task {
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
+                    // R1b: the app is quitting or signing out: the router
+                    // mapping goes now, waited for (bounded), and isn't
+                    // asked for again (PM4; SL on #647).
+                    Some(Command::PortMapClose { reply }) => {
+                        self.port_map_want = false;
+                        self.portmap_shutdown().await;
+                        self.port_map.state = PortMapState::Off;
+                        let _ = reply.send(());
+                    }
                     Some(Command::Shutdown { reply }) => {
                         // R1b: the router mapping goes first (PM4, TL B4).
                         self.portmap_shutdown().await;
@@ -2310,7 +2330,7 @@ impl Task {
             Command::DirectPeers { reply } => {
                 let _ = reply.send(self.direct.keys().copied().collect());
             }
-            Command::Shutdown { .. } => unreachable!(),
+            Command::Shutdown { .. } | Command::PortMapClose { .. } => unreachable!(),
         }
     }
 
@@ -6063,8 +6083,9 @@ impl Task {
     fn portmap_forget(&mut self, proto: crate::portmap::Proto) {
         let Some((_, granted, ..)) = self.port_map.live.remove(&proto) else { return };
         if proto == crate::portmap::Proto::Tcp {
-            // Not mapped any more; a refusal, if that's why, says so after.
-            self.port_map.state = PortMapState::Unavailable;
+            // Not mapped any more: asking again (TL nit on #646; "unavailable"
+            // would read as "not possible"). A refusal, if that's why, says so after.
+            self.port_map.state = PortMapState::Asking;
         }
         let via_mapping = proto == crate::portmap::Proto::Tcp
             && self.reachable.as_ref().is_some_and(|(addr, _)| addr.iter().any(|p| p == Protocol::Tcp(granted.port)));

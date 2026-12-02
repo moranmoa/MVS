@@ -11,9 +11,9 @@ Owner questions are marked **OWNER Qn** and collected in the last section, so th
 | # | Item | Why this place |
 | --- | --- | --- |
 | 1 | Gossipsub latency fix (dev-sync, in progress) | Messages take 1–4 s where 0.3.1 took about 0.1 s. Everyone sees it in every chat, and it hides other measurements |
-| 2 | Relay-in-app: R1c → relay table → R3 → invite link v2 (`docs/design/relay-in-app-v2.md`) | The owner's top goal: users are the relays. Calls (3) and the health header (4) need the relay table |
+| 2 | Relay-in-app: R1c → relay table → R3, with invite link v2 in parallel once R1c's record format is fixed (`docs/design/relay-in-app-v2.md`) | The owner's top goal: users are the relays. Calls (3) and the health header (4) need the relay table |
 | 3 | G-81 internet calls on by default (remove the voiceP2p gate) | The largest voice gap. Needs 1 (no slow mesh) and benefits from 2 |
-| 4 | Relay health in the server header (#638) | Needs the relay table from 2 |
+| 4 | Relay health in the server header (#638) | Needs only the relay table from 2, not R3, so it can follow the table directly |
 | 5 | T17 step 2c: invites, sync handover, admin leave rotation (#630 + dev-sync S3/S4) | Finishes "a kick closes access". Writing stays off until both sides are in |
 | – | R2, relaying for strangers | **OWNER Q4.** Last, and only if the owner says yes |
 
@@ -25,7 +25,7 @@ If 0.7.0 runs late, 4 slips first, then 5. 1 and 3 don't slip.
 
 Background: devops' latency hunt (2026-12-02). On today's relay, every delivery waits for a pull timer (1 s / 5 s), and nothing arrives by gossipsub push over relayed connections. Joins went from 0.3–0.5 s to 3–6 s. Suspects: libp2p 0.56 on the relay (#443), and relay-2 in the DHT (#459/#569).
 
-- **Delivery:** with both members on our relay (no direct path), a message is shown to the other member within **500 ms at p95** over 20 rounds in `qa/live-smoke`, in both directions. That's about 0.3.1's figure plus headroom.
+- **Delivery:** with both members on our relay (no direct path), a message is shown to the other member within **500 ms at p95**, over **at least 40 rounds per direction** in `qa/live-smoke`, on the published build against the live relay. That's about 0.3.1's figure plus headroom.
 - **Join:** a full-link join shows the server's channels within **2 s at p95**.
 - **Push, not pull:** a sync=debug run shows the delivery arriving by gossipsub, not after a pull tick. Pulls stay as the safety net, unchanged.
 - **Harness:** QA reports the joiner's key wait (#285/#288) as its own number, so B→A isn't counted twice (finding 1).
@@ -36,7 +36,9 @@ Background: devops' latency hunt (2026-12-02). On today's relay, every delivery 
 
 **R1c, signed address records**
 - A member relay that R1 proved reachable publishes a signed, sequence-numbered address record (peer ID, addresses, expiry) to **members of its servers only**. It's pushed on change, and member relays re-serve it. Never to the DHT, to strangers or to non-members.
-- After an IP change, other members reach the relay at its new address within **2 minutes**, without our relays (the test turns ours off).
+- **Re-serving is scoped by server:** there's one record per server, carried on that server's members-only channel. A member relay re-serves a record only to members of the server it came from, never to members of its own other servers (TL).
+- **The IP-change test:** at least two R1-proven member relays (A moves, B stays), with the NAT members connected to B and our relays off. Pass: within **2 minutes** of A's IP change, A is re-proven by R1 at the new address, its record reaches the members through B, and the members reconnect to A's new address.
+- **With a single member relay,** its move is recorded as "falls back to our relays when they're on". There's no 2-minute target for that case.
 - A record with a bad signature, a lower sequence number or a past expiry is dropped. A LAN address is never published as reachable.
 
 **The relay table**
@@ -46,8 +48,12 @@ Background: devops' latency hunt (2026-12-02). On today's relay, every delivery 
 **R3, member relays ranked by the table**
 - Reservations go to our relays plus the best member relays by the table. There's a cap per relay, spread by hashing the client ID, so not everyone piles onto the best one.
 - Gossip fan-out stays as it is. Sends are never narrowed to 1–3 relays (TL).
-- **The end-to-end test (carried over from 0.6.0 item 1):** two members behind ordinary home NAT exchange messages, and keep doing so for 10 minutes, through a third member's app, with **our relays off**. The third member is reachable by an open IP or by R1b port mapping. Members behind CGNAT use relays and never serve.
-- A server whose members are all unreachable falls back to our relays, and NC-1 counts it as "servers with 0 reachable members".
+- **The end-to-end test (carried over from 0.6.0 item 1):**
+  - **Setup:** two members behind ordinary home NAT and a third member reachable by an open IP or by R1b port mapping. They're introduced with our relays on (or through a hinted v2 link once it exists). Then our relays are turned off, and the 10 minutes start.
+  - **For 10 minutes,** the two NAT members exchange messages in both directions through the third member's app. That spans at least 4 member-relay circuit renewals (2 min / 8 MB per circuit).
+  - **Pass:** 0 lost messages in either direction, and no message delayed by more than **5 s** around a circuit renewal. The relay's reservations stay within its caps (16 circuits, and the per-relay reservation cap).
+- Members behind CGNAT use relays and never serve.
+- **Fallback:** when no member relay is reachable, a client is back on our relays within **60 s**, if ours are on. NC-1 counts such a server as "servers with 0 reachable members".
 
 **Invite link v2 with relay hints (design §2, option D)**
 - A link carries at most **3** hints by default (**OWNER Q1**): R1-proven relays only, IP:port plus a 16-byte peer ID prefix. The noise handshake checks the full ID, so a wrong hint fails closed.
@@ -56,6 +62,9 @@ Background: devops' latency hunt (2026-12-02). On today's relay, every delivery 
 - **18+ servers:** links are hint-less unless the owner allows hints. **Other servers:** the creator's hint toggle is off by default, with the one-line note.
 - When the link carries hints, the invite dialog shows `invite.hintsNote` and never names who is listed.
 - A joiner with a hinted link joins with **our relays off** when one listed relay is up.
+- **Public addresses only:** a hint is never a LAN, loopback, link-local or CGNAT (100.64.0.0/10) address. The link writer refuses to add one, and the reader ignores one.
+- **A fuzz test of the v2 link parser** (SL condition, design §2): hostile links (overlong, truncated, bad hint counts, bad addresses or IDs) are refused cleanly, never crash, and never dial.
+- **Order:** invite v2 depends on R1 and R1c, not on the table or R3. It can be built in parallel with them once R1c's record format is fixed (TL).
 
 ### 3. G-81 internet calls on by default
 

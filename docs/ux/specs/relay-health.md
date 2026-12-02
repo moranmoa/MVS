@@ -1,14 +1,15 @@
 # Relay health in the chat header (0.6.x / 0.7)
 
-**Status:** ready for dev-ui once the core data exists (dev-sync). **Source:** PO criteria in `docs/reviews/po-0.6.0-scope.md` ("relay health", #638), with the SL and UX reviews there. **Depends on:** R1 (#565) and R1b. **Screenshots:** 610–619.
+**Status:** ready for dev-ui once the core data exists (dev-sync). **Source:** PO criteria in `docs/reviews/po-0.6.0-scope.md` ("relay health", #638), with the SL and UX reviews there. **Depends on:** R1 (#565). R1b raises the count but isn't required; neither R1c nor the relay table (R3) is needed (TL). **Screenshots:** 610–619.
 
-**Open owner question: who sees it.** The default, per SL condition 1, is **owners and admins only**. The open question is whether other members see **nothing** or **the state only** (colour, icon and word, never the count). §3 specifies the members' view so it's ready either way. Until the owner answers, build only the staff chip (§2) and the members' chip (§3) never renders: under the default, the core returns `null` to anyone below admin (§5). That's enforced in the core, not by a UI flag (SL).
+**Open owner question: who sees it.** The default, per SL condition 1, is **owners and admins only**. The open question is whether other members see **nothing** or **the state only** (colour, icon and word, never the count). §3 specifies the members' view so it's ready either way. **The decision lives in the core, not in a UI flag** (SL, TL): under the default ("nothing"), the core returns `null` to anyone below admin, so the UI shows no chip. If the owner picks "state only", the core returns `{ countBucket: null, colour, measuring }` to members, and the UI renders the §3 chip. Either way, the UI renders whatever it's sent.
 
 ## 1. What it shows
 
 A small chip that tells staff how well this server works through its members' computers, without the MVS relay.
 
-- **The count:** this server's members who can relay right now. That means their member relay is on, and R1 confirmed they're reachable. Members behind CGNAT never count. The count is capped at **6+**.
+- **The count:** this server's members who can relay right now (TL definition): a member whose relay offer this computer received through members-only sync, within the offer's TTL. A member offers only once R1 has proven it reachable, so members behind CGNAT never count. The count is per server: offering peers mapped to this server's members. It's capped at **6+**.
+- **Uptime** (for the 95% rule) means presence, not connection time: the share of 10-minute buckets in this computer's last 24 h in which that relay's offer was current. It's observed passively from sync answers already flowing, kept on this device only, and never synced, backed up or put in diagnostics.
 - **The state:** the core sends the colour and the measuring flag. The UI only maps them to one of four states, as below; it never computes thresholds.
 
 | State | When | Icon (shape differs per state) | Colour token |
@@ -18,10 +19,10 @@ A small chip that tells staff how well this server works through its members' co
 | low | 0–2 relays; not held back by measuring | octagon with "×" | `--danger` on `--danger-soft` |
 | measuring | `measuring` is true and the colour isn't low (the core never sends good while measuring) | open circle, dashed outline | `--text-muted` |
 
-- **Measuring only blocks "good".** With 0–2 relays, the chip shows "low" on the next tick, without the measuring word. With 3+ relays and under 24 h of data, it shows "measuring", never "good".
+- **Measuring** means this computer's presence data covers under 24 h. That data persists across restarts (locally), so a restart doesn't start another day of measuring. **Measuring only blocks "good".** With 0–2 relays, the chip shows "low" on the next tick, without the measuring word. With 3+ relays and under 24 h of data, it shows "measuring", never "good".
 - **Where the count comes from (RR3):** the core computes it only from what it already holds: R1 confirmations and the signed relay offers it has received. Nothing new is asked of other members for this feature: no queries, pings or probes (SL).
-- **The refresh is a fixed tick (SL):** the core recomputes the count and the state on a fixed 10-minute schedule (a wall-clock-aligned tick, or a per-server random phase). `relayHealth.changed` fires only on that tick, never because something changed, so a change can't be tied to the moment a member turned relaying on or came online. "Low" isn't held back by measuring, but it still waits for the next tick. The chip doesn't animate when they change, and there's no toast or sound.
-- **Data shape:** the UI gets only `{ countBucket, colour, measuring }` (SL), where `countBucket` is 0–5 or `'6+'`. Under the default, anyone below admin gets `null` (no object at all); only if the owner picks "state only" do they get the object with `countBucket: null`. If the result is `null` (also an older core, or no R1), the chip isn't shown at all.
+- **The refresh is a fixed tick (SL):** the core recomputes the count and the state on a fixed 10-minute schedule (a wall-clock-aligned tick, or a per-server random phase). `relayHealth.changed` fires only on that tick, never because something changed, so a change can't be tied to the moment a member turned relaying on or came online. There's also one snapshot when the server is opened, so the chip isn't blank for the first 10 minutes. A visibility change (a role change, or R1 turned off) applies at once, but it only re-shows the last snapshot or removes the chip, so no fresher data comes through it (TL). "Low" isn't held back by measuring, but it still waits for the next tick. The chip doesn't animate when they change, and there's no toast or sound.
+- **Data shape:** the UI gets only `{ countBucket, colour, measuring }` (SL), where `countBucket` is `0 | 1 | 2 | 3 | 4 | 5 | '6+'` (`null` below admin), and `colour` is `'good' | 'fair' | 'low'`, never `good` while `measuring`. The sanitizer is exact on these values. Under the default, anyone below admin gets `null` (no object at all); only if the owner picks "state only" do they get the object with `countBucket: null`. If the result is `null` (also an older core, or no R1), the chip isn't shown at all.
 
 ## 2. The staff chip (owners and admins)
 
@@ -76,7 +77,7 @@ A small chip that tells staff how well this server works through its members' co
 
 | Change | Notes |
 | --- | --- |
-| **Contract change:** `relayHealth(serverId) → { countBucket: 0–5 \| '6+' \| null, colour: 'good' \| 'fair' \| 'low', measuring: boolean } \| null`, plus a `relayHealth.changed` event fired only on the fixed 10-minute tick (§1) | **Default:** `null` for anyone below admin, and no `relayHealth.changed` to them; the core checks the role (SL). **If the owner picks "state only":** below admin gets `{ countBucket: null, colour, measuring }`. Built only from data the core already holds, with no new queries (RR3). No per-relay data, ever (SL). `null` also means it's not available (an older core, or no R1), so there's no chip. |
+| **Contract change:** `relayHealth(serverId) → { countBucket: 0–5 \| '6+' \| null, colour: 'good' \| 'fair' \| 'low', measuring: boolean } \| null`, plus a `relayHealth.changed` event with `{ serverId, health: { countBucket, colour, measuring } \| null }`, fired on the fixed 10-minute tick, on opening the server, and on a visibility change (§1). `health: null` removes that server's chip (a role change, or R1 turned off) | **Default:** `null` for anyone below admin, and no `relayHealth.changed` carrying data to them (only `health: null` when they lose the role); the core checks the role (SL). **If the owner picks "state only":** below admin gets `{ countBucket: null, colour, measuring }`. Built only from data the core already holds, with no new queries (RR3). No per-relay data, ever (SL). `null` also means it's not available (an older core, or no R1), so there's no chip. |
 
 ## 6. Screenshots (610–619)
 
@@ -97,6 +98,6 @@ A small chip that tells staff how well this server works through its members' co
 - The thresholds match the PO tests (2/3, 5/6, 94/95%). The UI only renders the state the core sends.
 - Measuring never shows "good". With 0–2 relays it shows "low" at once.
 - The chip opens nothing, and there's no list, name or time anywhere.
-- A member below admin never sees a number. Under the default, the core returns `null` to them and sends them no `relayHealth.changed`, so they see no chip at all.
+- A member below admin never sees a number. Under the default, the core returns `null` to them and sends them no `relayHealth.changed` with data, so they see no chip at all.
 - The count and the state change only on the 10-minute tick, and building them sends nothing new to other members.
 - If the core returns `null`, there's no chip and no gap left in the header.

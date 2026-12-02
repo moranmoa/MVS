@@ -1076,9 +1076,18 @@ pub enum PortMapStatus {
     On {
         port: u16,
     },
-    Refused,
+    /// `port`: the TCP listen port, to forward by hand (UX); left out while
+    /// the node isn't listening.
+    Refused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+    },
     NotPossible,
-    Unavailable,
+    /// `port` as for `Refused`.
+    Unavailable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+    },
 }
 
 /// Device link (`device-link-slice.md`): `startDeviceLink`'s answer.

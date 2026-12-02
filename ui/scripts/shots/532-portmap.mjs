@@ -14,10 +14,25 @@ async function privacy(query, name, opts) {
   await p.close();
 }
 
+/** Settings → Diagnostics, the "Port mapping: {state}" row. */
+async function diagnostics(query, name, opts) {
+  const p = await chat(`?demo=1&still=1&update=999999&${query}`, 'x', opts);
+  await p.getByRole('button', { name: /^(הגדרות|Settings)$/ }).first().click();
+  await p.getByRole('button', { name: /^(אבחון|Diagnostics)$/ }).click();
+  await p.locator('.diag-portmap').waitFor();
+  await p.mouse.move(0, 0);
+  await p.waitForTimeout(200);
+  await shot(p, name);
+  await p.close();
+}
+
 export default async function run() {
-  // ---- R1b, router port mapping (relay-in-app.md §3): 532–534, 538 ----
+  // ---- R1b, router port mapping (relay-in-app.md §3): 532–536, 538 ----
   await privacy('lang=he&theme=light&portMap=on&unreachable=1', '532-portmap-on-he');
   await privacy('lang=en&theme=dark&portMap=refused', '533-portmap-refused-en-dark', { colorScheme: 'dark' });
+  // The diagnostics row (relay-in-app §3).
+  await diagnostics('lang=he&theme=light&portMap=refused', '535-portmap-diagnostics-he');
+  await diagnostics('lang=en&theme=dark&portMap=on', '536-portmap-diagnostics-en-dark', { colorScheme: 'dark' });
   // #657: no answering router, the listen port to forward by hand.
   await privacy('lang=he&theme=light&portMap=unavailable', '534-portmap-unavailable-port-he');
   {

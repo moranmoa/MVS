@@ -1231,6 +1231,96 @@ async fn a_slow_helper_keeps_the_punch_gate_closed_until_its_answer_settles() {
     b.shutdown().await.unwrap();
 }
 
+/// R1b: a fake NAT-PMP-only gateway on loopback. It grants every map for
+/// its lifetime from 203.0.113.9 and records each map request as
+/// (internal port, lifetime): a lifetime of 0 is a delete.
+fn fake_natpmp_gateway() -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<(u16, u32)>>>) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = socket.local_addr().unwrap();
+    let seen: Arc<std::sync::Mutex<Vec<(u16, u32)>>> = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 128];
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let reply: Vec<u8> = match (len, buf[0], buf[1]) {
+                (60, 2, _) => vec![0, 129, 0, 1],
+                (2, 0, 0) => vec![0, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 9],
+                (12, 0, op @ (1 | 2)) => {
+                    let internal = u16::from_be_bytes([buf[4], buf[5]]);
+                    let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    log.lock().unwrap().push((internal, lifetime));
+                    let mut a = vec![0, 128 + op, 0, 0, 0, 0, 0, 1];
+                    a.extend_from_slice(&buf[4..6]);
+                    a.extend_from_slice(&buf[4..6]);
+                    a.extend_from_slice(&buf[8..12]);
+                    a
+                }
+                _ => continue,
+            };
+            let _ = socket.send_to(&reply, from);
+        }
+    });
+    (at, seen)
+}
+
+async fn port_map_becomes(node: &Node, want: impl Fn(sync::PortMapState) -> bool, why: &str) {
+    let start = Instant::now();
+    while !want(node.port_map_state().await.unwrap()) {
+        assert!(start.elapsed() < Duration::from_secs(15), "{why}: {:?}", node.port_map_state().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// R1b (PM1, PM4, PM5): a node maps its listen port only while it is meant
+/// to relay and the core asked; relaying off, or relay-only, deletes it at
+/// once, and nothing is mapped while relay-only. A mapping alone confirms
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_router_port_is_mapped_only_while_relaying_and_removed_after() {
+    use sync::PortMapState;
+    let (relay, _relay) = voice_relay();
+    let (a, _ea) = bound_node_events("r1b-map", &relay, 64, true, Arc::new(AcceptAll)).await;
+    let (gateway, seen) = fake_natpmp_gateway();
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    let deletes = || seen.lock().unwrap().iter().filter(|(_, lifetime)| *lifetime == 0).count();
+
+    // Asked for, but not relaying: nothing.
+    a.set_port_map(true).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(seen.lock().unwrap().is_empty(), "mapped while not relaying");
+
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped").await;
+    assert!(seen.lock().unwrap().iter().all(|(_, lifetime)| *lifetime == 3600));
+    assert_eq!(a.relay_reachable().await.unwrap(), None, "a mapping alone is no proof (PM5)");
+
+    // Relaying off: deleted.
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped with relaying off").await;
+    let start = Instant::now();
+    while deletes() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "no delete sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Relay-only: deleted, and nothing is mapped while it lasts.
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "not mapped again").await;
+    let before = deletes();
+    a.set_relay_only(true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped while relay-only").await;
+    let start = Instant::now();
+    while deletes() == before {
+        assert!(start.elapsed() < Duration::from_secs(5), "no delete on relay-only");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let maps = seen.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(seen.lock().unwrap().len(), maps, "asked the router while relay-only");
+    assert_eq!(a.port_map_state().await.unwrap(), PortMapState::Off);
+    a.shutdown().await.unwrap();
+}
+
 /// RR2: a relay-only node never asks, never serves, and never offers itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_only_node_never_becomes_a_relay() {

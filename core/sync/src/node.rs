@@ -403,6 +403,10 @@ enum Command {
     NoDirectDials,
     Quiet,
     NoHolePunch,
+    PortMap { on: bool },
+    PortMapState { reply: oneshot::Sender<PortMapState> },
+    #[cfg(any(test, feature = "test-util"))]
+    TestPortMapGateway { gateway: std::net::SocketAddr, client: std::net::Ipv4Addr },
     MemberRelay { on: bool, daily_cap_mb: u32, preferred: bool },
     #[cfg(test)]
     Served { peer: PeerId, log: String, reply: oneshot::Sender<usize> },
@@ -468,6 +472,7 @@ impl Command {
                 | Command::Peers { .. }
                 | Command::DirectPeers { .. }
                 | Command::ListenAddrs { .. }
+                | Command::PortMapState { .. }
                 | Command::Prune { .. }
                 | Command::DropInvite { .. }
                 | Command::DropServerInvites { .. }
@@ -837,6 +842,7 @@ impl Node {
         let (voice_in_tx, voice_in_rx) = mpsc::channel(VOICE_READ_QUEUE);
         let link_peers = swarm.behaviour().guard.link_peers.clone();
         let stats = Arc::new(crate::netstats::NetStats::default());
+        let (portmap_tx, portmap_rx) = mpsc::unbounded_channel();
         let mut task = Task {
             swarm,
             store,
@@ -940,6 +946,10 @@ impl Node {
             dialback_wait: crate::dialback::FIRST_RETRY,
             pending_reached: HashMap::new(),
             dialback_probes: Vec::new(),
+            port_map_want: false,
+            port_map: PortMap::default(),
+            portmap_tx,
+            portmap_rx,
             invites: HashMap::new(),
             invite_limits: InviteLimits::new(),
             fetches: HashMap::new(),
@@ -1389,6 +1399,28 @@ impl Node {
         if self.voice_frames.try_send(frame).is_err() {
             crate::voice_media::DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// R1b: ask the home router for our listen port (PCP, NAT-PMP), or
+    /// remove the mapping. The core decides (PM1: the setting with its
+    /// disclosure, never a minor, relay-only, battery or metered); the node
+    /// maps only while it is also meant to relay, never while relay-only or
+    /// quiet, and deletes the mapping as soon as any of that stops (PM4).
+    pub fn set_port_map(&self, on: bool) -> Result<()> {
+        self.send(Command::PortMap { on })
+    }
+
+    /// R1b: the mapping's state, with no addresses (PM11).
+    pub async fn port_map_state(&self) -> Result<PortMapState> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::PortMapState { reply })?;
+        Ok(rx.await?)
+    }
+
+    /// Tests only: talk to this fake gateway instead of the real one.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_port_map_gateway(&self, gateway: std::net::SocketAddr, client: std::net::Ipv4Addr) -> Result<()> {
+        self.send(Command::TestPortMapGateway { gateway, client })
     }
 
     /// R1: my public address as a member dialled it back (relay in the app),
@@ -1867,6 +1899,13 @@ struct Task {
     pending_reached: HashMap<PeerId, (Multiaddr, Instant)>,
     /// Dial-back probes that reached their asker, closed after a few seconds.
     dialback_probes: Vec<(ConnectionId, Instant)>,
+    /// R1b: the core asked for a router port mapping (`set_port_map`).
+    port_map_want: bool,
+    /// R1b: the mapping as it stands.
+    port_map: PortMap,
+    /// R1b: exchanges with the router report back here.
+    portmap_tx: mpsc::UnboundedSender<PortMapDone>,
+    portmap_rx: mpsc::UnboundedReceiver<PortMapDone>,
     /// T8-02: envelope handle → the server and publication we serve.
     invites: HashMap<[u8; 32], (ServerId, Vec<u8>)>,
     invite_limits: InviteLimits,
@@ -2027,6 +2066,7 @@ impl Task {
                 Some((ip, packet)) = beacon_rx.recv() => self.on_beacon(ip, packet),
                 Some(frame) = voice_frame_rx.recv() => self.voice_out_frame(frame),
                 Some((identity, connection, frame)) = self.voice_in_rx.recv() => self.voice_in_frame(identity, connection, frame),
+                Some(done) = self.portmap_rx.recv() => self.on_portmap_done(done),
                 _ = soon.tick() => {
                     if self.quiet {
                         continue;
@@ -2047,6 +2087,7 @@ impl Task {
                     self.lan_beacon_tick();
                     self.voice_reroute();
                     self.dialback_tick();
+                    self.portmap_tick();
                     self.check_remembered();
                     let gone = self.presence.expire(Instant::now());
                     self.went_offline(gone);
@@ -2219,6 +2260,17 @@ impl Task {
             Command::NoDirectDials => self.direct_dials = false,
             Command::Quiet => self.go_quiet(),
             Command::NoHolePunch => self.swarm.behaviour_mut().punch.set_enabled(false),
+            Command::PortMap { on } => {
+                self.port_map_want = on;
+                if !on {
+                    self.portmap_stop();
+                }
+            }
+            Command::PortMapState { reply } => {
+                let _ = reply.send(self.port_map.state);
+            }
+            #[cfg(any(test, feature = "test-util"))]
+            Command::TestPortMapGateway { gateway, client } => self.port_map.test_gateway = Some((gateway, client)),
             Command::MemberRelay { on, daily_cap_mb, preferred } => {
                 self.member_relay_want = (on, daily_cap_mb, preferred);
                 self.apply_member_relay();
@@ -3095,6 +3147,8 @@ impl Task {
             // Relay-only users never relay for members (design #368 §1); the
             // core turns it on again, if it should be, once this is off.
             self.swarm.behaviour_mut().member_relay.stop();
+            // R1b: nor a router mapping (PM4).
+            self.portmap_stop();
             // Nor keeps any member's address (Security Lead).
             self.forget_remembered();
             for id in [self.listener.take(), self.quic_listener.take()].into_iter().flatten() {
@@ -5560,7 +5614,14 @@ impl Task {
             return;
         }
         let listening: Vec<Multiaddr> = self.swarm.listeners().cloned().collect();
-        let Some(ask) = crate::dialback::ask_for(&listening) else { return };
+        // R1b: through a router mapping, the helper dials the external port.
+        let ask = match self.mapped_tcp() {
+            Some((_, external)) => crate::dialback::Ask { quic: false, port: external },
+            None => match crate::dialback::ask_for(&listening) {
+                Some(ask) => ask,
+                None => return,
+            },
+        };
         // Members I hold a direct connection with, either way round.
         let mut helpers: Vec<PeerId> = self
             .outbound_direct
@@ -5685,7 +5746,12 @@ impl Task {
             .filter(|(_, observers)| observers.iter().any(|o| *o != peer))
             .map(|(ip, _)| *ip)
             .collect();
-        let listening: Vec<Multiaddr> = self.swarm.listeners().cloned().collect();
+        let mut listening: Vec<Multiaddr> = self.swarm.listeners().cloned().collect();
+        // R1b: the mapped external port counts as ours only while the
+        // mapping is live (PM5: still only the dial-back proves it).
+        if let Some((_, external)) = self.mapped_tcp() {
+            listening.push(Multiaddr::empty().with(Protocol::Ip4(std::net::Ipv4Addr::UNSPECIFIED)).with(Protocol::Tcp(external)));
+        }
         if !crate::dialback::own_candidate(&addr, &observed, &listening) {
             debug!("dial-back answer not believed: not an address of mine");
             self.dialback_waiting.remove(&peer);
@@ -5702,6 +5768,14 @@ impl Task {
     /// Every second: a held answer whose probe arrived and settled confirms.
     fn settle_dialback_answers(&mut self) {
         let asked = self.dialback_asked;
+        // R1b: through a live mapping, the helper names the external port
+        // and the probe arrives on our internal one.
+        let mapped = self.mapped_tcp();
+        let mapped_probe = |addr: &Multiaddr, local: &Multiaddr| {
+            mapped.is_some_and(|(internal, external)| {
+                addr.iter().any(|p| p == Protocol::Tcp(external)) && local.iter().any(|p| p == Protocol::Tcp(internal))
+            })
+        };
         let ready: Vec<(PeerId, Multiaddr)> = self
             .pending_reached
             .iter()
@@ -5715,7 +5789,7 @@ impl Task {
             .filter(|(peer, (addr, _))| {
                 self.recent_inbound.get(peer).is_some_and(|(at, local, conn)| {
                     asked.is_some_and(|asked| *at >= asked)
-                        && crate::dialback::same_port(addr, local)
+                        && (crate::dialback::same_port(addr, local) || mapped_probe(addr, local))
                         && !self.punched.contains(conn)
                         // Fail closed: a full set could have missed one.
                         && self.punched.len() < 1024
@@ -5783,11 +5857,222 @@ impl Task {
         info!("sync: quiet (a required update is pending)");
         self.quiet = true;
         self.swarm.behaviour_mut().member_relay.stop();
+        // R1b: no router mapping either (PM4).
+        self.portmap_stop();
         self.beacon = None;
         self.set_voice_call(None);
         let peers: Vec<PeerId> = self.swarm.connected_peers().copied().filter(|p| !self.is_our_relay(p)).collect();
         for peer in peers {
             let _ = self.swarm.disconnect_peer_id(peer);
+        }
+    }
+}
+
+/// R1b: the router port mapping's state, as the api shows it. Never an
+/// address (PM11); the external port is the one number shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize)]
+pub enum PortMapState {
+    /// Not asked for, or stopped.
+    #[default]
+    Off,
+    /// Asking the router.
+    Asking,
+    /// Mapped, on this external TCP port. Not proof of reachability: R1's
+    /// dial-back still decides (PM5).
+    On { port: u16 },
+    /// The router said no.
+    Refused,
+    /// Double NAT or CGNAT: no mapping (PM2).
+    NotPossible,
+    /// No gateway, or none that answers PCP or NAT-PMP (UPnP is R1b-2).
+    Unavailable,
+}
+
+/// R1b: what the node holds of the mapping.
+#[derive(Default)]
+struct PortMap {
+    state: PortMapState,
+    /// Per transport: our internal port, the grant, when to renew.
+    live: HashMap<crate::portmap::Proto, (u16, crate::portmap::Granted, Instant)>,
+    /// The external address last granted (PM9: a change drops R1's proof).
+    external: Option<std::net::Ipv4Addr>,
+    /// The gateway and our LAN address used for the live mapping.
+    gateway: Option<(std::net::SocketAddr, std::net::Ipv4Addr)>,
+    /// Which protocol this gateway answered (TL on #646).
+    via: Option<crate::portmap::Via>,
+    /// Exchanges in flight.
+    in_flight: usize,
+    /// No new attempt before this.
+    next_try: Option<Instant>,
+    /// Tests only: a fake gateway.
+    test_gateway: Option<(std::net::SocketAddr, std::net::Ipv4Addr)>,
+}
+
+/// An exchange's result: transport, internal port, lifetime asked, answer.
+type PortMapDone = (
+    crate::portmap::Proto,
+    u16,
+    u32,
+    std::result::Result<crate::portmap::Granted, crate::portmap::Refusal>,
+);
+
+impl Task {
+    /// R1b: map only while meant to relay, with the core's say-so, never
+    /// while relay-only or quiet (PM1, PM4).
+    fn port_map_allowed(&self) -> bool {
+        self.port_map_want && self.member_relay_want.0 && !self.relay_only && !self.quiet
+    }
+
+    /// Our own listen ports (PM3): TCP, and UDP when we listen on QUIC.
+    fn map_ports(&self) -> Vec<(crate::portmap::Proto, u16)> {
+        use crate::portmap::Proto;
+        let mut out = Vec::new();
+        for addr in self.swarm.listeners() {
+            if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+                continue;
+            }
+            let mut udp = None;
+            for p in addr.iter() {
+                match p {
+                    Protocol::Tcp(port) if port != 0 => out.push((Proto::Tcp, port)),
+                    Protocol::Udp(port) if port != 0 => udp = Some(port),
+                    Protocol::QuicV1 => {
+                        if let Some(port) = udp {
+                            out.push((Proto::Udp, port));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.sort_by_key(|(proto, port)| (*proto == Proto::Udp, *port));
+        out.dedup_by_key(|(proto, _)| *proto);
+        out
+    }
+
+    /// The live TCP mapping: (internal, external) port.
+    fn mapped_tcp(&self) -> Option<(u16, u16)> {
+        self.port_map.live.get(&crate::portmap::Proto::Tcp).map(|(internal, granted, _)| (*internal, granted.port))
+    }
+
+    fn portmap_spawn(&mut self, proto: crate::portmap::Proto, port: u16, lifetime: u32) {
+        let Some((gateway, client)) = self.port_map.gateway else { return };
+        let via = self.port_map.via;
+        let tx = self.portmap_tx.clone();
+        self.port_map.in_flight += 1;
+        tokio::spawn(async move {
+            let result =
+                crate::portmap::exchange(gateway, client, proto, port, lifetime, via, crate::portmap::BUDGET).await;
+            let _ = tx.send((proto, port, lifetime, result));
+        });
+    }
+
+    /// Every second: ask, renew at half the lease, or remove.
+    fn portmap_tick(&mut self) {
+        if !self.port_map_allowed() {
+            if !self.port_map.live.is_empty() || self.port_map.state != PortMapState::Off {
+                self.portmap_stop();
+            }
+            return;
+        }
+        let now = Instant::now();
+        if self.port_map.in_flight > 0 || self.port_map.next_try.is_some_and(|at| now < at) {
+            return;
+        }
+        if self.port_map.gateway.is_none() {
+            self.port_map.gateway = self.port_map.test_gateway.or_else(|| {
+                crate::portmap::gateway().map(|(gw, me)| (std::net::SocketAddr::from((gw, crate::portmap::SERVER_PORT)), me))
+            });
+        }
+        if self.port_map.gateway.is_none() {
+            self.port_map.state = PortMapState::Unavailable;
+            self.port_map.next_try = Some(now + Duration::from_secs(600));
+            return;
+        }
+        let lease = crate::portmap::LEASE.as_secs() as u32;
+        for (proto, port) in self.map_ports() {
+            let due = self.port_map.live.get(&proto).is_none_or(|(internal, _, renew)| now >= *renew || *internal != port);
+            if due {
+                self.portmap_spawn(proto, port, lease);
+            }
+        }
+        if self.port_map.in_flight > 0 && self.port_map.live.is_empty() {
+            self.port_map.state = PortMapState::Asking;
+        }
+    }
+
+    /// Removes the mapping (PM4: relaying off, relay-only, quiet, the core's
+    /// say-so gone), best effort, and forgets it. A confirmation that rested
+    /// on it goes too (PM9).
+    fn portmap_stop(&mut self) {
+        let live: Vec<(crate::portmap::Proto, u16, u16)> =
+            self.port_map.live.drain().map(|(proto, (internal, granted, _))| (proto, internal, granted.port)).collect();
+        for (proto, internal, _) in &live {
+            self.portmap_spawn(*proto, *internal, 0);
+        }
+        let mapped_tcp = live.iter().find(|(p, ..)| *p == crate::portmap::Proto::Tcp).map(|(.., ext)| *ext);
+        let via_mapping = self.reachable.as_ref().is_some_and(|(addr, _)| {
+            mapped_tcp.is_some_and(|ext| addr.iter().any(|p| p == Protocol::Tcp(ext)))
+        });
+        if via_mapping {
+            self.reachable = None;
+            self.apply_member_relay();
+        }
+        self.port_map.external = None;
+        self.port_map.state = PortMapState::Off;
+        self.port_map.next_try = None;
+    }
+
+    fn on_portmap_done(&mut self, (proto, internal, asked, result): PortMapDone) {
+        self.port_map.in_flight = self.port_map.in_flight.saturating_sub(1);
+        if asked == 0 {
+            return;
+        }
+        // Stopped meanwhile: undo it.
+        if !self.port_map_allowed() {
+            if result.is_ok() {
+                self.portmap_spawn(proto, internal, 0);
+            }
+            return;
+        }
+        let now = Instant::now();
+        match result {
+            Ok(granted) => {
+                // PM2: compared with what members (2 or more) observe for us;
+                // with fewer it's unverified, and only R1 can prove it (A3).
+                let observed: Vec<std::net::IpAddr> =
+                    self.observed_by.iter().filter(|(_, seen)| seen.len() >= 2).map(|(ip, _)| *ip).collect();
+                if !crate::portmap::external_ok(granted.external, &observed) {
+                    debug!("port mapping: double NAT or CGNAT, removed");
+                    self.portmap_spawn(proto, internal, 0);
+                    self.port_map.live.clear();
+                    self.port_map.state = PortMapState::NotPossible;
+                    self.port_map.next_try = Some(now + Duration::from_secs(1800));
+                    return;
+                }
+                // PM9: a new external address drops the proof until R1 again.
+                if self.port_map.external.is_some_and(|was| was != granted.external) {
+                    self.reachable = None;
+                    self.apply_member_relay();
+                }
+                self.port_map.external = Some(granted.external);
+                self.port_map.via = Some(granted.via);
+                self.port_map.live.insert(proto, (internal, granted, now + granted.lifetime / 2));
+                if let Some((_, external)) = self.mapped_tcp() {
+                    self.port_map.state = PortMapState::On { port: external };
+                }
+                debug!(external_port = granted.port, "port mapping granted");
+            }
+            Err(crate::portmap::Refusal::Refused) => {
+                self.port_map.state = PortMapState::Refused;
+                self.port_map.next_try = Some(now + Duration::from_secs(1800));
+            }
+            Err(crate::portmap::Refusal::NoAnswer) => {
+                // No PCP or NAT-PMP here; UPnP comes with R1b-2.
+                self.port_map.state = PortMapState::Unavailable;
+                self.port_map.via = None;
+                self.port_map.next_try = Some(now + Duration::from_secs(600));
+            }
         }
     }
 }

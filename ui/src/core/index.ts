@@ -79,6 +79,7 @@ export function createCore(search = typeof location !== 'undefined' ? location.s
     portMapState: (['asking', 'on', 'refused', 'not-possible', 'unavailable'] as const).find((s) => s === params.get('portMap')),
     portMapOn: params.has('portMap'),
     portMapAsk: params.has('portMapAsk'),
+    unreachable: params.has('unreachable'),
     memberRelayReason: (['minor', 'metered', 'on-battery', 'global-off'] as const).find((r) => r === params.get('memberRelay')),
     memberRelayUnseen: params.has('memberRelayUnseen'),
     outdatedMembers: params.has('outdated'),

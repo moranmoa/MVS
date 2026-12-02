@@ -109,6 +109,8 @@ export interface MockOptions {
   memberRelayReason?: 'minor' | 'metered' | 'on-battery' | 'global-off';
   /** R1b: what the router does once the port map is on (default: open, port 4100). */
   portMapState?: 'asking' | 'on' | 'refused' | 'not-possible' | 'unavailable';
+  /** R1: this computer isn't proven reachable yet (the "checking…" line). */
+  unreachable?: boolean;
   /** R1b: the port map starts on (as if chosen earlier). */
   portMapOn?: boolean;
   /** R1b: under 'auto', R1 hasn't found this computer reachable for 5 minutes: the one-time ask is due. */
@@ -2049,6 +2051,7 @@ export class MockCore implements CoreApi {
       role,
       disclosureSeen: seen,
       dailyCapMb: this.memberRelayCap,
+      reachable: !reason && wanted && seen && !this.options.unreachable,
       portMap: this.portMap(!reason && wanted && seen),
     };
   }

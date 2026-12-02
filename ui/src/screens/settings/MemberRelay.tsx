@@ -131,7 +131,7 @@ function PortMapAsk({ open, onClose }: { open: boolean; onClose: () => void }) {
         <p>
           <FormattedMessage id={chosenOn ? 'portMap.ask.upgrade' : 'portMap.ask.unreachable'} />
         </p>
-        <p className="muted small">
+        <p className="muted small port-map-ask-hint">
           <FormattedMessage id="portMap.hint" />
         </p>
       </div>
@@ -205,7 +205,8 @@ function PortMapSetting({ relay }: { relay: MemberRelay }) {
       {showStatus && pm.state.kind !== 'off' && (
         <p id="port-map-status" className="small" role="status">
           <FormattedMessage
-            id={PORT_STATUS[pm.state.kind]}
+            // "on" isn't "reachable" (PM5): checking until R1 proves it.
+            id={pm.state.kind === 'on' && !relay.reachable ? 'portMap.status.onChecking' : PORT_STATUS[pm.state.kind]}
             values={{ port: pm.state.kind === 'on' ? String(pm.state.port) : '', ltr: (c) => <bdi dir="ltr">{c}</bdi> }}
           />
         </p>

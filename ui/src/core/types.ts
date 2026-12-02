@@ -513,6 +513,8 @@ export interface MemberRelay {
   disclosureSeen: boolean;
   /** The daily byte cap in MB: 256–51200, default 2048. */
   dailyCapMb: number;
+  /** R1: a member's dial-back proved this computer reachable (false while not effective, or from an older core). */
+  reachable: boolean;
   /** R1b (UX relay-in-app §3, PM1–PM11): the router port mapping. Absent from an older core. */
   portMap?: PortMap;
 }

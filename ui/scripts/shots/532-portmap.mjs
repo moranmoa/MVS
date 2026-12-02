@@ -16,7 +16,7 @@ async function privacy(query, name, opts) {
 
 export default async function run() {
   // ---- R1b, router port mapping (relay-in-app.md §3): 532, 533, 538 ----
-  await privacy('lang=he&theme=light&portMap=on', '532-portmap-on-he');
+  await privacy('lang=he&theme=light&portMap=on&unreachable=1', '532-portmap-on-he');
   await privacy('lang=en&theme=dark&portMap=refused', '533-portmap-refused-en-dark', { colorScheme: 'dark' });
   {
     // The one-time ask (auto owner, not reachable for 5 minutes).

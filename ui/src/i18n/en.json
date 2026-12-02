@@ -681,6 +681,7 @@
   "portMap.hint": "MVS will ask your router to open one port so other members can reach you. Your home IP is then visible to the members you relay for.",
   "portMap.status.asking": "Asking your router…",
   "portMap.status.on": "Port open (<ltr>{port}</ltr>).",
+  "portMap.status.onChecking": "Port open (<ltr>{port}</ltr>). Checking that this computer can be reached…",
   "portMap.status.refused": "Your router didn't allow it. You can open a port in your router's settings.",
   "portMap.status.notPossible": "Not possible on this connection: your internet provider doesn't allow incoming connections.",
   "portMap.status.unavailable": "Your router doesn't answer port requests. You can open a port in your router's settings.",

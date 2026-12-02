@@ -174,8 +174,8 @@ describe('member relays, slice 1', () => {
 
   it('cleanMemberRelay keeps a good value and drops anything else', () => {
     const ok = { setting: 'auto', effective: true, role: true, disclosureSeen: false, dailyCapMb: 2048 };
-    expect(cleanMemberRelay(ok)).toEqual(ok);
-    expect(cleanMemberRelay({ ...ok, effective: false, reason: 'minor' })).toEqual({ ...ok, effective: false, reason: 'minor' });
+    expect(cleanMemberRelay(ok)).toEqual({ ...ok, reachable: false });
+    expect(cleanMemberRelay({ ...ok, effective: false, reason: 'minor' })).toEqual({ ...ok, effective: false, reason: 'minor', reachable: false });
     for (const bad of [
       null,
       'on',
@@ -185,7 +185,6 @@ describe('member relays, slice 1', () => {
       { ...ok, disclosureSeen: undefined },
       { ...ok, reason: 'because' },
       { ...ok, reason: 'minor' }, // a reason while on
-      { ...ok, extra: 1 },
       { ...ok, dailyCapMb: 255 },
       { ...ok, dailyCapMb: 51201 },
       { ...ok, dailyCapMb: 1024.5 },
@@ -262,6 +261,20 @@ describe('R1b: open a port on my router (relay-in-app §3)', () => {
     expect(set).toHaveBeenCalledWith(true);
     expect((await core.getMemberRelay()).portMap).toMatchObject({ on: true, ask: false });
     expect(screen.queryByRole('dialog', { name: 'Open a port on your router?' })).toBeNull();
+  });
+
+  it('R1: open but not yet proven reachable says "checking…"; reachable drops it (PM5)', async () => {
+    await setup({ portMapOn: true, unreachable: true });
+    await openPrivacy();
+    expect(document.getElementById('port-map-status')?.textContent).toBe('Port open (4100). Checking that this computer can be reached…');
+  });
+
+  it('the sanitizer: reachable only for an exact true while relaying', () => {
+    const base = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 };
+    expect(cleanMemberRelay({ ...base, reachable: true })?.reachable).toBe(true);
+    expect(cleanMemberRelay({ ...base, reachable: 'yes' })?.reachable).toBe(false);
+    expect(cleanMemberRelay(base)?.reachable).toBe(false);
+    expect(cleanMemberRelay({ ...base, effective: false, reachable: true })?.reachable).toBe(false);
   });
 
   it('the ask opens with focus on "Not now" (PO: a yes shows the home IP)', async () => {

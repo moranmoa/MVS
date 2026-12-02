@@ -28,7 +28,7 @@
   "diag.portMap.refused": "failed (router refused)",
   "diag.portMap.notPossible": "not possible",
   "diag.portMap.asking": "asking the router…",
-  "diag.portMap.unavailable": "failed (no router answered)",
+  "diag.portMap.unavailable": "failed (router didn't answer)",
   "md.copyCode": "Copy",
   "md.hint": "You can format: **bold**, *italic*, `code`, ||spoiler||",
   "md.copied": "Copied",

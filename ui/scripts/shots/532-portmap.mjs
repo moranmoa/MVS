@@ -27,12 +27,12 @@ async function diagnostics(query, name, opts) {
 }
 
 export default async function run() {
-  // ---- R1b, router port mapping (relay-in-app.md §3): 532–536, 538 ----
+  // ---- R1b, router port mapping (relay-in-app.md §3): 532–534, 538; diagnostics 620–621 ----
   await privacy('lang=he&theme=light&portMap=on&unreachable=1', '532-portmap-on-he');
   await privacy('lang=en&theme=dark&portMap=refused', '533-portmap-refused-en-dark', { colorScheme: 'dark' });
   // The diagnostics row (relay-in-app §3).
-  await diagnostics('lang=he&theme=light&portMap=refused', '535-portmap-diagnostics-he');
-  await diagnostics('lang=en&theme=dark&portMap=on', '536-portmap-diagnostics-en-dark', { colorScheme: 'dark' });
+  await diagnostics('lang=he&theme=light&portMap=refused', '620-portmap-diagnostics-he');
+  await diagnostics('lang=en&theme=dark&portMap=on', '621-portmap-diagnostics-en-dark', { colorScheme: 'dark' });
   // #657: no answering router, the listen port to forward by hand.
   await privacy('lang=he&theme=light&portMap=unavailable', '534-portmap-unavailable-port-he');
   {

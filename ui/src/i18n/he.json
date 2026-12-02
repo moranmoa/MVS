@@ -28,7 +28,7 @@
   "diag.portMap.refused": "נכשל (הנתב סירב)",
   "diag.portMap.notPossible": "לא אפשרי",
   "diag.portMap.asking": "מבקשים מהנתב…",
-  "diag.portMap.unavailable": "נכשל (אין נתב שעונה)",
+  "diag.portMap.unavailable": "נכשל (הנתב לא עונה)",
   "md.copyCode": "העתקה",
   "md.hint": "אפשר לעצב: ‎**מודגש**‎, ‎*נטוי*‎, ‎`קוד`‎, ‎||ספוילר||‎",
   "md.copied": "הועתק",

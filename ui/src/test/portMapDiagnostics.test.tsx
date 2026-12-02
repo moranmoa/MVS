@@ -34,7 +34,7 @@ describe('Diagnostics: the port-mapping row', () => {
     [{ portMapOn: true, portMapState: 'refused' }, 'Port mapping: failed (router refused)'],
     [{ portMapOn: true, portMapState: 'not-possible' }, 'Port mapping: not possible'],
     [{ portMapOn: true, portMapState: 'asking' }, 'Port mapping: asking the router…'],
-    [{ portMapOn: true, portMapState: 'unavailable' }, 'Port mapping: failed (no router answered)'],
+    [{ portMapOn: true, portMapState: 'unavailable' }, "Port mapping: failed (router didn't answer)"],
     // Paused (on battery): nothing is mapped, so off.
     [{ portMapOn: true, portMapState: 'on', memberRelayReason: 'on-battery' }, 'Port mapping: off'],
   ] as const)('%o → %s; no address and no port', async (options, text) => {

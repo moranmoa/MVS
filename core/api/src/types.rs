@@ -1036,6 +1036,11 @@ pub struct MemberRelay {
     /// The daily byte cap, 256..=51,200 MB (default 2,048).
     pub daily_cap_mb: u32,
     /// R1b: the router port mapping (UX spec §3, PM1–PM11).
+    /// R1: a member's dial-back has proven this computer reachable, so
+    /// it relays (PM5). With a mapping `on`, false means "checking". Read
+    /// once a sync round; false while not relaying.
+    pub reachable: bool,
+    /// R1b: the router port mapping (UX spec §3, PM1–PM11).
     pub port_map: PortMap,
 }
 

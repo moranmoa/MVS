@@ -1461,6 +1461,18 @@ async fn a_router_port_is_mapped_only_while_relaying_and_removed_after() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(seen.lock().unwrap().len(), maps, "asked the router while relay-only");
     assert_eq!(a.port_map_state().await.unwrap(), PortMapState::Off);
+
+    // Quitting or signing out (SL on #647): removed, waited for, and not
+    // asked for again.
+    a.set_relay_only(false).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "not mapped again").await;
+    let before = deletes();
+    a.close_port_map().await.unwrap();
+    assert!(deletes() > before, "close_port_map returned before the delete");
+    let maps = seen.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(seen.lock().unwrap().len(), maps, "asked the router again after closing");
+    assert_eq!(a.port_map_state().await.unwrap(), PortMapState::Off);
     a.shutdown().await.unwrap();
 }
 

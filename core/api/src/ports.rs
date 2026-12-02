@@ -240,6 +240,10 @@ pub trait Network: Send + Sync {
         crate::types::PortMapStatus::Off
     }
 
+    /// R1b: the app is quitting or signing out: remove the router mapping
+    /// and wait for it (bounded, PM4).
+    fn close_port_map(&self) {}
+
     /// R1: whether a member's dial-back has confirmed us reachable now.
     fn relay_reachable(&self) -> bool {
         false

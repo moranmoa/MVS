@@ -3538,6 +3538,11 @@ fn port_mapping_follows_the_choice_and_the_relay_gate() {
     *net.map_state.lock().unwrap() = PortMapStatus::On { port: 4100 };
     owner.core.sync_now().unwrap();
     assert_eq!(pm(&owner).state, PortMapStatus::On { port: 4100 });
+    // "Port open, checking…" until R1 proves it (PM5), then reachable.
+    assert!(!owner.core.get_member_relay().unwrap().reachable);
+    net.reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+    owner.core.sync_now().unwrap();
+    assert!(owner.core.get_member_relay().unwrap().reachable);
 
     // A pause (relay-only here): removed at once, state off, choice kept.
     owner.core.set_relay_only(true).unwrap();

@@ -273,6 +273,9 @@ fn main() -> ExitCode {
         }
         let served = sidecar::serve(core, io::BufReader::new(io::stdin()), &out);
         core.stop_updates();
+        // Quitting (or a sign-out, which ends serving) removes the router
+        // port mapping first, waited for (R1b, PM4; SL on #647).
+        core.close_port_map();
         // Quitting leaves any call (its bye goes out).
         let _ = core.leave_call();
         stop.store(true, Ordering::SeqCst);

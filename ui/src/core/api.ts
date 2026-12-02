@@ -124,6 +124,20 @@ export interface CoreCommands {
    */
   renameServer(serverId: Id, name: string): Promise<ServerSummary>;
   /**
+   * G-52 (core design #590): the owner changes the server's age limit and
+   * the core re-keys the channels at once. Returns the updated summary; then
+   * server.updated. The current value is a no-op. Errors: not-allowed (not
+   * the owner), too-young (18+ from an owner under 18), update-needed
+   * (nothing changes), not-found, bad-request.
+   */
+  setAgeRestriction(serverId: Id, ageRestriction: AgeRestriction): Promise<ServerSummary>;
+  /**
+   * G-52: how many current members (not me) would lose access at this limit:
+   * those without an 18+ claim; 0 for 'none' and '16+'. No names. Owner and
+   * admins only (not-allowed otherwise). Asked when the raise dialog opens.
+   */
+  countAgeAffected(serverId: Id, ageRestriction: AgeRestriction): Promise<{ count: number }>;
+  /**
    * G-51: set (a PNG/WebP data URL, at most 128 px and 8 KiB) or clear (null) the
    * icon. Errors: bad-request, not-allowed (owner or admin only), not-found,
    * rate-limited (once per 10 minutes from this device; clearing is never
@@ -283,6 +297,8 @@ export interface CoreCommands {
   setMemberRelay(setting: MemberRelaySetting): Promise<MemberRelay>;
   /** The daily cap in MB (256–51200); bad-request outside it. */
   setMemberRelayCap(mb: number): Promise<MemberRelay>;
+  /** R1b: the router port mapping, from the switch (its hint is the consent text) or the one-time ask. Any call answers the ask. */
+  setPortMap(on: boolean): Promise<MemberRelay>;
   /** The one-time disclosure was acknowledged ("OK"). */
   markMemberRelayDisclosureSeen(): Promise<null>;
   restartToUpdate(): Promise<void>;
@@ -294,7 +310,7 @@ export interface CoreEvents {
   'server.added': ServerSummary;
   'server.updated': ServerSummary;
   /** `reason` is absent for a kick. */
-  'server.removed': { serverId: Id; reason?: 'left' | 'closed' };
+  'server.removed': { serverId: Id; reason?: 'left' | 'closed' | 'age' };
   /** The owner closed it: it stays listed, read-only (`ServerSummary.closed`). */
   'server.closed': { serverId: Id };
   'channel.updated': Channel;
@@ -358,4 +374,12 @@ export type Unsubscribe = () => void;
 
 export interface CoreApi extends CoreCommands {
   on<E extends CoreEventName>(event: E, handler: (payload: CoreEvents[E]) => void): Unsubscribe;
+  // Not core commands: main answers these itself (window.mvs.updateGate / checkUpdate, #586).
+  /** Desktop shell (#577): the required-update gate now (also the `update.gate` event). Not required outside the shell. */
+  getUpdateGate(): Promise<UpdateGate>;
+  /**
+   * The required banner's Retry: main asks the core to check now, at most
+   * every 30 s. 'ok', 'too-soon', or the core's code ('offline', 'check-clock', …).
+   */
+  checkUpdate(): Promise<string>;
 }

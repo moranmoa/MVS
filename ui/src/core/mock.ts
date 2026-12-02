@@ -15,6 +15,8 @@ import type {
   DeviceApproval,
   DeviceLinkOffer,
   MemberRelay,
+  PortMap,
+  PortMapState,
   MemberRelaySetting,
   VoiceRoomMember,
   AgeRestriction,
@@ -37,6 +39,7 @@ import type {
   ServerSummary,
   StorageUsage,
   UpdateChannel,
+  UpdateGate,
   ReportEvidence,
   ReportReason,
   ReportReceipt,
@@ -70,6 +73,10 @@ export interface MockOptions {
   updateInstalled?: boolean;
   /** Shortly after start: the last update failed and the previous version is back. */
   updateRolledBack?: boolean;
+  /** G-52: shortly after start, a server I'm in is removed for its new 18+ limit (screenshots). */
+  ageRemoved?: boolean;
+  /** #577: a required update is pending from the start, in this banner state (screenshots). */
+  updateRequired?: 'downloading' | 'ready' | 'offline' | 'check-clock' | 'not-available' | 'failed';
   /** #622: this long after joining a call, a required update ends it (as main does). */
   requiredInCallMs?: number;
   /** Act as if in a voice call: restartToUpdate is refused with not-allowed. */
@@ -99,7 +106,15 @@ export interface MockOptions {
   /** Voice rooms (0.4.3): how many live rooms each demo server starts with (default 1; 0 = none; up to 10). */
   voiceRooms?: number;
   /** Member relays: forced off for this reason (under 18, metered, turned off for everyone). */
-  memberRelayReason?: 'minor' | 'metered' | 'global-off';
+  memberRelayReason?: 'minor' | 'metered' | 'on-battery' | 'global-off';
+  /** R1b: what the router does once the port map is on (default: open, port 4100). */
+  portMapState?: 'asking' | 'on' | 'refused' | 'not-possible' | 'unavailable';
+  /** R1: this computer isn't proven reachable yet (the "checking…" line). */
+  unreachable?: boolean;
+  /** R1b: the port map starts on (as if chosen earlier). */
+  portMapOn?: boolean;
+  /** R1b: under 'auto', R1 hasn't found this computer reachable for 5 minutes: the one-time ask is due. */
+  portMapAsk?: boolean;
   /** Member relays: the one-time disclosure not seen yet (shows at start for an owner). */
   memberRelayUnseen?: boolean;
   /** Shortly after start: "a new device was added to your account" (label; '' = none). */
@@ -240,6 +255,8 @@ export class MockCore implements CoreApi {
   private storageLimit = 5 * 1024 ** 3;
   private releaseChannel: UpdateChannel = 'stable';
   private pendingJoins = new Map<string, ReturnType<typeof setTimeout>>();
+  /** #622: a required update ended my call (the mock's gate is on from then). */
+  private gateEnded = false;
   private timers: ReturnType<typeof setTimeout | typeof setInterval>[] = [];
   private speed: number;
 
@@ -296,6 +313,22 @@ export class MockCore implements CoreApi {
     }
     if (options.updateRolledBack) {
       this.timers.push(setTimeout(() => this.emit('update.rolledBack', { failed: '0.3.0', running: '0.2.0' }), 800));
+    }
+    if (options.ageRemoved) {
+      // G-52: a server I'm a member of (not mine) was raised to 18+ and I'm under 18.
+      this.timers.push(
+        setTimeout(() => {
+          const s = [...this.servers.values()].find((x) => x.summary.ownerId !== this.identity?.id);
+          if (!s) return;
+          this.servers.delete(s.summary.id);
+          for (const c of s.channels) this.channelIndex.delete(c.channel.id);
+          this.emit('server.removed', { serverId: s.summary.id, reason: 'age' });
+        }, 600),
+      );
+    }
+    if (options.updateRequired === 'ready') {
+      // #577: the required version is already downloaded and staged.
+      this.timers.push(setTimeout(() => this.emit('update.ready', { version: '0.6.0', waitingForCall: false }), 100));
     }
     if (options.updateAfterMs !== undefined) {
       this.timers.push(
@@ -1284,6 +1317,41 @@ export class MockCore implements CoreApi {
     return s.summary;
   }
 
+  async setAgeRestriction(serverId: Id, ageRestriction: AgeRestriction): Promise<ServerSummary> {
+    const s = this.servers.get(serverId);
+    if (!s) throw err({ code: 'not-found' });
+    if (s.summary.ownerId !== this.identity?.id || s.summary.closed) throw err({ code: 'not-allowed' });
+    if (!['none', '16+', '18+'].includes(ageRestriction)) throw err({ code: 'bad-request' });
+    // As the core: the current value signs nothing.
+    if (ageRestriction === s.summary.ageRestriction) return s.summary;
+    // G-52 (PO, #512): an owner under 18 can't make a server 18+.
+    if (ageRestriction === '18+' && this.ageOf(this.identity!.birthDate) < 18) throw err({ code: 'too-young' });
+    this.lifecycleGate(s);
+    await this.wait(150);
+    s.summary = { ...s.summary, ageRestriction };
+    // G-52: at 18+ the owner sees who has no 18+ claim (every third other member, as countAgeAffected).
+    const me = this.identity?.id;
+    let i = 0;
+    s.members = s.members.map((m) => {
+      const { notAdult: _, ...rest } = m;
+      if (m.id === me || ageRestriction !== '18+') return rest;
+      return i++ % 3 === 0 ? { ...rest, notAdult: true as const } : rest;
+    });
+    this.emit('members.changed', { serverId, members: s.members });
+    this.emit('server.updated', s.summary);
+    return s.summary;
+  }
+
+  /** G-52: the demo's members without an 18+ claim (every third other member). */
+  async countAgeAffected(serverId: Id, ageRestriction: AgeRestriction): Promise<{ count: number }> {
+    const s = this.servers.get(serverId);
+    if (!s) throw err({ code: 'not-found' });
+    // Owner here; admins too in the core (the mock has no admins).
+    if (s.summary.ownerId !== this.identity?.id) throw err({ code: 'not-allowed' });
+    if (ageRestriction !== '18+') return { count: 0 };
+    return { count: s.members.filter((m) => m.id !== this.identity?.id).filter((_, i) => i % 3 === 0).length };
+  }
+
   async leaveServer(serverId: Id): Promise<void> {
     const s = this.servers.get(serverId);
     if (!s) throw err({ code: 'not-found' });
@@ -1630,6 +1698,7 @@ export class MockCore implements CoreApi {
       // As main does (#626): the gate ends the call, the page hears it, then the leave.
       this.timers.push(
         setTimeout(() => {
+          this.gateEnded = true;
           this.emit('update.gate', { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: true });
           void this.leaveCall();
         }, this.options.requiredInCallMs),
@@ -1964,6 +2033,8 @@ export class MockCore implements CoreApi {
   private memberRelaySetting: MemberRelaySetting = 'auto';
   private memberRelaySeen: boolean | null = null;
   private memberRelayCap = 2048;
+  /** R1b: the person's port-map choice; null until they choose (the one-time ask). */
+  private portMapChoice: boolean | null = null;
 
   private memberRelay(): MemberRelay {
     const me = this.identity?.id;
@@ -1980,7 +2051,27 @@ export class MockCore implements CoreApi {
       role,
       disclosureSeen: seen,
       dailyCapMb: this.memberRelayCap,
+      reachable: !reason && wanted && seen && !this.options.unreachable,
+      portMap: this.portMap(!reason && wanted && seen),
     };
+  }
+
+  /** As the core (#647): the router is asked only while chosen and relaying; the ask until a choice. */
+  private portMap(effective: boolean): PortMap {
+    const on = this.portMapChoice ?? !!this.options.portMapOn;
+    const kind = this.options.portMapState ?? 'on';
+    const state: PortMapState = !(on && effective) ? { kind: 'off' } : kind === 'on' ? { kind: 'on', port: 4100 } : { kind };
+    const unanswered = this.portMapChoice === null && !this.options.portMapOn;
+    const ask = unanswered && effective && (this.memberRelaySetting === 'on' || !!this.options.portMapAsk);
+    return { on, state, ask };
+  }
+
+  async setPortMap(on: boolean): Promise<MemberRelay> {
+    await this.wait(100);
+    if (typeof on !== 'boolean') throw err({ code: 'bad-request' });
+    this.portMapChoice = on;
+    this.emitMemberRelay();
+    return this.memberRelay();
   }
 
   private emitMemberRelay(): void {
@@ -2015,6 +2106,18 @@ export class MockCore implements CoreApi {
 
   async setUpdateChannel(channel: UpdateChannel): Promise<void> {
     this.releaseChannel = channel;
+  }
+
+  async getUpdateGate(): Promise<UpdateGate> {
+    const r = this.options.updateRequired ?? (this.gateEnded ? 'downloading' : undefined);
+    if (!r) return { required: false, version: null, active: false, phase: 'none', endedCall: false };
+    return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded };
+  }
+
+  async checkUpdate(): Promise<string> {
+    await this.wait(150);
+    const r = this.options.updateRequired;
+    return r === 'offline' || r === 'check-clock' ? r : r === 'failed' ? 'invalid-update' : 'ok';
   }
 
   async restartToUpdate(): Promise<void> {

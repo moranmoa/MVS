@@ -451,14 +451,31 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
       1. `global-off`: the signed manifest's flag. Reserved; slice 3, never set yet.
       2. `minor`: no trusted adult birth date (the age claim's rule: a restored date counts only once it agrees or its 30 days are up).
       3. `relay-only`: relay-only is on.
-      4. `metered`: the desktop shell reports a metered connection (`setMetered`, below).
+      4. `metered`: the desktop shell reports a metered connection (`setMetered`, below), and also at every start until the shell first reports (it fails closed).
+      5. `on-battery`: the desktop shell reports running on battery (`setOnBattery`, below), and also at every start until the shell first reports (it fails closed).
     - Without an identity, `effective` is false.
     - `dailyCapMb` defaults to 2048.
   - `getMemberRelay()` returns `MemberRelay`.
   - `setMemberRelay(setting)` returns `MemberRelay`. A setting other than those three is `bad-request`.
   - `setMemberRelayCap(mb: number)` returns `MemberRelay`. Values from 256 to 51200 are accepted; anything else is `bad-request`.
   - `markMemberRelayDisclosureSeen()` returns `null`.
-  - `setMetered(metered: boolean)` returns `null` (slice 3a). The desktop shell sends it, never the page: it is not in the renderer's allow-list or `CoreCommands`. Kept in memory only; the shell sets it whenever a core comes up, then on every change (it checks at start, every 60 s and when the network changes, and any error counts as not metered). A non-boolean or an extra field is `bad-request`.
+  - R1b, router port mapping (UPnP IGD, NAT-PMP, PCP; UX spec §3, the SL's PM1–PM11): `MemberRelay.portMap: { on: boolean, state, ask: boolean }`.
+    - `on` is the person's choice. It's off by default, and the core never turns it on (PM1).
+    - `state` is one of these, and never carries an address (PM11):
+      - `{ kind: 'off' }`;
+      - `{ kind: 'asking' }`;
+      - `{ kind: 'on', port: number }`, where `port` is the external port, the one technical detail shown;
+      - `{ kind: 'refused' }`;
+      - `{ kind: 'not-possible' }` (double NAT or CGNAT, PM2);
+      - `{ kind: 'unavailable' }` (no router that answers).
+    - The router is asked only while `on` and `effective` are both true, so never for a minor, relay-only, metered, on battery or under the global off switch. Anything else shows `off`, and the mapping is removed at once (PM4).
+    - `on` isn't proof of reachability; R1's dial-back still decides (PM5).
+    - The state is read once per sync round. A change is a `memberRelay.changed`.
+    - `ask` is the one-time question. It's true while no choice has been made and relaying is effective, and either the setting is `'on'` (the upgrade prompt) or, under `'auto'`, R1 hasn't found this computer reachable for 5 minutes. Any `setPortMap` answers it.
+  - `MemberRelay.reachable: boolean` (R1): a member's dial-back has proven this computer reachable, so it relays (PM5). It's read once per sync round, and false while relaying isn't effective. With `portMap.state` `on`, false means "checking" (UX: "Port open ({port}). Checking that this computer can be reached…").
+  - `setPortMap(on: boolean)` returns `MemberRelay`. The page sends it from the switch, whose hint is the consent text, or from the one-time ask. It's stored in the core database. A non-boolean or an extra field is `bad-request`.
+  - `setMetered(metered: boolean)` returns `null` (slice 3a). The desktop shell sends it, never the page: it is not in the renderer's allow-list or `CoreCommands`. Kept in memory only, and it fails closed (SL on #640): from every start the core counts as metered until the shell first sends it. The shell sets it whenever a core comes up, then on every change (it checks at start, every 60 s and when the network changes, and any error counts as not metered). A non-boolean or an extra field is `bad-request`.
+  - `setOnBattery(onBattery: boolean)` returns `null` (relay in the app, RR2). Like `setMetered`, the desktop shell sends it, never the page; it is kept in memory only. It fails closed: from every start the core counts as on battery until the shell first sends it, so the shell sends it whenever a core comes up (`false` on a machine with no battery), then on every change. A non-boolean or an extra field is `bad-request`.
   - Event `memberRelay.changed`, with a `MemberRelay` payload. It fires once whenever any field differs from the last value announced, and never otherwise. That covers:
     - a role read from the log (promote, demote, ownership);
     - a join or leave;
@@ -554,6 +571,9 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - **The form:** a `MessageEdit` with the same text and the original's `ts`. It's sealed for the current readers once the join re-key covers the joiner.
   - **Limits:** at most 50 per channel per Join, and 100 a minute.
   - **Never re-sent:** to a joiner removed meanwhile, or anything from before that window (D30).
+  - **18+ channels turned plain (PO, child safety):** a message written while its channel was 18+ never reaches a joiner who isn't an adult. It stays hidden like pre-join history, with no placeholder.
+    - Where the message sits decides, not its time: for such a joiner, in a channel that was ever 18+ (it has a `State.adult_edits` entry), only messages whose `auth_deps` reach the channel's latest accepted edit back to plain are re-sent. A backdated `Join.ts` (a window of about 10 min) changes nothing.
+    - It fails closed: with no edit back to plain, or concurrent ones none of which has the others in its past, nothing from that channel is re-sent to them.
   - Display, for every core from this one on:
     - **A reader who can open both the original and the edit:** `editedAt` is absent when the texts are equal, so there's no "edited" label, no `message.updated` and no second unread. With a different text it's an ordinary edit, even when its `ts` equals the original's.
     - **A reader who can't open the original (the joiner):** the edit's text shows in the message's place. `editedAt` is absent when the edit's `ts` equals the original's. Unread and mentions count once, as for a new message.

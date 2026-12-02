@@ -857,6 +857,37 @@ async fn call_participants_exchange_voice_frames_relayed_and_on_a_lan() {
     }
 }
 
+/// QA V3.5: relay-only promises no direct listener, so the LAN beacon's UDP
+/// socket isn't bound at all while it's on (not just silent): asked for
+/// while relay-only, nothing is bound and the port is free; relay-only off
+/// binds it; on again unbinds it and frees the port.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_only_binds_no_lan_beacon_socket() {
+    let relay_key = identity::Keypair::generate_ed25519();
+    let port = free_port();
+    let relay: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::from(relay_key.public())).parse().unwrap();
+    let _relay = start_relay(relay_key, port);
+    let (a, _) = node_lan("beacon-ro", &relay, true).await;
+    a.set_relay_only(true).unwrap();
+    let udp = free_udp_port();
+    assert!(a.start_lan_beacon(udp).await.unwrap());
+    assert!(!a.test_beacon_bound().await.unwrap(), "bound while relay-only");
+    let free = || std::net::UdpSocket::bind(("0.0.0.0", udp)).is_ok();
+    assert!(free(), "the beacon port is taken while relay-only");
+
+    a.set_relay_only(false).unwrap();
+    assert!(a.test_beacon_bound().await.unwrap(), "not bound again once relay-only is off");
+
+    a.set_relay_only(true).unwrap();
+    assert!(!a.test_beacon_bound().await.unwrap());
+    let start = Instant::now();
+    while !free() {
+        assert!(start.elapsed() < Duration::from_secs(5), "relay-only on left the beacon port bound");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    a.shutdown().await.unwrap();
+}
+
 /// Relay-only (SL B5): voice stays on our relay's circuit, never direct,
 /// even on one LAN.
 #[tokio::test(flavor = "multi_thread")]
@@ -1063,6 +1094,413 @@ async fn a_senders_restart_mid_call_is_heard_at_once() {
     let start = Instant::now();
     voice_until_flowing(&a, &mut eb, 9, 1).await;
     assert!(start.elapsed() < Duration::from_secs(2), "the restart went unheard for {:?}", start.elapsed());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+// ---- relay in the app, R1: reachability by dial-back ----------------------
+
+/// Until `cond` holds for `node`'s reachability, within `wait`.
+async fn reachable_within(node: &Node, wait: Duration) -> Option<Multiaddr> {
+    let start = Instant::now();
+    loop {
+        if let Some(addr) = node.relay_reachable().await.unwrap() {
+            return Some(addr);
+        }
+        if start.elapsed() >= wait {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// SL RR1 and TL 4: a node a member can't dial back at a global address
+/// (here: loopback, as behind NAT) never counts as reachable, so it never
+/// offers itself as a member relay, though its relay is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_not_publicly_reachable_never_offers_itself_as_a_relay() {
+    let (relay, _relay) = voice_relay();
+    let (a, _ea) = bound_node_events("r1-nat-a", &relay, 50, true, Arc::new(AcceptAll)).await;
+    let (b, _eb) = bound_node_events("r1-nat-b", &relay, 51, true, Arc::new(AcceptAll)).await;
+    // A opens the direct connection (so B observes A's address).
+    b.test_no_direct_dials().unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    voice_meet(&a, &b, voice_id(50), voice_id(51), true).await;
+    assert_eq!(reachable_within(&a, Duration::from_secs(5)).await, None, "loopback was taken as public");
+    assert!(!b.test_relay_offers().await.unwrap().contains(&a.peer_id()), "a NAT'd node offered itself");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// R1's working path (on one machine, loopback allowed for the test): a
+/// member dials A back at the address it observed, A is confirmed
+/// reachable there, and only then offers itself, with that address alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_dials_back_and_only_then_the_relay_is_offered() {
+    let (relay, _relay) = voice_relay();
+    let (a, _ea) = bound_node_events("r1-ok-a", &relay, 52, true, Arc::new(AcceptAll)).await;
+    let (b, _eb) = bound_node_events("r1-ok-b", &relay, 53, true, Arc::new(AcceptAll)).await;
+    a.test_no_direct_dials().unwrap();
+    // Not about punching (the forged-answer test is): a recent punch
+    // would hold the answer back 30 s.
+    a.test_no_hole_punch().unwrap();
+    b.test_no_hole_punch().unwrap();
+    a.test_local_dialback().unwrap();
+    b.test_local_dialback().unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    voice_meet(&a, &b, voice_id(52), voice_id(53), true).await;
+    let addr = reachable_within(&a, Duration::from_secs(60)).await.expect("never confirmed");
+    let a_ports: Vec<Multiaddr> = a.listen_addrs().await.unwrap();
+    assert!(
+        a_ports.iter().any(|l| l.iter().nth(1) == addr.iter().nth(1)),
+        "confirmed {addr} isn't one of A's listen ports {a_ports:?}"
+    );
+    let start = Instant::now();
+    while !b.test_relay_offers().await.unwrap().contains(&a.peer_id()) {
+        assert!(start.elapsed() < Duration::from_secs(30), "the confirmed relay was never offered");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// TL 4: a dial-back is for members only. A helper that doesn't count the
+/// asker as a member declines, untried, so the asker stays unconfirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_member_is_never_dialled_back() {
+    let (relay, _relay) = voice_relay();
+    let gate = Refusing::default();
+    gate.set(voice_id(54), true);
+    let (a, _ea) = bound_node_events("r1-gate-a", &relay, 54, true, Arc::new(AcceptAll)).await;
+    let (b, _eb) = bound_node_events("r1-gate-b", &relay, 55, true, Arc::new(gate.clone())).await;
+    b.test_no_direct_dials().unwrap();
+    a.test_local_dialback().unwrap();
+    b.test_local_dialback().unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    // A sees B as a member, B doesn't see A as one: wait until A is online
+    // for B's peer at least (A's presence of B).
+    let start = Instant::now();
+    loop {
+        let sa = a.presence(test_server().0).await.unwrap();
+        if sa.online.contains(&voice_id(55)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "never met");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(reachable_within(&a, Duration::from_secs(8)).await, None, "a non-member was dialled back");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// TL and SL on #565: a helper that forges "reached" (it dials nothing) is
+/// never believed: not for a stranger's address, and not even for one of
+/// my own, since no probe of its came in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_dial_back_answer_is_never_believed() {
+    let (relay, _relay) = voice_relay();
+    let (a, _ea) = bound_node_events("r1-forge-a", &relay, 56, true, Arc::new(AcceptAll)).await;
+    let (b, _eb) = bound_node_events("r1-forge-b", &relay, 57, true, Arc::new(AcceptAll)).await;
+    // A dials B: no inbound from B ever reaches A, so a forged answer has
+    // nothing to match. (An ordinary inbound from B on A's port would be
+    // a real reachability proof, not a forgery.)
+    b.test_no_direct_dials().unwrap();
+    a.test_local_dialback().unwrap();
+    b.test_local_dialback().unwrap();
+    // B claims to have reached A at A's own listen address, or at a victim's.
+    let own = a.listen_addrs().await.unwrap().into_iter().find(|l| l.to_string().contains("/tcp/") && !l.to_string().contains("p2p-circuit")).unwrap();
+    b.test_dialback_lie(own).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    voice_meet(&a, &b, voice_id(56), voice_id(57), true).await;
+    // While A's ask to B is pending, A punches nothing with B (SL on #565),
+    // so no punched connection can pass for B's probe.
+    // A punch at meeting delays the ask by up to 30 s (no ask within 30 s
+    // of a punch event with that helper).
+    let start = Instant::now();
+    while a.test_punch_open(b.peer_id()).await.unwrap() || a.relay_reachable().await.unwrap().is_some() {
+        assert!(start.elapsed() < Duration::from_secs(45), "A kept punching with the helper it asked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(reachable_within(&a, Duration::from_secs(20)).await, None, "a forged answer was believed");
+    assert!(!b.test_relay_offers().await.unwrap().contains(&a.peer_id()));
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// SL on #565: a slow helper stays "waited on", punch gate closed, past
+/// 10 s until its answer settles. A new relayed connection to it at 11 s
+/// (here: the same `try_punch` it triggers) opens nothing, and its honest
+/// answer at 12 s is still taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_helper_keeps_the_punch_gate_closed_until_its_answer_settles() {
+    let (relay, _relay) = voice_relay();
+    let (a, _ea) = bound_node_events("r1-slow-a", &relay, 62, true, Arc::new(AcceptAll)).await;
+    let (b, _eb) = bound_node_events("r1-slow-b", &relay, 63, true, Arc::new(AcceptAll)).await;
+    a.test_no_direct_dials().unwrap();
+    a.test_no_hole_punch().unwrap();
+    b.test_no_hole_punch().unwrap();
+    a.test_local_dialback().unwrap();
+    b.test_local_dialback().unwrap();
+    b.test_dialback_delay(Duration::from_secs(12)).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    voice_meet(&a, &b, voice_id(62), voice_id(63), true).await;
+    let start = Instant::now();
+    while !a.test_dialback_waiting(b.peer_id()).await.unwrap() {
+        assert!(start.elapsed() < Duration::from_secs(30), "A never asked B");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let asked = Instant::now();
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    a.test_try_punch(b.peer_id()).unwrap();
+    // Still waiting on B, whose answer is due at 12 s: the gate stays shut.
+    while asked.elapsed() < Duration::from_millis(11_800) {
+        assert!(a.test_dialback_waiting(b.peer_id()).await.unwrap(), "A stopped waiting on B before its answer");
+        assert!(!a.test_punch_open(b.peer_id()).await.unwrap(), "A opened the punch gate with the helper it asked");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    reachable_within(&a, Duration::from_secs(30)).await.expect("the slow helper's answer was never taken");
+    assert!(!a.test_dialback_waiting(b.peer_id()).await.unwrap(), "still waiting after the answer settled");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// R1b: a map request a fake gateway saw: internal port, lifetime asked (0
+/// deletes), and the PCP nonce (zeros for NAT-PMP).
+type MapSeen = Arc<std::sync::Mutex<Vec<(u16, u32, [u8; 12])>>>;
+
+/// R1b: a fake gateway on loopback, from 203.0.113.9. `pcp`: it speaks PCP
+/// (else NAT-PMP only). `lease`: the lifetime it grants (0: as asked).
+/// `refuse_renewals`: a second map of a port it already granted (a renewal)
+/// is refused; deletes always pass.
+fn fake_gateway(pcp: bool, lease: u32, refuse_renewals: bool) -> (std::net::SocketAddr, MapSeen) {
+    fake_gateway_udp(pcp, lease, refuse_renewals, false, false)
+}
+
+/// As [`fake_gateway`]; `refuse_udp`: every UDP map is refused.
+fn fake_gateway_udp(pcp: bool, lease: u32, refuse_renewals: bool, refuse_udp: bool, silent_renewals: bool) -> (std::net::SocketAddr, MapSeen) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = socket.local_addr().unwrap();
+    let seen: MapSeen = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 128];
+        let mut granted_ports = std::collections::HashSet::new();
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let reply: Vec<u8> = match (len, buf[0], buf[1]) {
+                (60, 2, 1) if pcp => {
+                    let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
+                    log.lock().unwrap().push((u16::from_be_bytes([buf[40], buf[41]]), lifetime, nonce));
+                    let port = (buf[36], u16::from_be_bytes([buf[40], buf[41]]));
+                    let refuse = lifetime > 0 && ((refuse_udp && buf[36] == 17) || (!granted_ports.insert(port) && refuse_renewals));
+                    let granted = if lease == 0 || lifetime == 0 { lifetime } else { lease };
+                    let mut a = vec![2, 0x81, 0, if refuse { 2 } else { 0 }];
+                    a.extend_from_slice(&granted.to_be_bytes());
+                    a.extend_from_slice(&[0; 16]);
+                    a.extend_from_slice(&buf[24..42]);
+                    a.extend_from_slice(&buf[40..42]);
+                    a.extend_from_slice(&std::net::Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped().octets());
+                    a
+                }
+                (60, 2, _) => vec![0, 129, 0, 1],
+                (2, 0, 0) => vec![0, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 9],
+                (12, 0, op @ (1 | 2)) => {
+                    let internal = u16::from_be_bytes([buf[4], buf[5]]);
+                    let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    log.lock().unwrap().push((internal, lifetime, [0; 12]));
+                    let port = (buf[1], u16::from_be_bytes([buf[4], buf[5]]));
+                    let renewal = lifetime > 0 && !granted_ports.insert(port);
+                    if renewal && silent_renewals {
+                        continue;
+                    }
+                    let refuse = lifetime > 0 && ((refuse_udp && op == 1) || (renewal && refuse_renewals));
+                    let granted = if lease == 0 || lifetime == 0 { lifetime } else { lease };
+                    let mut a = vec![0, 128 + op, 0, if refuse { 2 } else { 0 }, 0, 0, 0, 1];
+                    a.extend_from_slice(&buf[4..6]);
+                    a.extend_from_slice(&buf[4..6]);
+                    a.extend_from_slice(&granted.to_be_bytes());
+                    a
+                }
+                _ => continue,
+            };
+            let _ = socket.send_to(&reply, from);
+        }
+    });
+    (at, seen)
+}
+
+/// R1b: a NAT-PMP-only gateway that grants everything as asked.
+fn fake_natpmp_gateway() -> (std::net::SocketAddr, MapSeen) {
+    fake_gateway(false, 0, false)
+}
+
+/// R1b (TL B2-B4, SL on #646): a PCP delete carries the mapping's own
+/// nonce; a renewal the router refuses drops the mapping; shutdown deletes
+/// what is mapped.
+#[tokio::test(flavor = "multi_thread")]
+async fn port_mappings_are_deleted_with_their_nonce_dropped_when_lapsed_and_at_shutdown() {
+    use sync::PortMapState;
+    let (relay, _relay) = voice_relay();
+    // PCP: the delete reuses the map's nonce.
+    let (a, _ea) = bound_node_events("r1b-pcp", &relay, 65, true, Arc::new(AcceptAll)).await;
+    let (gateway, seen) = fake_gateway(true, 0, false);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_port_map(true).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped over PCP").await;
+    a.set_member_relay(false, 1024, true).unwrap();
+    let start = Instant::now();
+    while !seen.lock().unwrap().iter().any(|(_, lifetime, _)| *lifetime == 0) {
+        assert!(start.elapsed() < Duration::from_secs(5), "no PCP delete");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    {
+        let seen = seen.lock().unwrap();
+        // TCP and UDP (QUIC) may share a port number: each delete must
+        // carry the nonce of a map of its port.
+        for (port, _, nonce) in seen.iter().filter(|(_, l, _)| *l == 0) {
+            assert!(
+                seen.iter().any(|(p, l, n)| *l > 0 && p == port && n == nonce),
+                "a delete without its mapping's nonce"
+            );
+        }
+    }
+
+    // A 4 s lease, then the router refuses the renewal: the mapping goes.
+    let (gateway, _seen) = fake_gateway(false, 4, true);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped with a short lease").await;
+    port_map_becomes(&a, |s| s == PortMapState::Refused, "kept a mapping whose renewal was refused").await;
+
+    // TL B3: UDP (QUIC) always refused. That must not hold TCP's renewal
+    // back: TCP stays "on" while live, and goes once its renewal fails.
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "not stopped").await;
+    let (gateway, _seen) = fake_gateway_udp(false, 4, true, true, false);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "a refused UDP hid the TCP mapping").await;
+    port_map_becomes(&a, |s| s == PortMapState::Refused, "a refused UDP held back TCP's renewal").await;
+
+    // SL on #646: a lease that lapses while its renewal goes unanswered is
+    // dropped on time (not when the renewal gives up), and not "on".
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "not stopped").await;
+    let (gateway, _seen) = fake_gateway_udp(false, 4, false, true, true);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped").await;
+    port_map_becomes(&a, |s| !matches!(s, PortMapState::On { .. }), "a lapsed lease stayed on").await;
+    assert_eq!(a.relay_reachable().await.unwrap(), None);
+
+    // Shutdown deletes what is mapped.
+    let (b, _eb) = bound_node_events("r1b-exit", &relay, 66, true, Arc::new(AcceptAll)).await;
+    let (gateway, seen) = fake_natpmp_gateway();
+    b.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    b.set_port_map(true).unwrap();
+    b.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&b, |s| matches!(s, PortMapState::On { .. }), "never mapped").await;
+    b.shutdown().await.unwrap();
+    assert!(seen.lock().unwrap().iter().any(|(_, lifetime, _)| *lifetime == 0), "no delete at shutdown");
+    a.shutdown().await.unwrap();
+}
+
+async fn port_map_becomes(node: &Node, want: impl Fn(sync::PortMapState) -> bool, why: &str) {
+    let start = Instant::now();
+    while !want(node.port_map_state().await.unwrap()) {
+        assert!(start.elapsed() < Duration::from_secs(15), "{why}: {:?}", node.port_map_state().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// R1b (PM1, PM4, PM5): a node maps its listen port only while it is meant
+/// to relay and the core asked; relaying off, or relay-only, deletes it at
+/// once, and nothing is mapped while relay-only. A mapping alone confirms
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_router_port_is_mapped_only_while_relaying_and_removed_after() {
+    use sync::PortMapState;
+    let (relay, _relay) = voice_relay();
+    let (a, _ea) = bound_node_events("r1b-map", &relay, 64, true, Arc::new(AcceptAll)).await;
+    let (gateway, seen) = fake_natpmp_gateway();
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    let deletes = || seen.lock().unwrap().iter().filter(|(_, lifetime, _)| *lifetime == 0).count();
+
+    // Asked for, but not relaying: nothing.
+    a.set_port_map(true).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(seen.lock().unwrap().is_empty(), "mapped while not relaying");
+
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped").await;
+    assert!(seen.lock().unwrap().iter().all(|(_, lifetime, _)| *lifetime == 3600));
+    assert_eq!(a.relay_reachable().await.unwrap(), None, "a mapping alone is no proof (PM5)");
+
+    // Relaying off: deleted.
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped with relaying off").await;
+    let start = Instant::now();
+    while deletes() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "no delete sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Relay-only: deleted, and nothing is mapped while it lasts.
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "not mapped again").await;
+    let before = deletes();
+    a.set_relay_only(true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped while relay-only").await;
+    // "On" follows TCP; a UDP (QUIC) map asked in the same tick may still be
+    // in flight when relay-only starts. Its grant is undone with a delete as
+    // it lands (PM4), so wait until every map has its delete, per port, and
+    // only then require silence.
+    let settled = || {
+        let seen = seen.lock().unwrap();
+        let mut balance = std::collections::HashMap::<u16, i32>::new();
+        for (port, lifetime, _) in seen.iter() {
+            *balance.entry(*port).or_default() += if *lifetime > 0 { 1 } else { -1 };
+        }
+        balance.values().all(|b| *b <= 0)
+    };
+    let start = Instant::now();
+    while deletes() == before || !settled() {
+        assert!(start.elapsed() < Duration::from_secs(5), "a mapping not deleted on relay-only");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let maps = seen.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(seen.lock().unwrap().len(), maps, "asked the router while relay-only");
+    assert_eq!(a.port_map_state().await.unwrap(), PortMapState::Off);
+
+    // Quitting or signing out (SL on #647): removed, waited for, and not
+    // asked for again.
+    a.set_relay_only(false).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "not mapped again").await;
+    let before = deletes();
+    a.close_port_map().await.unwrap();
+    assert!(deletes() > before, "close_port_map returned before the delete");
+    let maps = seen.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(seen.lock().unwrap().len(), maps, "asked the router again after closing");
+    assert_eq!(a.port_map_state().await.unwrap(), PortMapState::Off);
+    a.shutdown().await.unwrap();
+}
+
+/// RR2: a relay-only node never asks, never serves, and never offers itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_only_node_never_becomes_a_relay() {
+    let (relay, _relay) = voice_relay();
+    let listen: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+    let (a, _ea) = bound_node_on_events("r1-ro-a", &relay, 58, true, Arc::new(AcceptAll), listen.clone(), vec![], true).await;
+    let (b, _eb) = bound_node_events("r1-ro-b", &relay, 59, true, Arc::new(AcceptAll)).await;
+    a.test_local_dialback().unwrap();
+    b.test_local_dialback().unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    voice_meet(&a, &b, voice_id(58), voice_id(59), false).await;
+    assert_eq!(reachable_within(&a, Duration::from_secs(10)).await, None, "relay-only asked or was confirmed");
+    assert!(!b.test_relay_offers().await.unwrap().contains(&a.peer_id()));
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
@@ -1782,6 +2220,12 @@ async fn a_member_relay_serves_bound_members_only() {
     let (stranger, _) = node_events("mr-stranger", &relay).await;
     let a_direct = direct_addr(&a).await;
     let via_a = a_direct.clone().with(Protocol::P2pCircuit);
+    // R1: A serves only once a member dialled it back (loopback allowed
+    // for this test only).
+    for node in [&a, &b, &c] {
+        node.test_local_dialback().unwrap();
+        node.test_no_hole_punch().unwrap();
+    }
     for node in [&b, &c, &stranger] {
         node.test_dial(a_direct.clone());
     }
@@ -1803,6 +2247,7 @@ async fn a_member_relay_serves_bound_members_only() {
 
     // On: a member reserves (retrying while the gate opens), a stranger never.
     a.set_member_relay(true, sync::MEMBER_RELAY_DEFAULT_CAP_MB, true).unwrap();
+    reachable_within(&a, Duration::from_secs(60)).await.expect("A was never dialled back");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !reserved_via(&b, &via_a).await {
         assert!(Instant::now() < deadline, "a member never reserved on the member relay");
@@ -1866,8 +2311,12 @@ async fn members_fall_back_to_a_member_relay_when_our_relay_is_down() {
         node.test_no_hole_punch().unwrap();
     }
     let (d, _) = bound_node_on_events("fb-d", &relay, 34, true, Arc::new(AcceptAll), listen(), vec![], true).await;
+    // R1: A offers itself only once a member dialled it back (loopback is
+    // allowed for this test only).
+    for node in [&a, &b, &c, &d] {
+        node.test_local_dialback().unwrap();
+    }
     a.set_member_relay(true, sync::MEMBER_RELAY_DEFAULT_CAP_MB, true).unwrap();
-    let via_a = direct_addr(&a).await.with(Protocol::P2pCircuit);
 
     // Everyone meets through our relay and binds; A's offer reaches them.
     let deadline = Instant::now() + Duration::from_secs(40);
@@ -1879,6 +2328,9 @@ async fn members_fall_back_to_a_member_relay_when_our_relay_is_down() {
         assert!(Instant::now() < deadline, "the members never met: B sees {sb:?}, C sees {sc:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // A is confirmed reachable, and offers that address.
+    let confirmed = reachable_within(&a, Duration::from_secs(90)).await.expect("A was never dialled back");
+    let via_a = confirmed.with(Protocol::P2p(a.peer_id())).with(Protocol::P2pCircuit);
     // Our relay is up: nobody reserves on the member relay.
     tokio::time::sleep(Duration::from_secs(5)).await;
     for node in [&b, &c, &d] {

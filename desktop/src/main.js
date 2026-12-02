@@ -23,6 +23,7 @@ const { relaysFor, bootstrapFor, logHost, stunFor, stunHost, abuseAddressFor, ab
 const update = require('./update');
 const { createLog } = require('./logfile');
 const metered = require('./metered');
+const power = require('./power');
 const required = require('./required');
 const { createNotifier } = require('./notify');
 const ptt = require('./ptt');
@@ -180,10 +181,9 @@ function lockPayload() {
 }
 
 /** What the page should be showing for this lock state. */
+const OPEN_QUERY = DEMO ? `?demo=${encodeURIComponent(DEMO)}` : '';
 function pageQuery(st) {
-  if (st.pending) return '?locked=pending';
-  if (st.locked && st.path === 'A') return '?locked';
-  return DEMO ? `?demo=${encodeURIComponent(DEMO)}` : '';
+  return applock.pageQuery(st, OPEN_QUERY);
 }
 
 /** State events the core sent while locked (held.js), latest value each. */
@@ -210,13 +210,12 @@ function onLockChange(st) {
   }
   let reloading = false;
   for (const win of BrowserWindow.getAllWindows()) {
-    const want = pageQuery(st);
     const url = win.webContents.getURL();
-    const has = url.includes('?') ? url.slice(url.indexOf('?')) : '';
     // Path B never reloads (it would end the call); everything else loads
-    // the page for its state, which drops whatever it held in memory.
-    if (!(st.locked && st.path === 'B') && sec.isInternalUrl(url) && has !== want) {
-      win.loadURL(`${sec.ORIGIN}/index.html${want}`);
+    // the page for its state, which drops whatever it held in memory. A first
+    // load still on its way (url '') is checked when it finishes.
+    if (sec.isInternalUrl(url) && applock.wrongPage(url, st, OPEN_QUERY)) {
+      win.loadURL(`${sec.ORIGIN}/index.html${pageQuery(st)}`);
       reloading = true;
     } else if (sec.isInternalUrl(url)) {
       win.webContents.send('core:event', 'lock.state', lockPayload());
@@ -282,6 +281,8 @@ function setCoreStatus(status) {
   if (status.state === 'up') appLock.coreUp().catch(() => {});
   // The core keeps the metered flag in memory: tell every core that comes up.
   if (status.state === 'up') sendMetered();
+  // Relay-in-app R1: and the power source, likewise.
+  if (status.state === 'up') sendOnBattery();
   // Required updates (#577): a revoked version may only read and update.
   if (status.state === 'up') checkRequired();
 }
@@ -293,6 +294,18 @@ let meteredWatch = null;
 function sendMetered() {
   if (!core || coreStatus.state !== 'up' || !meteredWatch) return;
   Promise.resolve(core.request('setMetered', { metered: meteredWatch.current() })).catch(() => {});
+}
+
+/** Relay-in-app R1 (RR2): the power-source watch (power.js). */
+let powerWatch = null;
+
+/**
+ * Tells the core whether we're on battery (shell only; the page can't). A
+ * core from before R1 answers bad-request; that changes nothing.
+ */
+function sendOnBattery() {
+  if (!core || coreStatus.state !== 'up' || !powerWatch) return;
+  Promise.resolve(core.request('setOnBattery', { onBattery: powerWatch.current() })).catch(() => {});
 }
 
 // In-app update (B8): on only in an installed copy that has mvs-launcher; the
@@ -794,6 +807,14 @@ function createWindow() {
   });
   // Every load (a reload too) gets the current core status.
   win.webContents.on('did-finish-load', () => {
+    // QA (voice-e2e, dcc1e48): the lock changed while this load was on its
+    // way (e.g. a slow core's "off" right after the 10 s fail-closed start):
+    // load the page for the lock as it is now, never a stale lock screen.
+    const loaded = win.webContents.getURL();
+    if (sec.isInternalUrl(loaded) && applock.wrongPage(loaded, appLock.state, OPEN_QUERY)) {
+      win.loadURL(`${sec.ORIGIN}/index.html${pageQuery(appLock.state)}`);
+      return;
+    }
     flushLink();
     // The page may have missed earlier changes; the preload keeps this for the UI.
     if (sec.isInternalUrl(win.webContents.getURL())) win.webContents.send('core:event', 'core.status', statusForPage(coreStatus));
@@ -827,6 +848,7 @@ app.whenReady().then(async () => {
   if (app.isPackaged) app.setAsDefaultProtocolClient(deeplink.SCHEME, UPDATE ? UPDATE.launcher : process.execPath, ['--']);
   startCore();
   meteredWatch = metered.watchMetered({ onChange: () => sendMetered() });
+  powerWatch = power.watchPower({ powerMonitor, onChange: () => sendOnBattery() });
   // G-78: the first page load already matches the lock (no flash of data).
   await Promise.race([appLock.start(), new Promise((r) => setTimeout(r, applock.START_TIMEOUT_MS))]);
   createWindow();
@@ -855,6 +877,7 @@ app.on('second-instance', (_event, argv) => {
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
   meteredWatch?.stop();
+  powerWatch?.stop();
   callGate.end();
   core?.stop();
 });

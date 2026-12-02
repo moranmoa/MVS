@@ -5977,6 +5977,8 @@ struct PortMap {
     in_flight: usize,
     /// No new attempt before this.
     next_try: Option<Instant>,
+    /// Per transport: no new attempt before this (a refusal, TL B3).
+    retry_at: HashMap<crate::portmap::Proto, Instant>,
     /// Tests only: a fake gateway.
     test_gateway: Option<(std::net::SocketAddr, std::net::Ipv4Addr)>,
 }
@@ -6093,6 +6095,13 @@ impl Task {
             return;
         }
         let now = Instant::now();
+        // A lease that ran out without a renewal: gone, before any gate, so
+        // a wait on another transport never keeps it (TL B3 on #646).
+        let lapsed: Vec<crate::portmap::Proto> =
+            self.port_map.live.iter().filter(|(_, (.., lapses))| now >= *lapses).map(|(proto, _)| *proto).collect();
+        for proto in lapsed {
+            self.portmap_forget(proto);
+        }
         if self.port_map.in_flight > 0 || self.port_map.next_try.is_some_and(|at| now < at) {
             return;
         }
@@ -6106,14 +6115,12 @@ impl Task {
             self.port_map.next_try = Some(now + Duration::from_secs(600));
             return;
         }
-        // A lease that ran out without a renewal: gone (TL B3).
-        let lapsed: Vec<crate::portmap::Proto> =
-            self.port_map.live.iter().filter(|(_, (.., lapses))| now >= *lapses).map(|(proto, _)| *proto).collect();
-        for proto in lapsed {
-            self.portmap_forget(proto);
-        }
         let lease = crate::portmap::LEASE.as_secs() as u32;
         for (proto, port) in self.map_ports() {
+            // Each transport waits out its own refusal (TL B3).
+            if self.port_map.retry_at.get(&proto).is_some_and(|at| now < *at) {
+                continue;
+            }
             let due = self.port_map.live.get(&proto).is_none_or(|(internal, _, renew, _)| now >= *renew || *internal != port);
             if due {
                 // A renewal of the same port reuses the mapping's nonce (B2).
@@ -6155,6 +6162,7 @@ impl Task {
         self.port_map.external = None;
         self.port_map.state = PortMapState::Off;
         self.port_map.next_try = None;
+        self.port_map.retry_at.clear();
     }
 
     fn on_portmap_done(&mut self, (proto, internal, asked, result): PortMapDone) {
@@ -6210,20 +6218,29 @@ impl Task {
                 debug!(external_port = granted.port, "port mapping granted");
             }
             // A failed renewal: the mapping is no longer ours (TL B3).
+            // Per transport (TL B3): a refused UDP (QUIC) mapping never stops
+            // TCP's renewals; the state follows TCP, the port R1 asks with.
             Err(_) if self.port_map.live.contains_key(&proto) => {
                 self.portmap_forget(proto);
-                self.port_map.state = PortMapState::Refused;
-                self.port_map.next_try = Some(now + Duration::from_secs(600));
+                self.port_map.retry_at.insert(proto, now + Duration::from_secs(600));
+                if self.mapped_tcp().is_none() {
+                    self.port_map.state = PortMapState::Refused;
+                }
             }
             Err(crate::portmap::Refusal::Refused) => {
-                self.port_map.state = PortMapState::Refused;
-                self.port_map.next_try = Some(now + Duration::from_secs(1800));
+                self.port_map.retry_at.insert(proto, now + Duration::from_secs(1800));
+                if self.mapped_tcp().is_none() {
+                    self.port_map.state = PortMapState::Refused;
+                }
             }
-            Err(crate::portmap::Refusal::NoAnswer) => {
+            Err(crate::portmap::Refusal::NoAnswer) if self.port_map.live.is_empty() => {
                 // No PCP, NAT-PMP or UPnP here.
                 self.port_map.state = PortMapState::Unavailable;
                 self.port_map.via = None;
                 self.port_map.next_try = Some(now + Duration::from_secs(600));
+            }
+            Err(crate::portmap::Refusal::NoAnswer) => {
+                self.port_map.retry_at.insert(proto, now + Duration::from_secs(600));
             }
         }
     }

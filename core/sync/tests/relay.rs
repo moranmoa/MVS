@@ -1273,6 +1273,11 @@ type MapSeen = Arc<std::sync::Mutex<Vec<(u16, u32, [u8; 12])>>>;
 /// `refuse_renewals`: a second map of a port it already granted (a renewal)
 /// is refused; deletes always pass.
 fn fake_gateway(pcp: bool, lease: u32, refuse_renewals: bool) -> (std::net::SocketAddr, MapSeen) {
+    fake_gateway_udp(pcp, lease, refuse_renewals, false)
+}
+
+/// As [`fake_gateway`]; `refuse_udp`: every UDP map is refused.
+fn fake_gateway_udp(pcp: bool, lease: u32, refuse_renewals: bool, refuse_udp: bool) -> (std::net::SocketAddr, MapSeen) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let at = socket.local_addr().unwrap();
     let seen: MapSeen = Arc::default();
@@ -1287,7 +1292,7 @@ fn fake_gateway(pcp: bool, lease: u32, refuse_renewals: bool) -> (std::net::Sock
                     let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
                     log.lock().unwrap().push((u16::from_be_bytes([buf[40], buf[41]]), lifetime, nonce));
                     let port = (buf[36], u16::from_be_bytes([buf[40], buf[41]]));
-                    let refuse = lifetime > 0 && !granted_ports.insert(port) && refuse_renewals;
+                    let refuse = lifetime > 0 && ((refuse_udp && buf[36] == 17) || (!granted_ports.insert(port) && refuse_renewals));
                     let granted = if lease == 0 || lifetime == 0 { lifetime } else { lease };
                     let mut a = vec![2, 0x81, 0, if refuse { 2 } else { 0 }];
                     a.extend_from_slice(&granted.to_be_bytes());
@@ -1304,7 +1309,7 @@ fn fake_gateway(pcp: bool, lease: u32, refuse_renewals: bool) -> (std::net::Sock
                     let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                     log.lock().unwrap().push((internal, lifetime, [0; 12]));
                     let port = (buf[1], u16::from_be_bytes([buf[4], buf[5]]));
-                    let refuse = lifetime > 0 && !granted_ports.insert(port) && refuse_renewals;
+                    let refuse = lifetime > 0 && ((refuse_udp && op == 1) || (!granted_ports.insert(port) && refuse_renewals));
                     let granted = if lease == 0 || lifetime == 0 { lifetime } else { lease };
                     let mut a = vec![0, 128 + op, 0, if refuse { 2 } else { 0 }, 0, 0, 0, 1];
                     a.extend_from_slice(&buf[4..6]);
@@ -1363,6 +1368,16 @@ async fn port_mappings_are_deleted_with_their_nonce_dropped_when_lapsed_and_at_s
     a.set_member_relay(true, 1024, true).unwrap();
     port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped with a short lease").await;
     port_map_becomes(&a, |s| s == PortMapState::Refused, "kept a mapping whose renewal was refused").await;
+
+    // TL B3: UDP (QUIC) always refused. That must not hold TCP's renewal
+    // back: TCP stays "on" while live, and goes once its renewal fails.
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "not stopped").await;
+    let (gateway, _seen) = fake_gateway_udp(false, 4, true, true);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "a refused UDP hid the TCP mapping").await;
+    port_map_becomes(&a, |s| s == PortMapState::Refused, "a refused UDP held back TCP's renewal").await;
 
     // Shutdown deletes what is mapped.
     let (b, _eb) = bound_node_events("r1b-exit", &relay, 66, true, Arc::new(AcceptAll)).await;

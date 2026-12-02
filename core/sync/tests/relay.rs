@@ -1124,10 +1124,15 @@ async fn a_node_not_publicly_reachable_never_offers_itself_as_a_relay() {
     let (b, _eb) = bound_node_events("r1-nat-b", &relay, 51, true, Arc::new(AcceptAll)).await;
     // A opens the direct connection (so B observes A's address).
     b.test_no_direct_dials().unwrap();
+    b.set_relay_presence_scope([voice_id(50)].into_iter().collect()).unwrap();
     a.set_member_relay(true, 1024, true).unwrap();
     voice_meet(&a, &b, voice_id(50), voice_id(51), true).await;
     assert_eq!(reachable_within(&a, Duration::from_secs(5)).await, None, "loopback was taken as public");
     assert!(!b.test_relay_offers().await.unwrap().contains(&a.peer_id()), "a NAT'd node offered itself");
+    // Relay health (#663): a member that isn't publicly reachable (NAT,
+    // CGNAT) never counts.
+    let got = b.relay_presence().await.unwrap().unwrap();
+    assert!(got.relays.is_empty(), "{got:?}");
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
@@ -1155,11 +1160,33 @@ async fn a_member_dials_back_and_only_then_the_relay_is_offered() {
         a_ports.iter().any(|l| l.iter().nth(1) == addr.iter().nth(1)),
         "confirmed {addr} isn't one of A's listen ports {a_ports:?}"
     );
+    // Relay health (#663, #667): B collects only once the core sets a scope,
+    // and only for members in it.
+    assert_eq!(b.relay_presence().await.unwrap(), None, "collected before the core set a scope");
+    b.set_relay_presence_scope([voice_id(52)].into_iter().collect()).unwrap();
     let start = Instant::now();
     while !b.test_relay_offers().await.unwrap().contains(&a.peer_id()) {
         assert!(start.elapsed() < Duration::from_secs(30), "the confirmed relay was never offered");
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    // The offer, seen in the answers B gets anyway, marks A present now.
+    let start = Instant::now();
+    loop {
+        let got = b.relay_presence().await.unwrap().unwrap();
+        if let Some(stat) = got.relays.first() {
+            assert_eq!((stat.member, stat.current, stat.buckets_present), (voice_id(52), true, 1), "{got:?}");
+            assert_eq!(got.relays.len(), 1);
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "offer not counted: {got:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // A leaves the scope (B lost staff there, or A left): dropped at once.
+    b.set_relay_presence_scope([voice_id(99)].into_iter().collect()).unwrap();
+    assert!(b.relay_presence().await.unwrap().unwrap().relays.is_empty());
+    // Sign-out deletes the log.
+    b.clear_relay_presence().await.unwrap();
+    assert_eq!(b.relay_presence().await.unwrap(), None);
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }

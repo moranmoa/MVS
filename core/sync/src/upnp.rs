@@ -10,6 +10,12 @@
 //! - the mapping: our own port, to our own LAN address, a 3600 s lease,
 //!   the description "MVS"; routers that only take permanent leases
 //!   (error 725) are refused, never mapped forever (PM4).
+//! - SL U1/U2 on #646: `GetSpecificPortMappingEntry` first. A port held by
+//!   another device or program is never mapped over (some routers would,
+//!   silently), and only our own entry (our LAN address, "MVS") is ever
+//!   deleted. Our leftover from before a restart is taken over the next
+//!   time we map, or lapses within its lease; we don't contact the router
+//!   just to clean up while not relaying (PM1).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -245,13 +251,43 @@ pub(crate) async fn service_at(gateway: Ipv4Addr, location: (SocketAddr, String)
 }
 
 /// Maps (or with `lifetime` 0 deletes) `port` through `service`.
+/// Who holds `port` on the router now (SL U1/U2 on #646).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Holder {
+    /// No mapping on that port.
+    Free,
+    /// Ours: our LAN address and our description.
+    Us,
+    /// Someone else's (another device, or another program).
+    Other,
+}
+
+/// `GetSpecificPortMappingEntry`: is `port` free, ours or another's? A
+/// "no such entry" fault (714) is free; any other failure is `None`.
+pub(crate) async fn holder(service: &Service, client: Ipv4Addr, protocol: &str, port: u16) -> Option<Holder> {
+    let args = [("NewRemoteHost", String::new()), ("NewExternalPort", port.to_string()), ("NewProtocol", protocol.to_string())];
+    let (status, body) = http(service.host, soap(service, "GetSpecificPortMappingEntry", &args)).await?;
+    if status != 200 {
+        return (tag(&body, "errorCode") == Some("714")).then_some(Holder::Free);
+    }
+    let ours = tag(&body, "NewInternalClient") == Some(client.to_string().as_str())
+        && tag(&body, "NewPortMappingDescription") == Some(DESCRIPTION);
+    Some(if ours { Holder::Us } else { Holder::Other })
+}
+
 pub(crate) async fn map_with(service: &Service, client: Ipv4Addr, proto: Proto, port: u16, lifetime: u32) -> Result<Granted, Refusal> {
     let protocol = match proto {
         Proto::Tcp => "TCP",
         Proto::Udp => "UDP",
     }
     .to_string();
+    let held = holder(service, client, &protocol, port).await;
     if lifetime == 0 {
+        // U2: only our own entry is ever deleted; none, or another's, is
+        // left alone (nothing of ours to remove).
+        if held != Some(Holder::Us) {
+            return Ok(Granted { external: Ipv4Addr::UNSPECIFIED, port, lifetime: Duration::ZERO, via: Via::Upnp, nonce: [0; 12] });
+        }
         let args = [("NewRemoteHost", String::new()), ("NewExternalPort", port.to_string()), ("NewProtocol", protocol)];
         let (status, _) = http(service.host, soap(service, "DeletePortMapping", &args)).await.ok_or(Refusal::NoAnswer)?;
         return if status == 200 {
@@ -259,6 +295,12 @@ pub(crate) async fn map_with(service: &Service, client: Ipv4Addr, proto: Proto, 
         } else {
             Err(Refusal::Refused)
         };
+    }
+    // U1: another's mapping on that port is never overwritten (some routers
+    // would, silently); an unknown answer is a refusal too.
+    match held {
+        Some(Holder::Free | Holder::Us) => {}
+        Some(Holder::Other) | None => return Err(Refusal::Refused),
     }
     let (status, body) =
         http(service.host, soap(service, "GetExternalIPAddress", &[])).await.ok_or(Refusal::NoAnswer)?;
@@ -353,10 +395,19 @@ mod tests {
     /// A fake IGD on loopback: description, external address, add and
     /// delete; `add_status` is what AddPortMapping answers.
     async fn fake_igd(add_status: u16) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        fake_igd_held(add_status, None).await
+    }
+
+    /// The fake IGD, with the port already held by (client, description).
+    async fn fake_igd_held(
+        add_status: u16,
+        held: Option<(&'static str, &'static str)>,
+    ) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
         let log = seen.clone();
+        let mut holder: Option<(String, String)> = held.map(|(c, d)| (c.to_string(), d.to_string()));
         tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = listener.accept().await else { return };
@@ -367,11 +418,23 @@ mod tests {
                     (200, "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></service></root>".to_string())
                 } else if req.contains("#GetExternalIPAddress") {
                     (200, "<s:Envelope><s:Body><u:R><NewExternalIPAddress>203.0.113.9</NewExternalIPAddress></u:R></s:Body></s:Envelope>".to_string())
+                } else if req.contains("#GetSpecificPortMappingEntry") {
+                    match &holder {
+                        Some((client, desc)) => (200, format!(
+                            "<s:Envelope><s:Body><u:R><NewInternalClient>{client}</NewInternalClient>\
+                             <NewPortMappingDescription>{desc}</NewPortMappingDescription></u:R></s:Body></s:Envelope>"
+                        )),
+                        None => (500, "<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>714</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>".to_string()),
+                    }
                 } else if req.contains("#AddPortMapping") {
                     log.lock().unwrap().push(req.clone());
+                    if add_status == 200 {
+                        holder = Some((tag(&req, "NewInternalClient").unwrap_or("").to_string(), DESCRIPTION.to_string()));
+                    }
                     (add_status, String::new())
                 } else if req.contains("#DeletePortMapping") {
                     log.lock().unwrap().push(req.clone());
+                    holder = None;
                     (200, String::new())
                 } else {
                     (404, String::new())
@@ -402,5 +465,32 @@ mod tests {
         let service = service_at(gw, (at, "/desc.xml".into())).await.unwrap();
         assert_eq!(map_with(&service, lan, Proto::Tcp, 4100, 3600).await, Err(Refusal::Refused));
         assert_eq!(seen.lock().unwrap().len(), 1, "no second try with a permanent lease");
+    }
+
+    /// SL U1/U2 on #646: another's mapping on the port is never overwritten
+    /// nor deleted; only our own (our LAN address and "MVS") is.
+    #[tokio::test]
+    async fn only_our_own_mapping_is_made_over_or_deleted() {
+        let gw = Ipv4Addr::LOCALHOST;
+        let lan = Ipv4Addr::new(192, 168, 1, 5);
+        // Another device holds the port: refused, nothing sent.
+        let (at, seen) = fake_igd_held(200, Some(("192.168.1.9", "Game console"))).await;
+        let service = service_at(gw, (at, "/desc.xml".into())).await.unwrap();
+        assert_eq!(map_with(&service, lan, Proto::Tcp, 4100, 3600).await, Err(Refusal::Refused));
+        assert!(map_with(&service, lan, Proto::Tcp, 4100, 0).await.is_ok(), "a delete of nothing of ours");
+        assert!(seen.lock().unwrap().is_empty(), "touched another's mapping: {:?}", seen.lock().unwrap());
+        // Our address, but another program's description: left alone too.
+        let (at, seen) = fake_igd_held(200, Some(("192.168.1.5", "Some app"))).await;
+        let service = service_at(gw, (at, "/desc.xml".into())).await.unwrap();
+        assert_eq!(map_with(&service, lan, Proto::Tcp, 4100, 3600).await, Err(Refusal::Refused));
+        assert!(map_with(&service, lan, Proto::Tcp, 4100, 0).await.is_ok());
+        assert!(seen.lock().unwrap().is_empty());
+        // Our own leftover (a restart): taken over, then deleted.
+        let (at, seen) = fake_igd_held(200, Some(("192.168.1.5", "MVS"))).await;
+        let service = service_at(gw, (at, "/desc.xml".into())).await.unwrap();
+        assert!(map_with(&service, lan, Proto::Tcp, 4100, 3600).await.is_ok());
+        assert!(map_with(&service, lan, Proto::Tcp, 4100, 0).await.is_ok());
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].contains("#AddPortMapping") && seen[1].contains("#DeletePortMapping"), "{seen:?}");
     }
 }

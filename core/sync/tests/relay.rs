@@ -1214,9 +1214,11 @@ async fn a_forged_dial_back_answer_is_never_believed() {
     voice_meet(&a, &b, voice_id(56), voice_id(57), true).await;
     // While A's ask to B is pending, A punches nothing with B (SL on #565),
     // so no punched connection can pass for B's probe.
+    // A punch at meeting delays the ask by up to 30 s (no ask within 30 s
+    // of a punch event with that helper).
     let start = Instant::now();
     while a.test_punch_open(b.peer_id()).await.unwrap() || a.relay_reachable().await.unwrap().is_some() {
-        assert!(start.elapsed() < Duration::from_secs(20), "A kept punching with the helper it asked");
+        assert!(start.elapsed() < Duration::from_secs(45), "A kept punching with the helper it asked");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(reachable_within(&a, Duration::from_secs(20)).await, None, "a forged answer was believed");

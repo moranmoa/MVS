@@ -203,7 +203,10 @@ pub trait Network: Send + Sync {
     /// or an admin, set on every tick. Sync collects and keeps nothing for
     /// anyone else, drops what it holds for those who leave the scope, and
     /// an empty scope means collect and keep nothing. Sign-out and a purged
-    /// server shrink it (sync also deletes its log on sign-out).
+    /// server shrink it (sync also deletes its log on sign-out). "Never set
+    /// since start" isn't "empty" (TL on #667): until the core's first call,
+    /// sync keeps its persisted log as it is (it collects nothing new), or
+    /// every restart would wipe a day of data.
     fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
         let _ = members;
     }

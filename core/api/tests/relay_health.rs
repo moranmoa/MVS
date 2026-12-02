@@ -159,3 +159,34 @@ fn a_kicked_relay_does_not_count() {
     assert_eq!(health.colour, RelayColour::Fair);
     assert!(!world.network.relay_scope().contains(&six[0]), "the kicked member leaves the scope");
 }
+
+/// TL on #667: when a server closes, a chip that was showing goes at once
+/// (one `null`), not at the next reload.
+#[test]
+fn a_closed_server_drops_its_chip_at_once() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let six = relays(&world, &server, 6);
+    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    owner.core.sync_now().unwrap();
+    assert!(owner.core.relay_health(&server.id).unwrap().is_some());
+    // The relays post a profile with the caps, so the close isn't held back.
+    let id = ServerId::from_bytes(hex::decode(&server.id).unwrap().try_into().unwrap());
+    for i in 0..6u8 {
+        let key = SigningKey::from_bytes(&[100 + i; 32]);
+        let deps: Vec<RecordId> =
+            world.network.fetch(id).iter().filter(|r| r.scope() == Scope::Control).map(|r| r.id()).collect();
+        let text = r#"{"mvs":"mvs/profile/v1","displayName":"Relay","caps":["server-lifecycle-v1","reactions-v1","channel-topic-v1","adult-keys-v1","server-meta-v1","lv:1"]}"#;
+        let post = authority::sign_control(&key, id, 2, deps, 2, &authority::Action::Post { text: text.into() }).unwrap();
+        world.network.publish(&post);
+    }
+    owner.core.sync_now().unwrap();
+    owner.events.take();
+    owner.core.close_server(&server.id).unwrap();
+    owner.core.sync_now().unwrap();
+    assert_eq!(changes(&owner, &server), [None], "one null, before the next tick");
+    owner.core.sync_now().unwrap();
+    assert!(changes(&owner, &server).is_empty(), "once");
+}

@@ -4360,9 +4360,12 @@ impl Inner {
         let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
         for server in self.db.servers()? {
             if self.db.closed_at(server)?.is_some() {
-                // A closed server shows no chip.
-                self.relay_health.remove(&server);
-                self.relay_staff.remove(&server);
+                // A closed server shows no chip: one `null`, at once, if a
+                // chip may be showing (TL on #667).
+                let had = self.relay_health.remove(&server).is_some();
+                if self.relay_staff.remove(&server) == Some(true) && had {
+                    events.push(Event::RelayHealthChanged { server_id: model::hex_id(server.as_bytes()), health: None });
+                }
                 continue;
             }
             self.load(server)?;

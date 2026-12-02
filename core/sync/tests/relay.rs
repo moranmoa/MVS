@@ -1264,6 +1264,206 @@ async fn a_slow_helper_keeps_the_punch_gate_closed_until_its_answer_settles() {
     b.shutdown().await.unwrap();
 }
 
+/// R1b: a map request a fake gateway saw: internal port, lifetime asked (0
+/// deletes), and the PCP nonce (zeros for NAT-PMP).
+type MapSeen = Arc<std::sync::Mutex<Vec<(u16, u32, [u8; 12])>>>;
+
+/// R1b: a fake gateway on loopback, from 203.0.113.9. `pcp`: it speaks PCP
+/// (else NAT-PMP only). `lease`: the lifetime it grants (0: as asked).
+/// `refuse_renewals`: a second map of a port it already granted (a renewal)
+/// is refused; deletes always pass.
+fn fake_gateway(pcp: bool, lease: u32, refuse_renewals: bool) -> (std::net::SocketAddr, MapSeen) {
+    fake_gateway_udp(pcp, lease, refuse_renewals, false, false)
+}
+
+/// As [`fake_gateway`]; `refuse_udp`: every UDP map is refused.
+fn fake_gateway_udp(pcp: bool, lease: u32, refuse_renewals: bool, refuse_udp: bool, silent_renewals: bool) -> (std::net::SocketAddr, MapSeen) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = socket.local_addr().unwrap();
+    let seen: MapSeen = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 128];
+        let mut granted_ports = std::collections::HashSet::new();
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let reply: Vec<u8> = match (len, buf[0], buf[1]) {
+                (60, 2, 1) if pcp => {
+                    let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
+                    log.lock().unwrap().push((u16::from_be_bytes([buf[40], buf[41]]), lifetime, nonce));
+                    let port = (buf[36], u16::from_be_bytes([buf[40], buf[41]]));
+                    let refuse = lifetime > 0 && ((refuse_udp && buf[36] == 17) || (!granted_ports.insert(port) && refuse_renewals));
+                    let granted = if lease == 0 || lifetime == 0 { lifetime } else { lease };
+                    let mut a = vec![2, 0x81, 0, if refuse { 2 } else { 0 }];
+                    a.extend_from_slice(&granted.to_be_bytes());
+                    a.extend_from_slice(&[0; 16]);
+                    a.extend_from_slice(&buf[24..42]);
+                    a.extend_from_slice(&buf[40..42]);
+                    a.extend_from_slice(&std::net::Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped().octets());
+                    a
+                }
+                (60, 2, _) => vec![0, 129, 0, 1],
+                (2, 0, 0) => vec![0, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 9],
+                (12, 0, op @ (1 | 2)) => {
+                    let internal = u16::from_be_bytes([buf[4], buf[5]]);
+                    let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    log.lock().unwrap().push((internal, lifetime, [0; 12]));
+                    let port = (buf[1], u16::from_be_bytes([buf[4], buf[5]]));
+                    let renewal = lifetime > 0 && !granted_ports.insert(port);
+                    if renewal && silent_renewals {
+                        continue;
+                    }
+                    let refuse = lifetime > 0 && ((refuse_udp && op == 1) || (renewal && refuse_renewals));
+                    let granted = if lease == 0 || lifetime == 0 { lifetime } else { lease };
+                    let mut a = vec![0, 128 + op, 0, if refuse { 2 } else { 0 }, 0, 0, 0, 1];
+                    a.extend_from_slice(&buf[4..6]);
+                    a.extend_from_slice(&buf[4..6]);
+                    a.extend_from_slice(&granted.to_be_bytes());
+                    a
+                }
+                _ => continue,
+            };
+            let _ = socket.send_to(&reply, from);
+        }
+    });
+    (at, seen)
+}
+
+/// R1b: a NAT-PMP-only gateway that grants everything as asked.
+fn fake_natpmp_gateway() -> (std::net::SocketAddr, MapSeen) {
+    fake_gateway(false, 0, false)
+}
+
+/// R1b (TL B2-B4, SL on #646): a PCP delete carries the mapping's own
+/// nonce; a renewal the router refuses drops the mapping; shutdown deletes
+/// what is mapped.
+#[tokio::test(flavor = "multi_thread")]
+async fn port_mappings_are_deleted_with_their_nonce_dropped_when_lapsed_and_at_shutdown() {
+    use sync::PortMapState;
+    let (relay, _relay) = voice_relay();
+    // PCP: the delete reuses the map's nonce.
+    let (a, _ea) = bound_node_events("r1b-pcp", &relay, 65, true, Arc::new(AcceptAll)).await;
+    let (gateway, seen) = fake_gateway(true, 0, false);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_port_map(true).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped over PCP").await;
+    a.set_member_relay(false, 1024, true).unwrap();
+    let start = Instant::now();
+    while !seen.lock().unwrap().iter().any(|(_, lifetime, _)| *lifetime == 0) {
+        assert!(start.elapsed() < Duration::from_secs(5), "no PCP delete");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    {
+        let seen = seen.lock().unwrap();
+        // TCP and UDP (QUIC) may share a port number: each delete must
+        // carry the nonce of a map of its port.
+        for (port, _, nonce) in seen.iter().filter(|(_, l, _)| *l == 0) {
+            assert!(
+                seen.iter().any(|(p, l, n)| *l > 0 && p == port && n == nonce),
+                "a delete without its mapping's nonce"
+            );
+        }
+    }
+
+    // A 4 s lease, then the router refuses the renewal: the mapping goes.
+    let (gateway, _seen) = fake_gateway(false, 4, true);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped with a short lease").await;
+    port_map_becomes(&a, |s| s == PortMapState::Refused, "kept a mapping whose renewal was refused").await;
+
+    // TL B3: UDP (QUIC) always refused. That must not hold TCP's renewal
+    // back: TCP stays "on" while live, and goes once its renewal fails.
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "not stopped").await;
+    let (gateway, _seen) = fake_gateway_udp(false, 4, true, true, false);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "a refused UDP hid the TCP mapping").await;
+    port_map_becomes(&a, |s| s == PortMapState::Refused, "a refused UDP held back TCP's renewal").await;
+
+    // SL on #646: a lease that lapses while its renewal goes unanswered is
+    // dropped on time (not when the renewal gives up), and not "on".
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "not stopped").await;
+    let (gateway, _seen) = fake_gateway_udp(false, 4, false, true, true);
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped").await;
+    port_map_becomes(&a, |s| !matches!(s, PortMapState::On { .. }), "a lapsed lease stayed on").await;
+    assert_eq!(a.relay_reachable().await.unwrap(), None);
+
+    // Shutdown deletes what is mapped.
+    let (b, _eb) = bound_node_events("r1b-exit", &relay, 66, true, Arc::new(AcceptAll)).await;
+    let (gateway, seen) = fake_natpmp_gateway();
+    b.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    b.set_port_map(true).unwrap();
+    b.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&b, |s| matches!(s, PortMapState::On { .. }), "never mapped").await;
+    b.shutdown().await.unwrap();
+    assert!(seen.lock().unwrap().iter().any(|(_, lifetime, _)| *lifetime == 0), "no delete at shutdown");
+    a.shutdown().await.unwrap();
+}
+
+async fn port_map_becomes(node: &Node, want: impl Fn(sync::PortMapState) -> bool, why: &str) {
+    let start = Instant::now();
+    while !want(node.port_map_state().await.unwrap()) {
+        assert!(start.elapsed() < Duration::from_secs(15), "{why}: {:?}", node.port_map_state().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// R1b (PM1, PM4, PM5): a node maps its listen port only while it is meant
+/// to relay and the core asked; relaying off, or relay-only, deletes it at
+/// once, and nothing is mapped while relay-only. A mapping alone confirms
+/// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_router_port_is_mapped_only_while_relaying_and_removed_after() {
+    use sync::PortMapState;
+    let (relay, _relay) = voice_relay();
+    let (a, _ea) = bound_node_events("r1b-map", &relay, 64, true, Arc::new(AcceptAll)).await;
+    let (gateway, seen) = fake_natpmp_gateway();
+    a.test_port_map_gateway(gateway, std::net::Ipv4Addr::LOCALHOST).unwrap();
+    let deletes = || seen.lock().unwrap().iter().filter(|(_, lifetime, _)| *lifetime == 0).count();
+
+    // Asked for, but not relaying: nothing.
+    a.set_port_map(true).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(seen.lock().unwrap().is_empty(), "mapped while not relaying");
+
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "never mapped").await;
+    assert!(seen.lock().unwrap().iter().all(|(_, lifetime, _)| *lifetime == 3600));
+    assert_eq!(a.relay_reachable().await.unwrap(), None, "a mapping alone is no proof (PM5)");
+
+    // Relaying off: deleted.
+    a.set_member_relay(false, 1024, true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped with relaying off").await;
+    let start = Instant::now();
+    while deletes() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "no delete sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Relay-only: deleted, and nothing is mapped while it lasts.
+    a.set_member_relay(true, 1024, true).unwrap();
+    port_map_becomes(&a, |s| matches!(s, PortMapState::On { .. }), "not mapped again").await;
+    let before = deletes();
+    a.set_relay_only(true).unwrap();
+    port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped while relay-only").await;
+    let start = Instant::now();
+    while deletes() == before {
+        assert!(start.elapsed() < Duration::from_secs(5), "no delete on relay-only");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let maps = seen.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(seen.lock().unwrap().len(), maps, "asked the router while relay-only");
+    assert_eq!(a.port_map_state().await.unwrap(), PortMapState::Off);
+    a.shutdown().await.unwrap();
+}
+
 /// RR2: a relay-only node never asks, never serves, and never offers itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_only_node_never_becomes_a_relay() {

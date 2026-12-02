@@ -90,7 +90,7 @@ The hint is always visible under the switch (it's the consent text, PM1).
   - body when unreachable, `portMap.ask.unreachable`: `חברי השרתים לא מצליחים להגיע למחשב הזה מבחוץ כרגע, ולכן הוא לא משמש להם כממסר. פתיחת פורט בנתב יכולה לפתור את זה.` / `Members can't reach this computer from outside right now, so it isn't relaying for them. Opening a port on your router can fix that.`
   - body after turning relaying on, `portMap.ask.upgrade`: `הממסר לחברי השרתים פועל. פתיחת פורט בנתב תאפשר לחברי השרתים להגיע למחשב הזה ישירות.` / `You've turned on relaying. Opening a port on your router lets members reach this computer directly.`
   - then `portMap.hint` (the consent text), always.
-  - buttons: `portMap.ask.yes` `פתיחת פורט` / `Open a port` and `portMap.ask.no` `לא עכשיו` / `Not now`, with the initial focus on "לא עכשיו". "לא עכשיו" stores that the ask was seen; the switch in §3 stays the way to turn it on later.
+  - buttons: `portMap.ask.yes` `פתיחת פורט` / `Open a port` and `portMap.ask.no` `לא עכשיו` / `Not now`, with the initial focus on "לא עכשיו". "לא עכשיו" stores that the ask was seen; the switch in §3 stays the way to turn it on later. Closing the dialog without choosing (Escape or ×) stores nothing: the ask is hidden until the next start of the app, and may show again then.
 - **Diagnostics panel** (G-81 panel style): one row, `מיפוי פורט: ⁨{state}⁩` / `Port mapping: {state}`, where state is one of `פועל` / `כבוי` / `נכשל (הנתב סירב)` / `לא אפשרי` (en `on` / `off` / `failed (router refused)` / `not possible`). No addresses.
 
 ## 4. "My address in invite links" (RR3, RR4, TL 1)

@@ -5,7 +5,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { FormattedMessage, useIntl } from 'react-intl';
 import { useAppStore } from '../../app/App';
 import { useStore } from '../../app/store';
-import { Dialog } from '../../components/common';
+import { Dialog, ltrTag } from '../../components/common';
 import { useCore, type MemberRelay, type MemberRelaySetting, type PortMapState } from '../../core';
 import { MEMBER_RELAY_CAP_MAX_MB, MEMBER_RELAY_CAP_MIN_MB } from '../../core/sanitize';
 
@@ -215,7 +215,7 @@ function PortMapSetting({ relay }: { relay: MemberRelay }) {
           <FormattedMessage
             // "on" isn't "reachable" (PM5): checking until R1 proves it.
             id={portStatusId(pm.state, relay.reachable)}
-            values={{ port: 'port' in pm.state && pm.state.port !== undefined ? String(pm.state.port) : '', ltr: (c) => <bdi dir="ltr">{c}</bdi> }}
+            values={{ port: 'port' in pm.state && pm.state.port !== undefined ? String(pm.state.port) : '', ltr: ltrTag() }}
           />
         </p>
       )}
@@ -377,7 +377,7 @@ function DailyCap({ relay }: { relay: MemberRelay }) {
       )}
       <p id="member-relay-cap-range" className={failed ? 'error small' : 'muted small'} role={failed ? 'alert' : undefined}>
         {/* UX: each value isolated LTR; "מ-" and "עד" stay outside (en's string has no tags). */}
-        <FormattedMessage id="memberRelay.capRange" values={{ ltr: (c) => <bdi dir="ltr">{c}</bdi> }} />
+        <FormattedMessage id="memberRelay.capRange" values={{ ltr: ltrTag() }} />
       </p>
     </div>
   );

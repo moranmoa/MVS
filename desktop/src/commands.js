@@ -31,6 +31,11 @@ const COMMANDS = Object.freeze({
   joinServer: ['link'],
   cancelJoin: ['link'],
   renameServer: ['serverId', 'name'],
+  setAgeRestriction: ['serverId', 'ageRestriction'],
+  countAgeAffected: ['serverId', 'ageRestriction'],
+  // G-51 server icon and description
+  setServerIcon: ['serverId', 'dataUrl'],
+  setServerDescription: ['serverId', 'description'],
   leaveServer: ['serverId'],
   closeServer: ['serverId'],
   getUpdateNeeded: ['serverId', 'cap'],
@@ -55,6 +60,11 @@ const COMMANDS = Object.freeze({
   kickMember: ['serverId', 'userId'],
   listRemovedMembers: ['serverId'],
   undoKick: ['serverId', 'userId'],
+  // G-48: report to the owners (core #515)
+  reportContent: ['serverId', 'target', 'reason', 'text'],
+  listReports: ['serverId'],
+  dismissReport: ['reportId'],
+  getReportEvidence: ['reportId'],
   // Device link (device-link-slice.md)
   startDeviceLink: [],
   cancelDeviceLink: [],
@@ -79,6 +89,8 @@ const COMMANDS = Object.freeze({
   setMuted: ['muted'],
   setDeafened: ['deafened'],
   sendSignal: ['to', 'kind', 'payload'],
+  // G-81 B (#556): the participants with a live LAN WebRTC connection; the core sends B to the rest.
+  setCallWebrtcPeers: ['identities'],
   // App
   getStorageUsage: [],
   setStorageLimit: ['bytes'],
@@ -91,6 +103,7 @@ const COMMANDS = Object.freeze({
   getMemberRelay: [],
   setMemberRelay: ['setting'],
   setMemberRelayCap: ['mb'],
+  setPortMap: ['on'],
   markMemberRelayDisclosureSeen: [],
   restartToUpdate: [],
 });

@@ -31,6 +31,18 @@ MVS_LIVE_SMOKE_OK="<the manager's OK for this run>" TAG=v0.3.0 bash qa/live-smok
 
 Up to v0.3.0, the joiner's first `sendMessage` right after a join got `not-allowed` once, and worked about 0.5 s later. #285 fixed this in v0.3.1. `live.mjs` now reports each round's first send as `OK`, or as `FAIL` with the number of refusals. It still retries for up to 60 s, so the remaining rounds can run.
 
+## The channel-key wait (#288)
+
+Since #288, a member's first send right after a join can return at once as `pending-…`: the core holds it until a moderator's re-key brings the channel key, then sends it and fires `message.updated` with `replaces`. Before this split, B→A included that wait.
+
+`live.mjs` now times the two apart:
+- **B key wait:** from `sendMessage` to the `replaces` update, or "not held" when the send was not pending.
+- **B→A and A→B:** from the moment the message really went out to the moment the other side lists it.
+
+A held send that fails or waits over 150 s ends the round as a FAIL. `rows-a.json` has `bKeyWait`, `bToA`, `aToB` and `aKeyWait` (always null, since an owner never gets a pending send).
+
+Results before this change (up to v0.6.0) count B→A with the key wait in.
+
 ## Results
 
 - **v0.3.0, 2026-11-10:** 10/10 joins in 0.5–2.7 s. First message B→A 104–291 ms, A→B 106–303 ms.

@@ -15,6 +15,11 @@ import type {
   Invite,
   RemovedMember,
   BlockedUser,
+  ReportEvidence,
+  ReportReason,
+  ReportReceipt,
+  ReportSummary,
+  ReportTargetInput,
   JoinStatus,
   Member,
   Message,
@@ -26,6 +31,7 @@ import type {
   ServerSummary,
   StorageUsage,
   UpdateChannel,
+  UpdateGate,
   UpdateInfo,
   CoreStatus,
   CallState,
@@ -117,6 +123,29 @@ export interface CoreCommands {
    * trimmed, 1–100 characters, no bidi or control characters (`bad-request`).
    */
   renameServer(serverId: Id, name: string): Promise<ServerSummary>;
+  /**
+   * G-52 (core design #590): the owner changes the server's age limit and
+   * the core re-keys the channels at once. Returns the updated summary; then
+   * server.updated. The current value is a no-op. Errors: not-allowed (not
+   * the owner), too-young (18+ from an owner under 18), update-needed
+   * (nothing changes), not-found, bad-request.
+   */
+  setAgeRestriction(serverId: Id, ageRestriction: AgeRestriction): Promise<ServerSummary>;
+  /**
+   * G-52: how many current members (not me) would lose access at this limit:
+   * those without an 18+ claim; 0 for 'none' and '16+'. No names. Owner and
+   * admins only (not-allowed otherwise). Asked when the raise dialog opens.
+   */
+  countAgeAffected(serverId: Id, ageRestriction: AgeRestriction): Promise<{ count: number }>;
+  /**
+   * G-51: set (a PNG/WebP data URL, at most 128 px and 8 KiB) or clear (null) the
+   * icon. Errors: bad-request, not-allowed (owner or admin only), not-found,
+   * rate-limited (once per 10 minutes from this device; clearing is never
+   * limited), update-needed (a member lacks server-meta-v1).
+   */
+  setServerIcon(serverId: Id, dataUrl: string | null): Promise<ServerSummary>;
+  /** G-51: set or clear (empty) the description: up to 500 code points and 5 lines. Same errors, no rate limit. */
+  setServerDescription(serverId: Id, description: string): Promise<ServerSummary>;
   /** Any member but the owner; never `update-needed`. Then `server.removed { reason: 'left' }`. */
   leaveServer(serverId: Id): Promise<void>;
   /** Owner only, for good. Then `server.closed`; 30 days later `server.removed { reason: 'closed' }`. */
@@ -126,7 +155,7 @@ export interface CoreCommands {
    * `'reactions-v1'`: reactions (G-26). Any other cap is `bad-request`. Empty
    * when the gate is open.
    */
-  getUpdateNeeded(serverId: Id, cap?: 'reactions-v1'): Promise<Id[]>;
+  getUpdateNeeded(serverId: Id, cap?: 'reactions-v1' | 'server-meta-v1'): Promise<Id[]>;
   /**
    * Invites (#214), moderator and up (`not-allowed` below). `expiresMs` is the last
    * moment a join is accepted (ms since epoch; absent = never, `bad-request` if
@@ -179,6 +208,22 @@ export interface CoreCommands {
    * (it isn't made a member). `not-allowed` for anyone else or someone not removed.
    */
   undoKick(serverId: Id, userId: Id): Promise<void>;
+  /**
+   * G-48 (core #515): reports a message or member to the server's owner and
+   * admins, signed by me. `text`: one line, up to 280 characters. Errors:
+   * bad-request, not-found, not-allowed (myself, or not a member),
+   * rate-limited, already-reported (30 days), no-recipient. Then report.status.
+   */
+  reportContent(serverId: Id, target: ReportTargetInput, reason: ReportReason, text?: string): Promise<ReportReceipt>;
+  /** G-48: owner and admins only (not-allowed otherwise): the reports I hold, newest first. */
+  listReports(serverId: Id): Promise<ReportSummary[]>;
+  /** G-48: my own triage, on this device only. */
+  dismissReport(reportId: Id): Promise<null>;
+  /**
+   * G-48: the reported message, on an explicit click only. not-allowed for
+   * reasons 5 and 6 without an 18+ claim; bad-request when it doesn't check out.
+   */
+  getReportEvidence(reportId: Id): Promise<ReportEvidence>;
   // Device link (device-link-slice.md)
   /** New device: a one-time link (5 minutes); replaces an earlier one. Progress comes as deviceLink.state. */
   startDeviceLink(): Promise<DeviceLinkOffer>;
@@ -229,6 +274,8 @@ export interface CoreCommands {
   setDeafened(deafened: boolean): Promise<null>;
   /** For the voice engine only (ui/src/voice). Payload at most 12 KiB. */
   sendSignal(to: Id, kind: CallSignal['kind'], payload: string): Promise<null>;
+  /** G-81 B (#556): the participants I have a live LAN WebRTC connection with (at most 5); the core sends B to the rest. */
+  setCallWebrtcPeers(identities: Id[]): Promise<null>;
 
   // App
   getStorageUsage(): Promise<StorageUsage>;
@@ -250,6 +297,8 @@ export interface CoreCommands {
   setMemberRelay(setting: MemberRelaySetting): Promise<MemberRelay>;
   /** The daily cap in MB (256–51200); bad-request outside it. */
   setMemberRelayCap(mb: number): Promise<MemberRelay>;
+  /** R1b: the router port mapping, from the switch (its hint is the consent text) or the one-time ask. Any call answers the ask. */
+  setPortMap(on: boolean): Promise<MemberRelay>;
   /** The one-time disclosure was acknowledged ("OK"). */
   markMemberRelayDisclosureSeen(): Promise<null>;
   restartToUpdate(): Promise<void>;
@@ -261,7 +310,7 @@ export interface CoreEvents {
   'server.added': ServerSummary;
   'server.updated': ServerSummary;
   /** `reason` is absent for a kick. */
-  'server.removed': { serverId: Id; reason?: 'left' | 'closed' };
+  'server.removed': { serverId: Id; reason?: 'left' | 'closed' | 'age' };
   /** The owner closed it: it stays listed, read-only (`ServerSummary.closed`). */
   'server.closed': { serverId: Id };
   'channel.updated': Channel;
@@ -270,6 +319,10 @@ export interface CoreEvents {
   'members.changed': { serverId: Id; members: Member[] };
   /** G-47: the whole list of blocked accounts, after any change. */
   'blocks.changed': { blocked: BlockedUser[] };
+  /** G-48: a report reached me as staff. Never carries the evidence. */
+  'report.received': { serverId: Id; report: ReportSummary };
+  /** G-48: my report's delivery: staff who have it, and who it still waits for. */
+  'report.status': { reportId: Id; delivered: number; pending: number };
   'message.added': Message;
   'message.updated': Message;
   'join.status': JoinStatus;
@@ -278,6 +331,8 @@ export interface CoreEvents {
   'update.installed': { version: string; notes: string | null };
   /** Once, after the launcher went back to the previous version. */
   'update.rolledBack': { failed: string; running: string };
+  /** Desktop shell (#577, #626): the required-update gate's state. */
+  'update.gate': UpdateGate;
   /** e.g. after a kick: the server's encryption was renewed. */
   /** rekey-waiting: a message held for its key failed; sending there waits for a moderator's re-key. */
   'notice': { kind: 'encryption-renewed' | 'rekey-waiting'; serverId: Id };
@@ -319,4 +374,12 @@ export type Unsubscribe = () => void;
 
 export interface CoreApi extends CoreCommands {
   on<E extends CoreEventName>(event: E, handler: (payload: CoreEvents[E]) => void): Unsubscribe;
+  // Not core commands: main answers these itself (window.mvs.updateGate / checkUpdate, #586).
+  /** Desktop shell (#577): the required-update gate now (also the `update.gate` event). Not required outside the shell. */
+  getUpdateGate(): Promise<UpdateGate>;
+  /**
+   * The required banner's Retry: main asks the core to check now, at most
+   * every 30 s. 'ok', 'too-soon', or the core's code ('offline', 'check-clock', …).
+   */
+  checkUpdate(): Promise<string>;
 }

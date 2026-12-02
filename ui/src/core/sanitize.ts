@@ -17,11 +17,15 @@ import type {
   Invite,
   RemovedMember,
   BlockedUser,
+  ReportEvidence,
+  ReportSummary,
+  ReportTarget,
   JoinStatus,
   Member,
   Message,
   MessageRange,
   ServerSummary,
+  CallPath,
   CallState,
   VoiceRoom,
   CoreSettings,
@@ -32,8 +36,11 @@ import type {
   DeviceLinkState,
   DeviceAdded,
   MemberRelay,
+  PortMap,
   Id,
+  UpdateGate,
 } from './types';
+import { REPORT_REASONS } from './types';
 
 export const NAME_MAX = 32;
 export const SERVER_NAME_MAX = 48;
@@ -219,10 +226,28 @@ export function cleanIdentity(i: Identity): Identity {
   };
 }
 
+/** G-51: a server icon the core could have accepted: PNG or WebP, base64, at most 8 KiB of data. */
+const serverIcon = (raw: unknown): string | undefined =>
+  typeof raw === 'string' && raw.length <= 11_000 && /^data:image\/(?:png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(raw) ? raw : undefined;
+
+/** G-51: plain text, up to 500 code points and 5 lines; controls other than line breaks dropped. */
+function serverDescription(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const lines = cut(raw, 4000)
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .slice(0, 5)
+    .map((l) => stripCommon(l).replace(BIDI_MARKS, '').trimEnd());
+  const text = [...lines.join('\n').trim()].slice(0, 500).join('');
+  return text || undefined;
+}
+
 export function cleanServer(s: ServerSummary): ServerSummary {
   const name = cleanName(s.name, SERVER_NAME_MAX);
+  // G-51: the raw icon and description never pass through; only their cleaned forms below.
+  const { iconDataUrl: _icon, description: _desc, ...rest } = s;
   return {
-    ...s,
+    ...rest,
     name,
     initials: cleanName(s.initials, 2) || graphemes(name)[0] || '?',
     color: safeColor(s.color),
@@ -231,6 +256,10 @@ export function cleanServer(s: ServerSummary): ServerSummary {
     unread: s.unread === true,
     mentions: count(s.mentions),
     closed: s.closed === true,
+    updateNeeded: s.updateNeeded === true,
+    // G-51: only a still PNG or WebP data URL is an icon; anything else is dropped.
+    ...(serverIcon(s.iconDataUrl) ? { iconDataUrl: serverIcon(s.iconDataUrl) } : {}),
+    ...(serverDescription(s.description) ? { description: serverDescription(s.description) } : {}),
   };
 }
 
@@ -276,6 +305,72 @@ export function cleanRemovedMember(r: RemovedMember): RemovedMember | null {
   };
 }
 
+/** G-48: the reporter's note, as the core allows it: one line, 280 characters. */
+export const REPORT_TEXT_MAX = 280;
+const reportText = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  const t = cleanText(raw.replace(/\s+/g, ' '), REPORT_TEXT_MAX, 1).text.trim();
+  return t || undefined;
+};
+
+/**
+ * G-48 (TL on #531): a report's ids are rejected, not truncated, when they
+ * aren't a plain id: 1–128 of letters, digits, '-', '_', ':' or '#' (the
+ * core's are 64 hex; the mock's are named).
+ */
+const REPORT_ID = /^[A-Za-z0-9_:#-]{1,128}$/;
+const reportId = (raw: unknown): string | null => (typeof raw === 'string' && REPORT_ID.test(raw) ? raw : null);
+
+function cleanReportTarget(t: unknown): ReportTarget | null {
+  const x = t as Record<string, unknown> | null;
+  if (x?.kind === 'message') {
+    const messageId = reportId(x.messageId);
+    const channelId = reportId(x.channelId);
+    return messageId && channelId ? { kind: 'message', messageId, channelId } : null;
+  }
+  if (x?.kind === 'member' && typeof x.userId === 'string') return { kind: 'member', userId: cleanHexId(x.userId) };
+  return null;
+}
+
+/** G-48: a report for staff, or null when its reason or target isn't one we know. Never evidence. */
+export function cleanReportSummary(r: ReportSummary): ReportSummary | null {
+  if (!r || typeof r !== 'object') return null;
+  const rid = reportId(r.id);
+  const serverId = reportId(r.serverId);
+  const target = cleanReportTarget(r.target);
+  const reason = REPORT_REASONS.find((x) => x === r.reason);
+  if (!rid || !serverId || !target || !reason) return null;
+  const text = reportText(r.text);
+  return {
+    id: rid,
+    serverId,
+    reporterId: cleanHexId(r.reporterId),
+    target,
+    reportedId: cleanHexId(r.reportedId),
+    reason,
+    ...(text ? { text } : {}),
+    ts: when(r.ts) ?? 0,
+    receivedAt: when(r.receivedAt) ?? 0,
+    dismissed: r.dismissed === true,
+    evidenceValid: r.evidenceValid === true,
+    // Withheld unless the core says otherwise: the safe default for reasons 5 and 6.
+    evidenceWithheld: r.evidenceWithheld !== false,
+  };
+}
+const cleanReports = (l: unknown): ReportSummary[] =>
+  Array.isArray(l) ? l.map(cleanReportSummary).filter((r): r is ReportSummary => r !== null) : [];
+
+/** G-48: the reported message, as plain text (the UI never parses it as Markdown or HTML). */
+export function cleanReportEvidence(e: ReportEvidence): ReportEvidence {
+  const text = typeof e?.text === 'string' ? cleanText(e.text).text : undefined;
+  return {
+    authorId: cleanHexId(e?.authorId),
+    channelId: id(e?.channelId),
+    ts: when(e?.ts) ?? 0,
+    ...(text !== undefined ? { text } : {}),
+  };
+}
+
 /** G-11 (#323): an order key, base-62, 1–32 characters, never ending in 0. */
 const POSITION = /^[0-9A-Za-z]{0,31}[1-9A-Za-z]$/;
 
@@ -307,13 +402,15 @@ export function cleanChannel(c: Channel): Channel {
 }
 
 export function cleanMember(m: Member): Member {
-  const { avatarDataUrl: rawAvatar, color: rawColor, ...m0 } = m;
+  const { avatarDataUrl: rawAvatar, color: rawColor, notAdult: rawNotAdult, ...m0 } = m;
   const avatar = cleanSmallAvatar(rawAvatar);
   const color = cleanHexColor(rawColor);
   m = m0 as Member;
   return {
     ...(avatar ? { avatarDataUrl: avatar } : {}),
     ...(color ? { color } : {}),
+    // G-52: only exactly true is kept.
+    ...(rawNotAdult === true ? { notAdult: true as const } : {}),
     ...m,
     displayName: cleanName(m.displayName),
     shortCode: cleanCode(m.shortCode),
@@ -459,12 +556,17 @@ export function cleanCall(c: CallState): CallState {
         muted: p?.muted === true,
         // G-84b: shown only together with muted.
         ...(p?.deafened === true && p?.muted === true ? { deafened: true } : {}),
+        // G-81 B: one of the known paths, or nothing.
+        ...(CALL_PATHS.includes(p?.path as CallPath) ? { path: p.path } : {}),
       }))
       .filter((p) => p.identity),
     full: c?.full === true,
     ...(c?.relayOnly === true ? { relayOnly: true } : {}),
+    ...(typeof c?.callId === 'string' && /^[0-9a-f]{32}$/.test(c.callId) ? { callId: c.callId } : {}),
   };
 }
+
+const CALL_PATHS: readonly CallPath[] = ['lan', 'direct', 'circuit', 'member-circuit', 'none'];
 
 /**
  * An id the UI accepts in a voice room: 64 lower-case hex from the real core, or a
@@ -540,17 +642,43 @@ export const MEMBER_RELAY_CAP_MAX_MB = 51200;
 
 /** Member relays (slice 1): the whole object, or null to drop it (anything unknown or mistyped). */
 export function cleanMemberRelay(r: unknown): MemberRelay | null {
-  if (!r || typeof r !== 'object' || !onlyKeys(r, ['setting', 'effective', 'reason', 'role', 'disclosureSeen', 'dailyCapMb'])) return null;
-  const { setting, effective, reason, role, disclosureSeen, dailyCapMb } = r as Record<string, unknown>;
+  // Unknown fields are ignored (only the known ones are read), so a newer core's
+  // additions can't blank the Privacy row; unknown values of known fields still drop it.
+  if (!r || typeof r !== 'object') return null;
+  const { setting, effective, reason, role, disclosureSeen, dailyCapMb, reachable, portMap: rawPortMap } = r as Record<string, unknown>;
   if (typeof dailyCapMb !== 'number' || !Number.isInteger(dailyCapMb) || dailyCapMb < MEMBER_RELAY_CAP_MIN_MB || dailyCapMb > MEMBER_RELAY_CAP_MAX_MB) return null;
   if (setting !== 'auto' && setting !== 'on' && setting !== 'off') return null;
   if (typeof effective !== 'boolean' || typeof role !== 'boolean' || typeof disclosureSeen !== 'boolean') return null;
-  const REASONS = ['global-off', 'minor', 'relay-only', 'metered'] as const;
+  const REASONS = ['global-off', 'minor', 'relay-only', 'metered', 'on-battery'] as const;
   const why = REASONS.find((x) => x === reason);
   if (reason !== undefined && reason !== null && !why) return null;
   // A reason means off, whatever the setting.
   if (why && effective) return null;
-  return { setting, effective, ...(why ? { reason: why } : {}), role, disclosureSeen, dailyCapMb };
+  // R1b: a mistyped port map is dropped on its own (no switch), not the whole state.
+  const portMap = cleanPortMap(rawPortMap);
+  // R1 (#647): only an exact true, and never while not relaying.
+  return { setting, effective, ...(why ? { reason: why } : {}), role, disclosureSeen, dailyCapMb, reachable: effective && reachable === true, ...(portMap ? { portMap } : {}) };
+}
+
+/**
+ * R1b: { on, state, ask }. Unknown fields are ignored (only the known ones are read and copied),
+ * so a newer core's additions can't hide the switch (as #650); unknown values of known fields drop it.
+ * The state's kind is from the list; 'on' needs its port (1–65535); refused/unavailable may carry the
+ * listen port (#657), kept only when it's 1–65535. Nothing else is copied, so never an address.
+ */
+export function cleanPortMap(p: unknown): PortMap | null {
+  if (!p || typeof p !== 'object') return null;
+  const { on, state, ask } = p as Record<string, unknown>;
+  if (typeof on !== 'boolean' || typeof ask !== 'boolean' || !state || typeof state !== 'object') return null;
+  const st = state as Record<string, unknown>;
+  const port = typeof st.port === 'number' && Number.isInteger(st.port) && st.port >= 1 && st.port <= 65535 ? st.port : undefined;
+  if (st.kind === 'on') return port === undefined ? null : { on, state: { kind: 'on', port }, ask };
+  const KINDS = ['off', 'asking', 'refused', 'not-possible', 'unavailable'] as const;
+  const kind = KINDS.find((k) => k === st.kind);
+  if (!kind) return null;
+  // A port that isn't a real one is ignored: the line without it still helps.
+  if ((kind === 'refused' || kind === 'unavailable') && port !== undefined) return { on, state: { kind, port }, ask };
+  return { on, state: { kind }, ask };
 }
 
 const mustRelay = (r: unknown): MemberRelay => {
@@ -629,13 +757,16 @@ const EVENT_CLEANERS: { [E in CoreEventName]?: (p: CoreEvents[E]) => CoreEvents[
   'identity.changed': cleanIdentity,
   'server.added': cleanServer,
   'server.updated': cleanServer,
-  'server.removed': (p) => ({ serverId: id(p.serverId), reason: p.reason === 'left' || p.reason === 'closed' ? p.reason : undefined }),
+  'server.removed': (p) => ({ serverId: id(p.serverId), reason: p.reason === 'left' || p.reason === 'closed' || p.reason === 'age' ? p.reason : undefined }),
   'server.closed': (p) => ({ serverId: id(p.serverId) }),
   'channel.updated': cleanChannel,
   'channel.added': cleanChannel,
   'channel.removed': (p) => ({ serverId: p.serverId, channelId: p.channelId, name: cleanName(p.name, CHANNEL_NAME_MAX) || '…' }),
   'members.changed': (p) => ({ ...p, members: p.members.map(cleanMember) }),
   'blocks.changed': (p) => ({ blocked: cleanBlockedList(p?.blocked) }),
+  // A report that doesn't clean up becomes an empty list's worth of nothing: dropped by the listener.
+  'report.received': (p) => ({ serverId: id(p?.serverId), report: cleanReportSummary(p?.report) as ReportSummary }),
+  'report.status': (p) => ({ reportId: id(p?.reportId), delivered: count(p?.delivered), pending: count(p?.pending) }),
   'message.added': cleanMessage,
   'message.updated': cleanMessage,
   // Only the kinds the UI knows; anything else is dropped.
@@ -692,7 +823,19 @@ const EVENT_CLEANERS: { [E in CoreEventName]?: (p: CoreEvents[E]) => CoreEvents[
     notes: typeof u.notes === 'string' ? cleanText(u.notes, 2000, 30).text : null,
   }),
   'update.rolledBack': (u) => ({ failed: cleanName(u.failed, 32), running: cleanName(u.running, 32) }),
+  'update.gate': (g) => cleanUpdateGate(g),
 };
+
+/** #577: main's gate. Only exact booleans count; the version is a plain short name or null. */
+export function cleanUpdateGate(g: UpdateGate | null | undefined): UpdateGate {
+  return {
+    required: g?.required === true,
+    version: typeof g?.version === 'string' ? cleanName(g.version, 32) || null : null,
+    active: g?.active === true,
+    phase: g?.phase === 'gated' ? 'gated' : 'none',
+    endedCall: g?.endedCall === true,
+  };
+}
 
 /** The core as the UI sees it: same API, every peer-supplied value cleaned. */
 export function guardCore(core: CoreApi): CoreApi {
@@ -716,10 +859,19 @@ export function guardCore(core: CoreApi): CoreApi {
     listMembers: wrap(core.listMembers, (l) => l.map(cleanMember)),
     createServer: wrap(core.createServer, cleanServer),
     renameServer: wrap(core.renameServer, cleanServer),
+    setAgeRestriction: wrap(core.setAgeRestriction, cleanServer),
+    countAgeAffected: wrap(core.countAgeAffected, (r) => ({ count: count(r?.count) })),
+    setServerIcon: wrap(core.setServerIcon, cleanServer),
+    setServerDescription: wrap(core.setServerDescription, cleanServer),
     getUpdateNeeded: wrap(core.getUpdateNeeded, (l) => (Array.isArray(l) ? l.filter((x): x is string => typeof x === 'string').map(id) : [])),
     createInvite: wrap(core.createInvite, (r) => ({ ...r, id: id(r.id), link: cleanLink(r.link), expiresAt: when(r.expiresAt) })),
     listInvites: wrap(core.listInvites, (l) => l.map(cleanInvite)),
     listBlocked: wrap(core.listBlocked, cleanBlockedList),
+    listReports: wrap(core.listReports, cleanReports),
+    getUpdateGate: wrap(core.getUpdateGate, cleanUpdateGate),
+    checkUpdate: wrap(core.checkUpdate, (r) => (typeof r === 'string' && /^[a-z][a-z-]{0,39}$/.test(r) ? r : 'internal')),
+    getReportEvidence: wrap(core.getReportEvidence, cleanReportEvidence),
+    reportContent: wrap(core.reportContent, (r) => ({ reportId: id(r?.reportId), recipients: count(r?.recipients) })),
     listRemovedMembers: wrap(core.listRemovedMembers, (l) =>
       Array.isArray(l) ? l.map(cleanRemovedMember).filter((r): r is RemovedMember => r !== null) : [],
     ),
@@ -761,6 +913,7 @@ export function guardCore(core: CoreApi): CoreApi {
     getMemberRelay: () => core.getMemberRelay().then(mustRelay),
     setMemberRelay: (setting) => core.setMemberRelay(setting).then(mustRelay),
     setMemberRelayCap: (mb) => core.setMemberRelayCap(mb).then(mustRelay),
+    setPortMap: (on) => core.setPortMap(on).then(mustRelay),
     getMessages: wrap(core.getMessages, cleanRange),
     sendMessage: wrap(core.sendMessage, cleanMessage),
     on: <E extends CoreEventName>(event: E, handler: (p: CoreEvents[E]) => void) => {

@@ -42,6 +42,24 @@ struct UpdateNeededArgs {
     cap: Option<String>,
 }
 
+/// G-48 `reportContent`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportArgs {
+    server_id: String,
+    target: ReportTargetInput,
+    reason: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// G-48: a report's ID.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportIdArg {
+    report_id: String,
+}
+
 /// G-29.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +105,14 @@ struct ServerIconArgs {
 struct ServerDescriptionArgs {
     server_id: String,
     description: String,
+}
+
+/// G-52 `setAgeRestriction` and `countAgeAffected`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgeRestrictionArgs {
+    server_id: String,
+    age_restriction: AgeRestriction,
 }
 
 #[derive(Deserialize)]
@@ -274,6 +300,13 @@ struct MutedArg {
     muted: bool,
 }
 
+/// G-81 `setCallWebrtcPeers`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebrtcPeersArg {
+    identities: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct DeafenedArg {
     deafened: bool,
@@ -398,8 +431,22 @@ mod optional_secret {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OnBatteryArg {
+    #[serde(rename = "onBattery")]
+    on_battery: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MeteredArg {
     metered: bool,
+}
+
+/// R1b `setPortMap({ on })`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortMapArg {
+    on: bool,
 }
 
 fn args<T: DeserializeOwned>(value: Value) -> CoreResult<T> {
@@ -483,6 +530,14 @@ impl Core {
                 let a: ReactArgs = args(raw)?;
                 ok(self.react(&a.message_id, &a.emoji, a.on))
             }
+            // G-48: reports to the owners and admins.
+            "reportContent" => {
+                let a: ReportArgs = args(raw)?;
+                ok(self.report_content(&a.server_id, &a.target, &a.reason, a.text.as_deref()))
+            }
+            "listReports" => ok(self.list_reports(&args::<ServerArg>(raw)?.server_id)),
+            "dismissReport" => ok(self.dismiss_report(&args::<ReportIdArg>(raw)?.report_id)),
+            "getReportEvidence" => ok(self.get_report_evidence(&args::<ReportIdArg>(raw)?.report_id)),
             // G-29.
             "setTyping" => {
                 let a: TypingArgs = args(raw)?;
@@ -520,6 +575,14 @@ impl Core {
             "setServerDescription" => {
                 let a: ServerDescriptionArgs = args(raw)?;
                 ok(self.set_server_description(&a.server_id, &a.description))
+            }
+            "setAgeRestriction" => {
+                let a: AgeRestrictionArgs = args(raw)?;
+                ok(self.set_age_restriction(&a.server_id, a.age_restriction))
+            }
+            "countAgeAffected" => {
+                let a: AgeRestrictionArgs = args(raw)?;
+                ok(self.count_age_affected(&a.server_id, a.age_restriction))
             }
             "leaveServer" => ok(self.leave_server(&args::<ServerArg>(raw)?.server_id)),
             "closeServer" => ok(self.close_server(&args::<ServerArg>(raw)?.server_id)),
@@ -590,6 +653,8 @@ impl Core {
             "markMemberRelayDisclosureSeen" => ok(self.mark_member_relay_disclosure_seen()),
             // The desktop shell only (not in the page's allow-list).
             "setMetered" => ok(self.set_metered(args::<MeteredArg>(raw)?.metered)),
+            "setOnBattery" => ok(self.set_on_battery(args::<OnBatteryArg>(raw)?.on_battery)),
+            "setPortMap" => ok(self.set_port_map(args::<PortMapArg>(raw)?.on)),
             "startDeviceLink" => ok(self.start_device_link()),
             "cancelDeviceLink" => ok(self.cancel_device_link()),
             "beginDeviceApproval" => ok(self.begin_device_approval(&args::<QrOrCodeArg>(raw)?.qr_or_code)),
@@ -620,6 +685,7 @@ impl Core {
             "joinCall" => ok(self.join_call(&args::<ChannelIdArg>(raw)?.channel_id)),
             "leaveCall" => ok(self.leave_call()),
             "setMuted" => ok(self.set_muted(args::<MutedArg>(raw)?.muted)),
+            "setCallWebrtcPeers" => ok(self.set_call_webrtc_peers(&args::<WebrtcPeersArg>(raw)?.identities)),
             "setDeafened" => ok(self.set_deafened(args::<DeafenedArg>(raw)?.deafened)),
             "sendSignal" => {
                 let a: SignalArgs = args(raw)?;

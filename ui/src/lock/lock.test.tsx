@@ -106,6 +106,15 @@ describe('path A: the lock screen', () => {
     expect(listServers).not.toHaveBeenCalled();
   });
 
+  it('QA dcc1e48: a stale ?locked page while main says the lock is off asks for no passcode', async () => {
+    bridge({ enabled: false, locked: false, pending: false, path: null, inCall: false });
+    render(<App core={new MockCore({ speed: 0 })} initialSettings={settings} lockScreen="locked" />);
+    expect(await screen.findByRole('status', {}, T)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('status')?.textContent).toBe('Loading…'), T);
+    expect(screen.queryByLabelText('Passcode')).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'MVS is locked' })).toBeNull();
+  });
+
   it('wrong: cleared, focused, said; ok leaves it to main', async () => {
     const b = bridge(LOCKED_A);
     render(<App core={new MockCore({ speed: 0 })} initialSettings={settings} lockScreen="locked" />);
@@ -180,6 +189,23 @@ describe('path B: locked during a call', () => {
     b.emit({ enabled: true, locked: false, pending: false, path: null });
     await screen.findByRole('textbox', { name: /^Message / }, T);
     expect(await screen.findByText('Your mic is still off. Turn it on from the call bar.', {}, T)).toBeTruthy();
+  });
+
+  it('LR-1: a path B unlock re-reads the servers (a server removed during the lock is gone; updateNeeded fresh)', async () => {
+    const b = bridge({ enabled: true, locked: false, pending: false, path: null });
+    const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
+    render(<App core={core} initialSettings={settings} />);
+    await screen.findByRole('button', { name: /^Minecraft IL/ }, T);
+    b.emit({ enabled: true, locked: true, pending: false, path: 'B', inCall: true });
+    await screen.findByRole('dialog', { name: 'MVS is locked' }, T);
+    // While locked, the server goes away on the core's side (a kick, purge or
+    // leave); main drops server events then, and holds none (SL).
+    const minecraft = (await core.listServers()).find((s) => s.name === 'Minecraft IL')!;
+    await core.leaveServer(minecraft.id);
+    b.emit({ enabled: true, locked: false, pending: false, path: null });
+    await screen.findByRole('textbox', { name: /^Message / }, T);
+    // The store re-read the servers (store.init → listServers): it's gone.
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Minecraft IL/ })).toBeNull(), T);
   });
 
   it('Tab stays inside the overlay', async () => {

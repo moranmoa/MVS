@@ -119,6 +119,12 @@ pub struct ServerSummary {
     /// when there is none (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// A current member wrote a validly signed record of a kind this
+    /// version doesn't know: it runs a newer version, and this one should
+    /// update to keep up with the server (additive). In memory only: false
+    /// again after a restart until it is seen again.
+    #[serde(default)]
+    pub update_needed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +320,11 @@ pub struct Member {
     /// #354: their chosen colour (`#rrggbb`); `avatarColor` is the derived one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// G-52 (Security Lead residual on #590): in an 18+ server, a member
+    /// without an accepted 18+ claim, shown to the owner and admins only
+    /// (they can kick, which rotates the server secret). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_adult: Option<bool>,
 }
 
 /// Every command rejects with this shape.
@@ -366,6 +377,10 @@ pub enum ErrorCode {
     /// owner can't leave, and its restriction is never lifted for me).
     /// `servers` names them. Nothing changed.
     OwnsRestrictedServer,
+    /// `updateProfile`: the name, picture and colour together don't fit one
+    /// profile post (a long name of 4-byte characters beside the largest
+    /// picture). Nothing was saved or posted; the old profile stays.
+    ProfileTooLarge,
     /// Rust addition: malformed command JSON or arguments.
     BadRequest,
     /// Rust addition: in the contract, not done by this core yet.
@@ -387,6 +402,15 @@ pub enum ErrorCode {
     /// trying).
     LockedOut,
     DiskFull,
+    /// A required update is pending (RU1): the core signs nothing and
+    /// sends nothing until it runs a version that isn't revoked.
+    UpdateRequired,
+    /// G-48: I already reported this message or member in the last 30 days.
+    AlreadyReported,
+    /// G-48: nobody can receive the report: the owner is reported and the
+    /// server has no admins. Nothing was signed; the UI points at the
+    /// abuse address (B24).
+    NoRecipient,
 }
 
 impl CoreError {
@@ -476,6 +500,20 @@ pub struct AppInfo {
     /// through the relay, and calls are off.
     #[serde(default)]
     pub relay_only: bool,
+    /// A required update (`docs/design/required-update.md`): `null` unless
+    /// an accepted signed manifest revoked this version. Then the app is
+    /// local read-only plus update, and the core signs and syncs nothing
+    /// (RU1) for the rest of the process.
+    #[serde(default)]
+    pub update_required: Option<UpdateRequired>,
+}
+
+/// `AppInfo.updateRequired` and `update.required`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateRequired {
+    /// The newer version on offer; `null`: none yet ("not available yet").
+    pub version: Option<String>,
 }
 
 /// `getRecoveryChallenge`'s result: 1-based positions.
@@ -531,6 +569,11 @@ pub enum NoticeKind {
     /// minors there may read what's sent. `getUpdateNeeded(serverId,
     /// 'adult-keys-v1')` lists them. Sent once until that list is empty.
     AdultKeysOutdated,
+    /// T17 (Q3, to the owner and admins): the server's sync secret rotated
+    /// (a kick or a leave), so every invite link from before stopped
+    /// working. The links in the server's settings are the new ones; share
+    /// them again. Sent once per rotation.
+    InvitesReissued,
 }
 
 /// `CoreEvents` in api.ts, as `{ "event": name, "payload": ... }`.
@@ -588,6 +631,9 @@ pub enum Event {
     MessageAdded(Message),
     #[serde(rename = "update.ready")]
     UpdateReady(UpdateInfo),
+    /// A required update turned on (or the version on offer changed).
+    #[serde(rename = "update.required")]
+    UpdateRequired(UpdateRequired),
     /// Voice: my call changed (join, leave, mute, timeout). After a leave,
     /// or a refusal by a full call, its participants are empty.
     #[serde(rename = "call.state")]
@@ -596,6 +642,11 @@ pub enum Event {
     /// answers come only verified (see `voice`), so the flag is always true.
     #[serde(rename = "call.signal", rename_all = "camelCase")]
     CallSignal { from: Id, kind: SignalKind, payload: String, fingerprint_verified: bool },
+    /// G-81: a voice frame from a participant of my current call, over
+    /// libp2p (#509 §2.3). `callId` 32 hex, `from` the sender's user ID,
+    /// `data` standard base64 of at most 400 bytes (empty: a DTX gap).
+    #[serde(rename = "voice.frame", rename_all = "camelCase")]
+    VoiceFrame { call_id: String, from: Id, seq: u32, ts: u32, data: String },
     /// Voice rooms: a server's live rooms changed (created, gone, join,
     /// leave, mute, timeout, kick, rename, limit), mine or not: the whole
     /// list, oldest first. At most one per server per sync round, only
@@ -606,6 +657,14 @@ pub enum Event {
     /// that changes; at most one per channel per tick. Empty: nobody.
     #[serde(rename = "typing", rename_all = "camelCase")]
     Typing { channel_id: Id, user_ids: Vec<Id> },
+    /// G-48: a report reached me as the owner or an admin of `serverId`.
+    /// Never carries evidence: `getReportEvidence` on a click.
+    #[serde(rename = "report.received", rename_all = "camelCase")]
+    ReportReceived { server_id: Id, report: ReportSummary },
+    /// G-48: my report's delivery: staff who acked it, and who it still waits
+    /// for.
+    #[serde(rename = "report.status", rename_all = "camelCase")]
+    ReportStatus { report_id: Id, delivered: u32, pending: u32 },
     /// Member relays (#368): anything in `getMemberRelay`'s answer changed.
     #[serde(rename = "memberRelay.changed")]
     MemberRelayChanged(MemberRelay),
@@ -661,6 +720,13 @@ pub struct BlockedUser {
     pub name: Option<String>,
 }
 
+/// G-52 `countAgeAffected`: how many members a change would lock out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgeAffected {
+    pub count: u32,
+}
+
 /// Rust addition (`createInvite`, #208): the new invite and its link.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -710,6 +776,10 @@ pub struct CallState {
     /// with this set ended because relay-only went on.
     #[serde(default)]
     pub relay_only: bool,
+    /// G-81: my current call's ID (32 lowercase hex), opaque, new on every
+    /// join; `voiceFrame`s carry it. Absent with no call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -721,6 +791,21 @@ pub struct CallParticipant {
     /// G-84b: hears no one (only with `muted`; false from cores before 0.6.0).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deafened: bool,
+    /// G-81: how my voice frames reach this peer over libp2p; only for
+    /// peers I send to that way (not on LAN WebRTC), absent for me.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<VoicePathKind>,
+}
+
+/// G-81 `CallParticipant.path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VoicePathKind {
+    Lan,
+    Direct,
+    Circuit,
+    MemberCircuit,
+    None,
 }
 
 /// Why `server.removed` fired (server lifecycle).
@@ -869,6 +954,9 @@ pub enum MemberRelayReason {
     RelayOnly,
     /// A metered network, as the desktop shell reports it (`setMetered`).
     Metered,
+    /// On battery, as the desktop shell reports it (`setOnBattery`); also
+    /// until the shell first says, at every start (fails closed).
+    OnBattery,
 }
 
 /// Where bringing my servers back after a restore stands (G-91).
@@ -955,6 +1043,56 @@ pub struct MemberRelay {
     pub disclosure_seen: bool,
     /// The daily byte cap, 256..=51,200 MB (default 2,048).
     pub daily_cap_mb: u32,
+    /// R1b: the router port mapping (UX spec §3, PM1–PM11).
+    /// R1: a member's dial-back has proven this computer reachable, so
+    /// it relays (PM5). With a mapping `on`, false means "checking". Read
+    /// once a sync round; false while not relaying.
+    pub reachable: bool,
+    /// R1b: the router port mapping (UX spec §3, PM1–PM11).
+    pub port_map: PortMap,
+}
+
+/// R1b: the router port mapping, as the settings row shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortMap {
+    /// The person's choice (`setPortMap`): off by default, never turned on
+    /// by the core (PM1).
+    pub on: bool,
+    /// What the router did. Mapping happens only while `on` and relaying
+    /// is `effective`; otherwise `off`.
+    pub state: PortMapStatus,
+    /// Ask once (SL on #639, owner v2 §1): set while the person hasn't
+    /// chosen yet, relaying is effective, and either they chose "on" for
+    /// relaying (the upgrade prompt) or, under "auto", R1 hasn't found this
+    /// computer reachable for 5 minutes. Gone once they choose.
+    pub ask: bool,
+}
+
+/// R1b: the mapping's state. `on` carries the one detail shown: the
+/// external port (no address anywhere, PM11). "on" isn't "reachable": R1
+/// still decides (PM5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum PortMapStatus {
+    #[default]
+    Off,
+    Asking,
+    On {
+        port: u16,
+    },
+    /// `port`: the TCP listen port, to forward by hand (UX); left out while
+    /// the node isn't listening.
+    Refused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+    },
+    NotPossible,
+    /// `port` as for `Refused`.
+    Unavailable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+    },
 }
 
 /// Device link (`device-link-slice.md`): `startDeviceLink`'s answer.
@@ -1009,4 +1147,72 @@ pub struct DeviceLinkState {
 pub struct DeviceApproval {
     pub sas: String,
     pub expires_at: u64,
+}
+
+/// G-48: what `reportContent` reports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ReportTarget {
+    Message { message_id: Id, channel_id: Id },
+    Member { user_id: Id },
+}
+
+/// G-48: what `reportContent` takes as its target (the channel of a
+/// message is the core's to find).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ReportTargetInput {
+    Message { message_id: Id },
+    Member { user_id: Id },
+}
+
+/// G-48: a report as staff see it in `listReports` and `report.received`.
+/// Never the evidence itself: `getReportEvidence` on an explicit click.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportSummary {
+    pub id: Id,
+    pub server_id: Id,
+    pub reporter_id: Id,
+    pub target: ReportTarget,
+    /// The reported member: the message's author for a message.
+    pub reported_id: Id,
+    /// `spam`, `harassment`, `hate`, `violence`, `sexual`, `minor`,
+    /// `self-harm`, `illegal`, `impersonation` or `other`.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The reporter's clock, ms.
+    pub ts: u64,
+    pub received_at: u64,
+    pub dismissed: bool,
+    /// A message report whose evidence is that message (R4). False:
+    /// `getReportEvidence` says it is invalid.
+    pub evidence_valid: bool,
+    /// Reasons `sexual` and `minor`: the evidence is behind a click, and
+    /// withheld from me without an 18+ claim (`getReportEvidence` is then
+    /// `not-allowed`).
+    pub evidence_withheld: bool,
+}
+
+/// G-48: `getReportEvidence`, the reported message as its author signed it.
+/// Plain text only: never Markdown with live links, never HTML (R4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportEvidence {
+    pub author_id: Id,
+    pub channel_id: Id,
+    pub ts: u64,
+    /// Absent when I can't open it (no key for that channel's epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// G-48: `reportContent`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportReceipt {
+    pub report_id: Id,
+    /// Staff it goes to (each acks separately; see `report.status`).
+    pub recipients: u32,
 }

@@ -4,7 +4,7 @@ import { useAppStore } from '../../app/App';
 import { FONT_MAX, FONT_MIN, SCALE_MAX, SCALE_MIN, useSettings, type Theme } from '../../app/settings';
 import { useStore } from '../../app/store';
 import { useCore, type AppInfo, type StorageUsage } from '../../core';
-import { Avatar, Code, Dialog, Name, RICH } from '../../components/common';
+import { Avatar, Code, Dialog, Name, richTags } from '../../components/common';
 import { CheckIcon, ShieldIcon } from '../../components/icons';
 import { LanguagePicker } from '../../components/LanguagePicker';
 import { textDir, useUiDir } from '../../app/textDir';
@@ -14,6 +14,7 @@ import { defaultNotifyPrefs, shellNotify, type NotifyPrefs } from '../../app/not
 import { MemberRelaySetting } from './MemberRelay';
 import { DevicesSection } from './Devices';
 import { VoiceSection } from './Voice';
+import { AbuseReportSection, CopyVersionButton } from './AboutReport';
 import { AppLockSection } from '../../lock/AppLockSection';
 import { BlockedList } from './Blocked';
 
@@ -244,7 +245,7 @@ function AppearanceSection() {
         />
       </label>
       <p className="muted small">
-        <FormattedMessage id="settings.zoomHint" values={RICH} />
+        <FormattedMessage id="settings.zoomHint" values={richTags()} />
       </p>
       <div>
         <button type="button" className="secondary small" onClick={() => update({ uiScale: 1, fontSize: 15 })}>
@@ -640,7 +641,8 @@ function AboutSection() {
         <strong>
           <FormattedMessage id="app.name" />
         </strong>{' '}
-        <FormattedMessage id="settings.about.version" values={{ version: <span dir="ltr">{info.version}</span> }} />
+        <FormattedMessage id="settings.about.version" values={{ version: <span dir="ltr">{info.version}</span> }} />{' '}
+        <CopyVersionButton version={info.version} />
       </p>
       <p className="muted">
         <FormattedMessage id="settings.about.alpha" />
@@ -667,6 +669,7 @@ function AboutSection() {
       <p className="muted small">
         <FormattedMessage id="settings.about.channelHint" />
       </p>
+      <AbuseReportSection info={info} />
       <p className="muted small">
         <FormattedMessage id="settings.about.licenses" />
       </p>

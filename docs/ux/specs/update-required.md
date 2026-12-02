@@ -26,7 +26,7 @@ A full-width bar at the top of the app, under the title bar and above everything
 - **Links:**
   - `update.whatsNew` "מה חדש" (existing), for the signed notes;
   - "פרטים" / "Details", which expands the versions, `⁦{running} → {version}⁩`, LTR;
-  - `update.required.manual` "הורדה ידנית" / "Download manually", through the open-in-browser prompt. It shows in the failed and not-available states.
+  - `update.required.manual` "הורדה ידנית" / "Download manually", through the open-in-browser prompt, to the public releases page. It shows in the offline, not-available and failed states (the §2 table), not in check-clock, where fixing the clock is the remedy.
 - On a phone-width window, the buttons wrap under the text. The banner never covers the composer area.
 
 ## 2. States in the banner (the third line)

@@ -6,7 +6,7 @@ import { FormattedMessage, useIntl } from 'react-intl';
 import { useAppStore } from '../../app/App';
 import { useStore } from '../../app/store';
 import { Dialog } from '../../components/common';
-import { useCore, type MemberRelay, type MemberRelaySetting } from '../../core';
+import { useCore, type MemberRelay, type MemberRelaySetting, type PortMapState } from '../../core';
 import { MEMBER_RELAY_CAP_MAX_MB, MEMBER_RELAY_CAP_MIN_MB } from '../../core/sanitize';
 
 /** The owner's choices for the daily limit (MB); 2 GB is the default. */
@@ -156,6 +156,14 @@ const PORT_STATUS = {
   unavailable: 'portMap.status.unavailable',
 } as const;
 
+/** The status line's string: "on" isn't "reachable" (PM5), so checking until R1 proves it; refused/unavailable name the listen port when the core has one (#657). */
+function portStatusId(state: Exclude<PortMapState, { kind: 'off' }>, reachable: boolean): string {
+  if (state.kind === 'on') return reachable ? 'portMap.status.on' : 'portMap.status.onChecking';
+  if (state.kind === 'refused' && state.port !== undefined) return 'portMap.status.refusedPort';
+  if (state.kind === 'unavailable' && state.port !== undefined) return 'portMap.status.unavailablePort';
+  return PORT_STATUS[state.kind];
+}
+
 /**
  * R1b (relay-in-app §3): "Open a port on my router", a child of the relay
  * switch. Shown while relaying is chosen (or turned off by a reason, then
@@ -206,8 +214,8 @@ function PortMapSetting({ relay }: { relay: MemberRelay }) {
         <p id="port-map-status" className="small" role="status">
           <FormattedMessage
             // "on" isn't "reachable" (PM5): checking until R1 proves it.
-            id={pm.state.kind === 'on' && !relay.reachable ? 'portMap.status.onChecking' : PORT_STATUS[pm.state.kind]}
-            values={{ port: pm.state.kind === 'on' ? String(pm.state.port) : '', ltr: (c) => <bdi dir="ltr">{c}</bdi> }}
+            id={portStatusId(pm.state, relay.reachable)}
+            values={{ port: 'port' in pm.state && pm.state.port !== undefined ? String(pm.state.port) : '', ltr: (c) => <bdi dir="ltr">{c}</bdi> }}
           />
         </p>
       )}

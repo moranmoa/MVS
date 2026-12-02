@@ -660,18 +660,27 @@ export function cleanMemberRelay(r: unknown): MemberRelay | null {
   return { setting, effective, ...(why ? { reason: why } : {}), role, disclosureSeen, dailyCapMb, reachable: effective && reachable === true, ...(portMap ? { portMap } : {}) };
 }
 
-/** R1b: { on, state, ask }, exact; the state's kind from the list, a port only with 'on' (1–65535). Never an address. */
+/**
+ * R1b: { on, state, ask }, exact; the state's kind from the list. 'on' needs its port (1–65535);
+ * refused/unavailable may carry the listen port (#657), read only when it's 1–65535. Never an address.
+ */
 export function cleanPortMap(p: unknown): PortMap | null {
   if (!p || typeof p !== 'object' || !onlyKeys(p, ['on', 'state', 'ask'])) return null;
   const { on, state, ask } = p as Record<string, unknown>;
   if (typeof on !== 'boolean' || typeof ask !== 'boolean' || !state || typeof state !== 'object') return null;
   const st = state as Record<string, unknown>;
+  const port = typeof st.port === 'number' && Number.isInteger(st.port) && st.port >= 1 && st.port <= 65535 ? st.port : undefined;
   if (st.kind === 'on') {
-    if (!onlyKeys(st, ['kind', 'port']) || typeof st.port !== 'number' || !Number.isInteger(st.port) || st.port < 1 || st.port > 65535) return null;
-    return { on, state: { kind: 'on', port: st.port }, ask };
+    if (!onlyKeys(st, ['kind', 'port']) || port === undefined) return null;
+    return { on, state: { kind: 'on', port }, ask };
   }
   const KINDS = ['off', 'asking', 'refused', 'not-possible', 'unavailable'] as const;
   const kind = KINDS.find((k) => k === st.kind);
+  if (kind === 'refused' || kind === 'unavailable') {
+    // A port that isn't a real one is ignored: the line without it still helps.
+    if (!onlyKeys(st, ['kind', 'port'])) return null;
+    return { on, state: port === undefined ? { kind } : { kind, port }, ask };
+  }
   if (!kind || !onlyKeys(st, ['kind'])) return null;
   return { on, state: { kind }, ask };
 }

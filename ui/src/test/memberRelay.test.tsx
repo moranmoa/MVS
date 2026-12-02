@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
 import type { Settings } from '../app/settings';
 import { MockCore, type MockOptions } from '../core/mock';
-import { cleanMemberRelay } from '../core/sanitize';
+import { cleanMemberRelay, cleanPortMap } from '../core/sanitize';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
@@ -238,13 +238,35 @@ describe('R1b: open a port on my router (relay-in-app §3)', () => {
   });
 
   it.each([
-    ['refused', "Your router didn't allow it. You can open a port in your router's settings."],
+    ['refused', "Your router didn't allow it. You can open port 4100 in your router's settings."],
+    ['unavailable', "Your router doesn't answer port requests. You can open port 4100 in your router's settings."],
     ['not-possible', "Not possible on this connection: your internet provider doesn't allow incoming connections."],
     ['asking', 'Asking your router…'],
   ] as const)('the router said %s: the status line says so', async (state, text) => {
     await setup({ portMapState: state, portMapOn: true });
     await openPrivacy();
     expect(document.getElementById('port-map-status')?.textContent).toBe(text);
+  });
+
+  it.each([
+    ['refused', "Your router didn't allow it. You can open a port in your router's settings."],
+    ['unavailable', "Your router doesn't answer port requests. You can open a port in your router's settings."],
+  ] as const)('%s without a listen port (#657, not listening): the line without the port', async (state, text) => {
+    await setup({ portMapState: state, portMapOn: true, noListenPort: true });
+    await openPrivacy();
+    expect(document.getElementById('port-map-status')?.textContent).toBe(text);
+  });
+
+  it('the sanitizer reads the listen port on refused/unavailable only when it is 1–65535 (#657)', () => {
+    const pm = (state: unknown) => cleanPortMap({ on: true, state, ask: false })?.state;
+    expect(pm({ kind: 'refused', port: 4100 })).toEqual({ kind: 'refused', port: 4100 });
+    expect(pm({ kind: 'unavailable', port: 65535 })).toEqual({ kind: 'unavailable', port: 65535 });
+    expect(pm({ kind: 'refused' })).toEqual({ kind: 'refused' });
+    for (const port of [0, 65536, 41.5, -1, '4100', null]) expect(pm({ kind: 'unavailable', port })).toEqual({ kind: 'unavailable' });
+    // Still exact otherwise: never an address, and no port on the other kinds.
+    expect(pm({ kind: 'refused', port: 4100, addr: '1.2.3.4' })).toBeUndefined();
+    expect(pm({ kind: 'not-possible', port: 4100 })).toBeUndefined();
+    expect(pm({ kind: 'on', port: 0 })).toBeUndefined();
   });
 
   it('minor: shown, off and disabled; paused (battery): the choice stays, no status (nothing mapped)', async () => {

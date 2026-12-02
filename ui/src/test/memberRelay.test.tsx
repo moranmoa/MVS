@@ -9,7 +9,7 @@ import { MockCore, type MockOptions } from '../core/mock';
 import { cleanMemberRelay } from '../core/sanitize';
 
 vi.mock('../voice', () => ({
-  useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {} }),
+  useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
 }));
 
 const en: Settings = { locale: 'en', theme: 'light', uiScale: 1, fontSize: 15 };
@@ -193,5 +193,84 @@ describe('member relays, slice 1', () => {
     ]) {
       expect(cleanMemberRelay(bad)).toBeNull();
     }
+  });
+});
+
+describe('R1b: open a port on my router (relay-in-app §3)', () => {
+  const portSwitch = () => screen.getByRole('switch', { name: 'Open a port on my router' }) as HTMLInputElement;
+  const HINT = 'MVS will ask your router to open one port so other members can reach you. Your home IP is then visible to the members you relay for.';
+
+  it('off by default, the consent hint always shows; turning it on asks the core and shows the port, never an address', async () => {
+    const { core } = await setup();
+    await openPrivacy();
+    const sw = portSwitch();
+    expect(sw.checked).toBe(false);
+    expect(sw.disabled).toBe(false);
+    expect(document.getElementById('port-map-hint')?.textContent).toBe(HINT);
+    expect(document.getElementById('port-map-status')).toBeNull();
+    const set = vi.spyOn(core, 'setPortMap');
+    await click(sw);
+    expect(set).toHaveBeenCalledWith(true);
+    await waitFor(() => expect(portSwitch().checked).toBe(true));
+    const status = document.getElementById('port-map-status')!;
+    expect(status.getAttribute('role')).toBe('status');
+    expect(status.textContent).toBe('Port open (4100).');
+    expect(status.textContent).not.toMatch(/\d+\.\d+\.\d+\.\d+/);
+    await click(portSwitch());
+    expect(set).toHaveBeenLastCalledWith(false);
+    await waitFor(() => expect(document.getElementById('port-map-status')).toBeNull());
+  });
+
+  it.each([
+    ['refused', "Your router didn't allow it. You can open a port in your router's settings."],
+    ['not-possible', "Not possible on this connection: your internet provider doesn't allow incoming connections."],
+    ['asking', 'Asking your router…'],
+  ] as const)('the router said %s: the status line says so', async (state, text) => {
+    await setup({ portMapState: state, portMapOn: true });
+    await openPrivacy();
+    expect(document.getElementById('port-map-status')?.textContent).toBe(text);
+  });
+
+  it('minor: shown, off and disabled; paused (battery): the choice stays, no status (nothing mapped)', async () => {
+    await setup({ memberRelayReason: 'minor' });
+    await openPrivacy();
+    expect(portSwitch().checked).toBe(false);
+    expect(portSwitch().disabled).toBe(true);
+    document.body.innerHTML = '';
+    await setup({ memberRelayReason: 'on-battery', portMapOn: true });
+    await openPrivacy();
+    expect(portSwitch().checked).toBe(true);
+    expect(portSwitch().disabled).toBe(false);
+    expect(document.getElementById('port-map-status')).toBeNull();
+  });
+
+  it('relaying off by choice: no port-map row', async () => {
+    const { core } = await setup();
+    await act(async () => {
+      await core.setMemberRelay('off');
+    });
+    await openPrivacy();
+    expect(screen.queryByRole('switch', { name: 'Open a port on my router' })).toBeNull();
+  });
+
+  it('the one-time ask (auto, unreachable): "Open a port" answers it with on; it does not come back', async () => {
+    const { core } = await setup({ portMapAsk: true });
+    const ask = await screen.findByRole('dialog', { name: 'Open a port on your router?' });
+    expect(within(ask).getByText(HINT)).toBeTruthy();
+    const set = vi.spyOn(core, 'setPortMap');
+    await click(within(ask).getByRole('button', { name: 'Open a port' }));
+    expect(set).toHaveBeenCalledWith(true);
+    expect((await core.getMemberRelay()).portMap).toMatchObject({ on: true, ask: false });
+    expect(screen.queryByRole('dialog', { name: 'Open a port on your router?' })).toBeNull();
+  });
+
+  it('the sanitizer: a mistyped port map is dropped on its own; an address-like field drops it too', () => {
+    const base = { setting: 'auto', effective: true, role: true, disclosureSeen: true, dailyCapMb: 2048 };
+    expect(cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 4100 }, ask: false } })?.portMap?.state).toEqual({ kind: 'on', port: 4100 });
+    const odd = cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 4100, ip: '1.2.3.4' }, ask: false } });
+    expect(odd).not.toBeNull();
+    expect(odd?.portMap).toBeUndefined();
+    expect(cleanMemberRelay({ ...base, portMap: { on: true, state: { kind: 'on', port: 70000 }, ask: false } })?.portMap).toBeUndefined();
+    expect(cleanMemberRelay({ ...base, portMap: { on: 'yes', state: { kind: 'off' }, ask: false } })?.portMap).toBeUndefined();
   });
 });

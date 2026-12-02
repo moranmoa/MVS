@@ -116,6 +116,7 @@ const NOT_READ_ONLY = Object.freeze(
     'setCallWebrtcPeers',
     'setMemberRelay',
     'setMemberRelayCap',
+    'setPortMap',
     // G-48: a report is a signed record.
     'reportContent',
   ]),

@@ -160,6 +160,69 @@ pub(crate) fn natpmp_answer(b: &[u8], proto: Proto, port: u16) -> Option<Result<
     Some(Ok((external_port, Duration::from_secs(lifetime.into()))))
 }
 
+// ---- The gateway ----------------------------------------------------------
+
+/// The default IPv4 gateway and our address on its interface, or `None`
+/// (no route, or a gateway that isn't on a private LAN: PM6). No packet is
+/// sent: the route table is read, and connecting a UDP socket only makes
+/// the system pick the interface.
+pub(crate) fn gateway() -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let gw = default_gateway()?;
+    if !(gw.is_private() || gw.is_link_local()) {
+        return None;
+    }
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    probe.connect((gw, SERVER_PORT)).ok()?;
+    match probe.local_addr().ok()?.ip() {
+        IpAddr::V4(me) if !me.is_unspecified() => Some((gw, me)),
+        _ => None,
+    }
+}
+
+/// Linux: the default route in `/proc/net/route` (gateway flag set).
+#[cfg(target_os = "linux")]
+fn default_gateway() -> Option<Ipv4Addr> {
+    let table = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_proc_route(&table)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_route(table: &str) -> Option<Ipv4Addr> {
+    table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (dest, gw, flags) = (f.get(1)?, f.get(2)?, f.get(3)?);
+        let flags = u32::from_str_radix(flags, 16).ok()?;
+        // RTF_UP | RTF_GATEWAY, destination 0.0.0.0.
+        if *dest != "00000000" || flags & 0x3 != 0x3 {
+            return None;
+        }
+        // Little-endian hex of the address bytes.
+        Some(Ipv4Addr::from(u32::from_str_radix(gw, 16).ok()?.to_le_bytes()))
+    })
+}
+
+/// Windows: the best route toward a public address (a lookup only, nothing
+/// is sent), its next hop (SL on #646: no subprocess, no new crate).
+#[cfg(windows)]
+fn default_gateway() -> Option<Ipv4Addr> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW};
+    // SAFETY: a plain out-struct of integers, filled by the call.
+    let mut row: MIB_IPFORWARDROW = unsafe { std::mem::zeroed() };
+    let dest = u32::from_ne_bytes([1, 1, 1, 1]);
+    // SAFETY: `row` is a valid, writable MIB_IPFORWARDROW.
+    let err = unsafe { GetBestRoute(dest, 0, &mut row) };
+    if err != 0 || row.dwForwardNextHop == 0 {
+        return None;
+    }
+    Some(Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes()))
+}
+
+/// Elsewhere (macOS for now): no mapping (deferred, TL on #646).
+#[cfg(not(any(target_os = "linux", windows)))]
+fn default_gateway() -> Option<Ipv4Addr> {
+    None
+}
+
 // ---- PM2 ------------------------------------------------------------------
 
 /// PM2: an external address we may map behind. Not private, shared
@@ -336,6 +399,15 @@ mod tests {
         for bad in ["10.0.0.1", "192.168.0.1", "172.16.5.5", "100.64.0.1", "100.127.255.1", "127.0.0.1", "169.254.1.1", "0.0.0.0"] {
             assert!(!external_ok(bad.parse().unwrap(), &[]), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_linux_default_route_is_read() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     eth0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n\
+                     eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n";
+        assert_eq!(parse_proc_route(table), Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(parse_proc_route("Iface\tDestination\tGateway\tFlags\n"), None);
     }
 
     #[test]

@@ -855,6 +855,7 @@ impl Node {
             logs: HashSet::new(),
             connected: HashSet::new(),
             inflight: HashMap::new(),
+            joins_counted: HashSet::new(),
             decoding: HashSet::new(),
             again: HashSet::new(),
             pending: Pending::new(MAX_PENDING, MAX_PENDING_BYTES),
@@ -1726,6 +1727,9 @@ struct Task {
     connected: HashSet<PeerId>,
     /// Pulls waiting for a response.
     inflight: HashMap<request_response::OutboundRequestId, (PeerId, String)>,
+    /// NC-1: control logs whose join was counted (at most once each, and
+    /// bounded by the servers opened).
+    joins_counted: HashSet<String>,
     /// Pulled pages being decoded; a pull for these waits like one in flight.
     decoding: HashSet<(PeerId, String)>,
     /// Pulls asked for while one was in flight: run again after it.
@@ -3981,7 +3985,11 @@ impl Task {
                     request_response::Message::Response { request_id, response } => {
                         if let Some(key) = self.inflight.remove(&request_id) {
                             // NC-1: a pull answered, on this connection's path.
-                            self.stats.add(crate::netstats::NetPurpose::Sync, self.stat_path(connection_id));
+                            let path = self.stat_path(connection_id);
+                            self.stats.add(crate::netstats::NetPurpose::Sync, path);
+                            if self.is_join_answer(&key.1, &response) {
+                                self.stats.add(crate::netstats::NetPurpose::Join, path);
+                            }
                             self.on_response(key, response);
                             self.pull_next(peer);
                         }
@@ -4051,14 +4059,14 @@ impl Task {
             SwarmEvent::Behaviour(BehaviourEvent::InvitePub(request_response::Event::OutboundFailure {
                 peer, error, ..
             })) => debug!(%peer, %error, "invite publication not delivered"),
-            SwarmEvent::Behaviour(BehaviourEvent::InviteAsk(request_response::Event::Message { peer, connection_id, message })) => {
+            SwarmEvent::Behaviour(BehaviourEvent::InviteAsk(request_response::Event::Message { peer, message, .. })) => {
                 match message {
                     request_response::Message::Request { request, channel, .. } => {
                         self.on_invite_ask(peer, request, channel)
                     }
                     request_response::Message::Response { request_id, response } => {
-                        // NC-1: a join's invite fetch answered.
-                        self.stats.add(crate::netstats::NetPurpose::Join, self.stat_path(connection_id));
+                        // NC-1: not a join yet (a short link's fetch); the
+                        // join counts when its control log first arrives.
                         self.on_invite_answer(request_id, Some(response))
                     }
                 }
@@ -4429,6 +4437,22 @@ impl Task {
 
     /// Decodes a pulled page (up to 2,000 signature checks) on a blocking
     /// thread, so the network task keeps serving gossip meanwhile.
+    /// NC-1: a join completes when a server's control log first arrives:
+    /// an answer with records for a control log still empty here, counted
+    /// once per log. Every link kind ends this way (short and full links
+    /// alike); a server I created or already hold never counts.
+    fn is_join_answer(&mut self, log: &str, response: &SyncResponse) -> bool {
+        let control = self.sealing.get(log).is_some_and(|s| s.scope == Scope::Control);
+        if !control || response.records.is_empty() || self.joins_counted.contains(log) {
+            return false;
+        }
+        if self.store.count(log).unwrap_or(1) != 0 {
+            return false;
+        }
+        self.joins_counted.insert(log.to_owned());
+        true
+    }
+
     fn on_response(&mut self, key: (PeerId, String), response: SyncResponse) {
         self.decoding.insert(key.clone());
         // Presence: the answerer's binding says who it is (sent to members only).
@@ -7616,6 +7640,16 @@ mod tests {
         assert_eq!(owner.served(stranger.peer_id(), &chan()).await, 0, "the owner served the channel to a non-member");
         assert!(owner.served(member.peer_id(), &chan()).await >= 1);
         assert_eq!(counts(&stranger).await, (2, 0));
+        // NC-1: a join counts once, when the control log first arrives (a
+        // full link here: no invite fetch), whatever later pulls bring; the
+        // owner, who already held it, joined nothing.
+        let joins = |node: &Node| -> u64 {
+            node.net_stats().paths.iter().filter(|(p, ..)| *p == crate::netstats::NetPurpose::Join).map(|(.., n)| n).sum()
+        };
+        assert_eq!(joins(&member), 1, "{:?}", member.net_stats());
+        assert_eq!(joins(&stranger), 1);
+        assert_eq!(joins(&owner), 0);
+        assert_eq!(joins(&unbound), 0, "nothing arrived, so no join");
         assert_eq!(counts(&unbound).await, (0, 0), "a pull without a binding was answered");
         assert_eq!(counts(&outsider).await, (0, 0), "a wrong secret was answered");
         assert_eq!(counts(&by_name).await, (0, 0), "a sealed log was served by its plain name");

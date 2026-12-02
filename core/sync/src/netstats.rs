@@ -5,7 +5,8 @@
 //! core's lock, TL on #620).
 //!
 //! A count is the number of successful operations since start:
-//! - `Join`: invite fetches answered (the network step of a join);
+//! - `Join`: joins completed: a server's control log first arriving
+//!   (short and full links alike);
 //! - `Sync`: pulls answered;
 //! - `Call`: a call peer's media taking that path (once per change).
 

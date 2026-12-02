@@ -28,7 +28,7 @@
 | [app-lock.md](app-lock.md) | App lock screens: lock, in-call overlay, loading, settings (G-78) | – |
 | [blocked-and-member-search.md](blocked-and-member-search.md) | Blocked accounts list and member search (G-47, G-41) | – |
 | [markdown.md](markdown.md) | Markdown in messages: syntax, look, spoilers (G-25) | – |
-| [relay-in-app.md](relay-in-app.md) | Relay in the app: relaying status, port mapping and "my address in invite links" consent (#561) | – |
+| [relay-in-app.md](relay-in-app.md) | Relay in the app: relaying status, port mapping and "my address in invite links" consent (#561); shots 530–539 and 620–629 | – |
 | [relay-health.md](relay-health.md) | Relay health chip in the chat header: count for staff, state for members (owner question open); shots 610–619 | – |
 | [voice-ip-notice.md](voice-ip-notice.md) | קול v1: הודעה חד-פעמית על כתובת ה-IP לפני השיחה הראשונה | – |
 | [T21-firewall-tip.md](T21-firewall-tip.md) | טיפ על חומת האש של Windows כשחבר באותה רשת מחובר דרך הממסר (מחכה לדגל `sameLan` בליבה) | – |

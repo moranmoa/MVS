@@ -3358,6 +3358,13 @@ impl Core {
     /// R1b: the person's port-mapping choice (the settings switch, or the
     /// answer to the one-time ask). Shown with its consent line (PM1); the
     /// router is asked only while relaying is effective too.
+    /// R1b: quitting or after sign-out: the router mapping is removed and
+    /// waited for (bounded, PM4; SL on #647). `mvs-core` calls it when it
+    /// stops serving.
+    pub fn close_port_map(&self) {
+        self.ports.network.close_port_map();
+    }
+
     pub fn set_port_map(&self, on: bool) -> CoreResult<MemberRelay> {
         self.run(|inner, ports, _| {
             inner.db.set(KV_PORT_MAP, if on { b"on" } else { b"off" })?;

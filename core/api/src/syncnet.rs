@@ -584,6 +584,11 @@ impl Network for SyncNetwork {
         }
     }
 
+    fn close_port_map(&self) {
+        let close = tokio::time::timeout(std::time::Duration::from_secs(3), self.node.close_port_map());
+        let _ = self.runtime.block_on(close);
+    }
+
     fn relay_reachable(&self) -> bool {
         matches!(self.runtime.block_on(self.node.relay_reachable()), Ok(Some(_)))
     }

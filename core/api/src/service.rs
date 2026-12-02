@@ -1138,6 +1138,9 @@ impl Core {
             }
             let phrase = RecoveryPhrase::parse(words).map_err(phrase_error)?;
             inner.vault.restore(&phrase).map_err(vault_error)?;
+            // Relay health (SL on #684): an identity restored here starts
+            // with no presence data of whoever used this device before.
+            ports.network.clear_relay_presence();
             inner.db.delete(KV_RECOVERY_CHALLENGE)?;
             let me = inner.new_me(phrase, profile)?;
             let identity = inner.identity_json(&me)?;
@@ -4360,10 +4363,27 @@ impl Inner {
         let Some(me) = self.me.as_ref().map(Me::key) else { return Ok(()) };
         let tick = crate::relay_health::tick_of(ports.clock.now_ms());
         let due = self.relay_tick != Some(tick);
-        let presence = if due { ports.network.relay_presence() } else { None };
         // SL on #667: sync keeps presence data only on the members of the
-        // servers where I'm staff; empty means nothing at all.
-        let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
+        // servers where I'm staff; empty means nothing at all. Set before the
+        // read, in the same tick (TL on #684): sync answers nothing until its
+        // scope is first set, so the first tick after a start isn't blank.
+        let presence = if due {
+            let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
+            for server in self.db.servers()? {
+                if self.db.closed_at(server)?.is_some() {
+                    continue;
+                }
+                self.load(server)?;
+                let view = self.view(server)?;
+                if view.state.role(me) >= authority::Role::Admin {
+                    scope.extend(view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)));
+                }
+            }
+            ports.network.set_relay_presence_scope(&scope);
+            ports.network.relay_presence()
+        } else {
+            None
+        };
         for server in self.db.servers()? {
             if self.db.closed_at(server)?.is_some() {
                 // A closed server shows no chip: one `null`, at once, if a
@@ -4377,9 +4397,6 @@ impl Inner {
             self.load(server)?;
             let view = self.view(server)?;
             let staff = view.state.role(me) >= authority::Role::Admin;
-            if staff {
-                scope.extend(view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)));
-            }
             let before = self.relay_health.get(&server).copied();
             // A snapshot is taken for every server, also where I'm not staff:
             // if I become staff between ticks I see that last tick's value
@@ -4411,7 +4428,6 @@ impl Inner {
         }
         if due {
             self.relay_tick = Some(tick);
-            ports.network.set_relay_presence_scope(&scope);
         }
         Ok(())
     }

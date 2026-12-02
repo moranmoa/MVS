@@ -206,3 +206,15 @@ fn signing_out_clears_the_presence_log() {
     owner.core.sign_out(None, true).unwrap();
     assert_eq!(world.network.relay_presence_cleared(), 1);
 }
+
+/// SL on #684: restoring an identity on this device clears whatever
+/// presence data was there before.
+#[test]
+fn restoring_an_identity_clears_the_presence_log() {
+    let world = World::new();
+    let peer = world.peer();
+    let words = identity::RecoveryPhrase::generate().words().join(" ");
+    let before = world.network.relay_presence_cleared();
+    peer.core.restore_identity(words.split(' ').map(String::from).collect()).unwrap();
+    assert_eq!(world.network.relay_presence_cleared(), before + 1);
+}

@@ -419,6 +419,8 @@ pub struct LoopbackNetwork {
     relay_presence: Mutex<Option<RelayPresence>>,
     /// Relay health: the last scope the core set (tests).
     relay_scope: Mutex<BTreeSet<PublicKey>>,
+    /// Relay health: whether the core set a scope yet (tests; as #684).
+    relay_scope_set: Mutex<bool>,
     /// Relay health: how often `clear_relay_presence` was called (tests).
     relay_cleared: std::sync::atomic::AtomicUsize,
 }
@@ -473,11 +475,16 @@ impl Network for LoopbackNetwork {
     }
 
     fn relay_presence(&self) -> Option<RelayPresence> {
+        // As sync (#684): nothing until the scope is first set.
+        if !*self.relay_scope_set.lock().expect("not poisoned") {
+            return None;
+        }
         self.relay_presence.lock().expect("not poisoned").clone()
     }
 
     fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
         *self.relay_scope.lock().expect("not poisoned") = members.clone();
+        *self.relay_scope_set.lock().expect("not poisoned") = true;
     }
 
     fn clear_relay_presence(&self) {
@@ -798,7 +805,8 @@ pub struct RelayPresence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelayStat {
     pub member: PublicKey,
-    /// Its offer is within its TTL now.
+    /// Its offer was seen in this or the previous 10-minute bucket
+    /// (sync's meaning, #684).
     pub current: bool,
     /// Of the last 144 ten-minute buckets, those in which its offer was
     /// current.

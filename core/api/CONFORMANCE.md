@@ -698,6 +698,8 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - **A visibility change** between ticks, such as a role change, sends only the last snapshot, or `health: null` to someone who lost the role. Nothing fresher.
   - No per-relay data ever leaves the core.
   - **Collection scope (SL on #667):** each tick, the core sets `Network::set_relay_presence_scope` to the members (not kicked, not me) of the servers where I'm staff. Sync collects and keeps presence data only for them, drops it for anyone who leaves the scope, and an empty scope means nothing at all. It also deletes its log on sign-out. A closed server's snapshot is dropped.
+    - The scope is set before the read in the same tick (TL on #684): sync answers nothing until its scope is first set, so the first tick after a start isn't blank.
+    - `Network::clear_relay_presence` deletes sync's presence log, memory and disk, at sign-out and when an identity is restored on this device (SL conditions on #684).
 - `syncNow()`: test-only until `sync` drives updates. It shouldn't ship in
   the UI.
 

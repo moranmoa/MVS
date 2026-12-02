@@ -1266,7 +1266,7 @@ async fn a_slow_helper_keeps_the_punch_gate_closed_until_its_answer_settles() {
 
 /// R1b: a map request a fake gateway saw: internal port, lifetime asked (0
 /// deletes), and the PCP nonce (zeros for NAT-PMP).
-type MapSeen = Arc<std::sync::Mutex<Vec<(u16, u32, [u8; 12])>>>;
+type MapSeen = Arc<std::sync::Mutex<Vec<((u8, u16), u32, [u8; 12])>>>;
 
 /// R1b: a fake gateway on loopback, from 203.0.113.9. `pcp`: it speaks PCP
 /// (else NAT-PMP only). `lease`: the lifetime it grants (0: as asked).
@@ -1290,7 +1290,7 @@ fn fake_gateway_udp(pcp: bool, lease: u32, refuse_renewals: bool, refuse_udp: bo
                 (60, 2, 1) if pcp => {
                     let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
                     let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
-                    log.lock().unwrap().push((u16::from_be_bytes([buf[40], buf[41]]), lifetime, nonce));
+                    log.lock().unwrap().push(((buf[36], u16::from_be_bytes([buf[40], buf[41]])), lifetime, nonce));
                     let port = (buf[36], u16::from_be_bytes([buf[40], buf[41]]));
                     let refuse = lifetime > 0 && ((refuse_udp && buf[36] == 17) || (!granted_ports.insert(port) && refuse_renewals));
                     let granted = if lease == 0 || lifetime == 0 { lifetime } else { lease };
@@ -1307,7 +1307,7 @@ fn fake_gateway_udp(pcp: bool, lease: u32, refuse_renewals: bool, refuse_udp: bo
                 (12, 0, op @ (1 | 2)) => {
                     let internal = u16::from_be_bytes([buf[4], buf[5]]);
                     let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                    log.lock().unwrap().push((internal, lifetime, [0; 12]));
+                    log.lock().unwrap().push(((if op == 1 { 17 } else { 6 }, internal), lifetime, [0; 12]));
                     let port = (buf[1], u16::from_be_bytes([buf[4], buf[5]]));
                     let renewal = lifetime > 0 && !granted_ports.insert(port);
                     if renewal && silent_renewals {
@@ -1357,7 +1357,7 @@ async fn port_mappings_are_deleted_with_their_nonce_dropped_when_lapsed_and_at_s
     {
         let seen = seen.lock().unwrap();
         // TCP and UDP (QUIC) may share a port number: each delete must
-        // carry the nonce of a map of its port.
+        // carry the nonce of a map of its transport and port.
         for (port, _, nonce) in seen.iter().filter(|(_, l, _)| *l == 0) {
             assert!(
                 seen.iter().any(|(p, l, n)| *l > 0 && p == port && n == nonce),
@@ -1454,13 +1454,13 @@ async fn a_router_port_is_mapped_only_while_relaying_and_removed_after() {
     port_map_becomes(&a, |s| s == PortMapState::Off, "still mapped while relay-only").await;
     // "On" follows TCP; a UDP (QUIC) map asked in the same tick may still be
     // in flight when relay-only starts. Its grant is undone with a delete as
-    // it lands (PM4), so wait until every map has its delete, per port, and
+    // it lands (PM4), so wait until every map has its delete, per transport and port, and
     // only then require silence.
     let settled = || {
         let seen = seen.lock().unwrap();
-        let mut balance = std::collections::HashMap::<u16, i32>::new();
-        for (port, lifetime, _) in seen.iter() {
-            *balance.entry(*port).or_default() += if *lifetime > 0 { 1 } else { -1 };
+        let mut balance = std::collections::HashMap::<(u8, u16), i32>::new();
+        for (key, lifetime, _) in seen.iter() {
+            *balance.entry(*key).or_default() += if *lifetime > 0 { 1 } else { -1 };
         }
         balance.values().all(|b| *b <= 0)
     };

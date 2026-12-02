@@ -3553,6 +3553,12 @@ fn port_mapping_follows_the_choice_and_the_relay_gate() {
     assert_eq!((pm(&owner).on, pm(&owner).state), (true, PortMapStatus::Off));
     owner.core.set_relay_only(false).unwrap();
     assert_eq!(maps().last(), Some(&true));
+    // On battery (RR2) is a pause too: unmapped, then mapped again.
+    owner.core.set_on_battery(true).unwrap();
+    assert_eq!(maps().last(), Some(&false), "still mapped on battery");
+    assert_eq!((pm(&owner).on, pm(&owner).state), (true, PortMapStatus::Off));
+    owner.core.set_on_battery(false).unwrap();
+    assert_eq!(maps().last(), Some(&true), "not mapped again off battery");
     // Turned off: removed, never asked again.
     owner.core.set_port_map(false).unwrap();
     assert_eq!(maps().last(), Some(&false));

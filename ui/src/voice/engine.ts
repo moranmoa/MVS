@@ -184,6 +184,8 @@ export interface VoiceEngineOptions {
   answerTimeoutMs?: number;
   /** The answerer's wait for a connection. Default 30 s. */
   connectTimeoutMs?: number;
+  /** The offerer's wait for a microphone that's still opening, before it builds a connection without one. Default 2 s. */
+  micWaitMs?: number;
   /** G-81, off by default: use TURN credentials from the core. */
   enableTurn?: boolean;
   /** The configured relay host; TURN URLs must name exactly this host. Without it, no TURN. */
@@ -272,6 +274,8 @@ interface Peer {
   watchdog: ReturnType<typeof setTimeout> | null;
   /** A verified call that dropped: the give-up timer and the offerer's re-sends. */
   recovery: { giveUp: ReturnType<typeof setTimeout>; resend: ReturnType<typeof setInterval> | null } | null;
+  /** Offerer: a late mic made the transceiver sendrecv; re-offer once the connection is verified and stable. */
+  reofferOwed?: boolean;
   /** A short wait on `disconnected` before restarting: it often comes back by itself. */
   grace: ReturnType<typeof setTimeout> | null;
   /** G-81 diagnostics: when this connection started, how long to connect, what I gathered. */
@@ -431,6 +435,15 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
   const peers = new Map<Id, Peer>();
   /** Dropped for a security reason; not reconnected until the call ends. */
   const refused = new Set<Id>();
+  /**
+   * QA P1 (0.6.0): the core's call.state can arrive while my microphone is
+   * still opening, and reconcile() then offers. The offerer waits for it
+   * (bounded) rather than building a receive-only connection.
+   */
+  let micPending: Promise<unknown> | null = null;
+  const micWaitMs = options.micWaitMs ?? 2_000;
+  /** Offers waiting for the microphone, so reconcile() doesn't start a second one. */
+  const offering = new Set<Id>();
 
   // ---- G-81 B state ----------------------------------------------------------
   const p2p = options.p2p === true;
@@ -704,6 +717,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
 /** Opens the chosen (or default) microphone and swaps it into every connection. */
   async function switchMic() {
     const gen = generation;
+    const first = !local;
     const next = await openChosenMic();
     if (gen !== generation) {
       for (const t of next.getTracks()) t.stop();
@@ -720,8 +734,55 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     applyMute();
     localMeter = makeMeter(next);
     micState = 'connected';
-    if (session && callId) session.start(callId, track); // G-81 B: the new mic
+    if (first) attachLateMic(); // receive-only connections start sending (and B)
+    else if (session && callId) session.start(callId, track); // G-81 B: the new mic
     emitParticipants();
+  }
+
+  /**
+   * A microphone that arrived after connections were made (QA P1, 0.6.0).
+   * Each connection's audio transceiver gets the track. One that can't send
+   * yet (receive-only) needs a renegotiation: as the offerer I re-offer on the
+   * same connection (after the current exchange, if one is in flight); as the
+   * answerer I can't (glare rule), so the user is asked to rejoin to talk.
+   */
+  function attachLateMic() {
+    const track = micTrack();
+    if (!track || !local) return;
+    let answererStuck = false;
+    for (const p of peers.values()) {
+      if (p.closed) continue;
+      const t = p.pc.getTransceivers().find((x) => x.currentDirection !== 'stopped' && (x.receiver.track?.kind ?? 'audio') === 'audio');
+      if (!t) continue;
+      if (t.sender.track !== track) void t.sender.replaceTrack(track).catch(() => {});
+      try {
+        t.sender.setStreams?.(local);
+      } catch {
+        // older Chromium: the track alone is enough
+      }
+      if (t.direction === 'sendrecv' || t.direction === 'sendonly') continue;
+      if (!p.offerer) {
+        answererStuck = true;
+        continue;
+      }
+      t.direction = 'sendrecv';
+      p.reofferOwed = true;
+      reofferIfDue(p);
+    }
+    if (session && callId) session.start(callId, track); // G-81 B: start sending
+    if (answererStuck) emit('error', { code: 'rejoin-to-talk' });
+  }
+
+  /**
+   * The owed re-offer goes out only on a verified, stable connection: not in
+   * the middle of an exchange (glare), and not before DTLS is up, so the
+   * answerer renegotiates on the same connection instead of starting over.
+   * Called again when the answer lands and when the connection is verified.
+   */
+  function reofferIfDue(p: Peer) {
+    if (!p.reofferOwed || p.closed || !p.offerer || !p.verified || p.pc.signalingState !== 'stable') return;
+    p.reofferOwed = false;
+    void sendDescription(p, 'offer').catch(() => {});
   }
 
     function micTrack(): MediaStreamTrack | null {
@@ -1015,6 +1076,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
       return dropPeer(peer, 'fingerprint-mismatch');
     }
     peer.verified = true;
+    reofferIfDue(peer); // a late mic's re-offer, held until now
     peer.state = 'connected';
     if (peer.watchdog) clearTimeout(peer.watchdog);
     peer.watchdog = null;
@@ -1078,6 +1140,13 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
   }
 
   async function offerTo(id: Id, attempt = 1) {
+    if (micPending && attempt === 1) {
+      const gen = generation;
+      offering.add(id);
+      await Promise.race([micPending, new Promise((r) => setTimeout(r, micWaitMs))]);
+      offering.delete(id);
+      if (gen !== generation || !active || peers.has(id) || !members.has(id) || refused.has(id)) return;
+    }
     const peer = createPeer(id, true, attempt);
     try {
       await sendDescription(peer, 'offer');
@@ -1164,12 +1233,13 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     try {
       if (signal.kind === 'offer') {
         if (iOffer) return; // glare: the lower identity offers, so mine wins
-        // An ICE restart (new TURN credentials) on a working connection: same
-        // certificate, so renegotiate on it; the checks still run.
+        // An ICE restart (new TURN credentials) on a working connection, or a
+        // late mic's re-offer (QA P1): same pinned certificate, so renegotiate
+        // on it; the DTLS certificate check still runs when it connects.
         if (
           existing &&
           !existing.offerer &&
-          existing.verified &&
+          existing.fingerprint !== null &&
           existing.pc.signalingState === 'stable' &&
           soleFingerprint(signal.payload) === existing.fingerprint
         ) {
@@ -1188,7 +1258,8 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
         await sendDescription(peer, 'answer');
       } else if (signal.kind === 'answer') {
         if (!existing || !existing.offerer || existing.pc.signalingState !== 'have-local-offer') return;
-        await applyRemote(existing, 'answer', signal.payload);
+        if (!(await applyRemote(existing, 'answer', signal.payload))) return;
+        reofferIfDue(existing);
       } else if (signal.kind === 'ice') {
         if (!existing) return;
         let init: RTCIceCandidateInit;
@@ -1244,7 +1315,7 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     }
     for (const p of [...peers.values()]) if (!members.has(p.id)) dropPeer(p);
     for (const id of members) {
-      if (peers.has(id) || refused.has(id) || bPeers.has(id)) continue;
+      if (peers.has(id) || refused.has(id) || bPeers.has(id) || offering.has(id)) continue;
       if (!useWebrtc(id)) {
         toB(id);
         continue;
@@ -1444,8 +1515,10 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     micState = 'connecting';
     speaking = {};
     const turnReady = ensureTurn(gen); // alongside the microphone
+    const micOpen = openChosenMic();
+    micPending = micOpen.catch(() => {});
     try {
-      local = await openChosenMic();
+      local = await micOpen;
       if (gen !== generation) {
         for (const t of local.getTracks()) t.stop();
         return;
@@ -1453,11 +1526,15 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
       applyMute();
       localMeter = makeMeter(local);
       micState = 'connected';
+      // Connections made while it opened (an offerer that waited too long, or an answerer): send it now.
+      attachLateMic();
     } catch (e) {
       if (gen !== generation) return;
       local = null;
       micState = 'failed';
       emit('error', { code: micError(e) }); // still listen
+    } finally {
+      if (gen === generation) micPending = null;
     }
     await turnReady;
     if (gen !== generation) return;
@@ -1529,10 +1606,16 @@ export function createVoiceEngine(core: VoiceCore, options: VoiceEngineOptions =
     async setInputDevice(deviceId) {
       inputId = deviceId || undefined;
       if (!active) return;
-      // Connections made without a microphone are receive-only; sending would
-      // need a renegotiation the answerer can't start (glare rule). v1: rejoin.
+      // A first microphone during the call: attachLateMic() makes the
+      // connections send (re-offering where I'm the offerer; an answerer's
+      // connection still asks to rejoin to talk). Still no microphone: the
+      // same error as at join, and the call keeps listening.
       if (!local) {
-        emit('error', { code: 'rejoin-to-talk' });
+        try {
+          await switchMic();
+        } catch (e) {
+          emit('error', { code: micError(e) });
+        }
         return;
       }
       await switchMic();

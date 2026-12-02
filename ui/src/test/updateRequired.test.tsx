@@ -10,6 +10,7 @@ import { App } from '../app/App';
 import type { Settings } from '../app/settings';
 import type { CoreEvents } from '../core/api';
 import { MockCore, type MockOptions } from '../core/mock';
+import { appReady } from './appReady';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
@@ -27,8 +28,7 @@ async function setup(options: MockOptions = {}) {
   const check = vi.spyOn(core, 'checkUpdate');
   const restart = vi.spyOn(core, 'restartToUpdate').mockResolvedValue();
   render(<App core={core} initialSettings={en} />);
-  await screen.findByRole('textbox', { name: /^Message / });
-  await act(async () => {});
+  await appReady();
   return { core, check, restart };
 }
 

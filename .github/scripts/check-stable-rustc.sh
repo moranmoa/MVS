@@ -22,10 +22,15 @@ if ! printf '%s' "$release" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
 fi
 
 # The same cfg forced by flags (env or cargo config) would also enable it.
+# Per-target flags too (CARGO_TARGET_<TRIPLE>_RUSTFLAGS), and the user-level
+# cargo config in $CARGO_HOME as well as the project ones.
 flags="${RUSTFLAGS:-} ${CARGO_ENCODED_RUSTFLAGS:-} ${CARGO_BUILD_RUSTFLAGS:-}"
-config=$(cat .cargo/config.toml .cargo/config ../.cargo/config.toml ../.cargo/config 2>/dev/null || true)
+flags+=" $(env | sed -n 's/^CARGO_TARGET_[A-Z0-9_]*_RUSTFLAGS=//p')"
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+config=$(cat .cargo/config.toml .cargo/config ../.cargo/config.toml ../.cargo/config \
+  "$cargo_home/config.toml" "$cargo_home/config" 2>/dev/null || true)
 if printf '%s\n%s\n' "$flags" "$config" | grep -Eq -- 'cfg[^a-z]*nightly'; then
-  echo "::error::'--cfg nightly' is set in RUSTFLAGS or a cargo config; that enables curve25519-dalek's nightly-only backend"
+  echo "::error::'--cfg nightly' is set in RUSTFLAGS (any form) or a cargo config; that enables curve25519-dalek's nightly-only backend"
   exit 1
 fi
 

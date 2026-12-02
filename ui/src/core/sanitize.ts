@@ -39,6 +39,7 @@ import type {
   PortMap,
   Id,
   UpdateGate,
+  RelayHealth,
 } from './types';
 import { REPORT_REASONS } from './types';
 
@@ -752,11 +753,23 @@ export function cleanServerRestore(r: unknown): ServerRestore | null {
   return { state: st, found, waiting };
 }
 
+/** Relay health (#663): exact values only, else no chip. */
+function cleanRelayHealth(h: unknown): RelayHealth | null {
+  if (!h || typeof h !== 'object') return null;
+  const r = h as Record<string, unknown>;
+  const buckets: unknown[] = [0, 1, 2, 3, 4, 5, '6+', null];
+  const colours: unknown[] = ['good', 'fair', 'low'];
+  if (!buckets.includes(r.countBucket) || !colours.includes(r.colour) || typeof r.measuring !== 'boolean') return null;
+  if (r.measuring && r.colour === 'good') return null;
+  return { countBucket: r.countBucket as RelayHealth['countBucket'], colour: r.colour as RelayHealth['colour'], measuring: r.measuring };
+}
+
 /** A cleaner may return null to drop the event altogether. */
 const EVENT_CLEANERS: { [E in CoreEventName]?: (p: CoreEvents[E]) => CoreEvents[E] | null } = {
   'identity.changed': cleanIdentity,
   'server.added': cleanServer,
   'server.updated': cleanServer,
+  'relayHealth.changed': (p) => ({ serverId: id(p.serverId), health: cleanRelayHealth(p.health) }),
   'server.removed': (p) => ({ serverId: id(p.serverId), reason: p.reason === 'left' || p.reason === 'closed' || p.reason === 'age' ? p.reason : undefined }),
   'server.closed': (p) => ({ serverId: id(p.serverId) }),
   'channel.updated': cleanChannel,
@@ -861,6 +874,7 @@ export function guardCore(core: CoreApi): CoreApi {
     renameServer: wrap(core.renameServer, cleanServer),
     setAgeRestriction: wrap(core.setAgeRestriction, cleanServer),
     countAgeAffected: wrap(core.countAgeAffected, (r) => ({ count: count(r?.count) })),
+    relayHealth: wrap(core.relayHealth, cleanRelayHealth),
     setServerIcon: wrap(core.setServerIcon, cleanServer),
     setServerDescription: wrap(core.setServerDescription, cleanServer),
     getUpdateNeeded: wrap(core.getUpdateNeeded, (l) => (Array.isArray(l) ? l.filter((x): x is string => typeof x === 'string').map(id) : [])),

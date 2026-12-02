@@ -684,6 +684,19 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - the old secret's read-only frozen prefix (S3/S4, dev-sync);
     - re-issued invites with the owner notice, the backup and the LAN beacon key following the rotation (S5);
     - with no owner online, an admin rotating for a leave after 24 h plus 0–6 h of jitter (Security Lead Q1 on #609, step 2c).
+- Relay health (#638, UX spec `docs/ux/specs/relay-health.md`, #663):
+  - `relayHealth(serverId)` returns `{ countBucket: 0–5 | '6+', colour: 'good' | 'fair' | 'low', measuring }` or `null`.
+    - It's `null` for anyone below admin (SL condition 1, enforced here), with no relay data (no R1, or an older sync), or before the first tick.
+    - It's always the last tick's snapshot, never a fresh computation, so reopening a server can't bypass the tick (SL).
+  - **The count:** this server's current members (not me) whose relay offer sync holds now, capped at 6+.
+  - **The states:**
+    - good: at least 6 of them at ≥95% (137 of the last 144 ten-minute buckets);
+    - low: 0–2;
+    - fair: otherwise.
+    - measuring: sync's data covers under 24 h. It blocks only good, so good shows as fair.
+  - **The fixed tick (SL):** one read of `Network::relay_presence` per wall-clock 10-minute tick (the sync side is dev-sync's; no queries, RR3), and `relayHealth.changed { serverId, health }` to the owner and admins on that tick. Low shows on the next tick too.
+  - **A visibility change** between ticks, such as a role change, sends only the last snapshot, or `health: null` to someone who lost the role. Nothing fresher.
+  - No per-relay data ever leaves the core.
 - `syncNow()`: test-only until `sync` drives updates. It shouldn't ship in
   the UI.
 

@@ -189,6 +189,15 @@ pub trait Network: Send + Sync {
         Vec::new()
     }
 
+    /// Relay health (#638, #663; the sync side is dev-sync's): the member
+    /// relays whose signed offers this computer holds or held in the last
+    /// 24 h, and how much of that day its data covers. Read only on the
+    /// core's fixed 10-minute tick (SL). `None`: not available (no R1, or
+    /// an older sync), so no chip.
+    fn relay_presence(&self) -> Option<RelayPresence> {
+        None
+    }
+
     /// GAP-4: sync `server` members-only, with its secret, and these
     /// channels (the ones authority knows). Called at load and whenever
     /// the channels change; opening again is harmless.
@@ -389,6 +398,8 @@ pub struct LoopbackNetwork {
     link: Mutex<Option<FakeLink>>,
     /// The detector: what `offer_raw` peeked, for `take_unknown_records`.
     unknown: Mutex<Vec<records::UnknownRecord>>,
+    /// Relay health: what `relay_presence` answers (tests).
+    relay_presence: Mutex<Option<RelayPresence>>,
 }
 
 impl LoopbackNetwork {
@@ -407,6 +418,11 @@ impl LoopbackNetwork {
         buddies.get(member.as_bytes()).map(|held| held.keys().copied().collect()).unwrap_or_default()
     }
 
+    /// Tests: what `relay_presence` answers from now on.
+    pub fn set_relay_presence(&self, presence: Option<RelayPresence>) {
+        *self.relay_presence.lock().expect("not poisoned") = presence;
+    }
+
     /// Tests: bytes a peer sent, as sync's ingest sees them. A record
     /// decodes and is published; one of a kind this version doesn't know
     /// goes to `take_unknown_records` if `peek_unknown` reports it; anything
@@ -423,6 +439,10 @@ impl LoopbackNetwork {
 impl Network for LoopbackNetwork {
     fn take_unknown_records(&self) -> Vec<records::UnknownRecord> {
         std::mem::take(&mut *self.unknown.lock().expect("not poisoned"))
+    }
+
+    fn relay_presence(&self) -> Option<RelayPresence> {
+        self.relay_presence.lock().expect("not poisoned").clone()
     }
 
     fn publish(&self, record: &Record) {
@@ -722,6 +742,27 @@ pub trait GroupCipher: Send + Sync {
         let _ = (server, channel, members);
         Err(CipherError::Unavailable)
     }
+}
+
+/// Relay health: what sync observed passively of member relays' offers
+/// (no queries, RR3). Kept on this device only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayPresence {
+    pub relays: Vec<RelayStat>,
+    /// How much of the last 24 h this computer's presence data covers
+    /// (ms; persisted across restarts by sync).
+    pub covered_ms: u64,
+}
+
+/// One member relay, by the identity bound to the offering peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayStat {
+    pub member: PublicKey,
+    /// Its offer is within its TTL now.
+    pub current: bool,
+    /// Of the last 144 ten-minute buckets, those in which its offer was
+    /// current.
+    pub buckets_present: u16,
 }
 
 /// A decrypted channel message.

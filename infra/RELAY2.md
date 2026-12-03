@@ -75,12 +75,18 @@ variables, never in git):
 
 ## Adding relay-2 to the alpha build's static list
 
-Cleared by the Tech Lead on 2026-12-03 (Q8/Q10): the latency hunt closed, and
-#715 and #718 were verified. The client side is ready, because multi-relay
-parts A–C (#409, #448, #477) take a relay list and a bootstrap list. What's
-left is configuration, nothing in git:
+**Gate (Tech Lead, Q10):** relay-2 joins the list only after a live
+measurement passes with relay-2 in the path, on two networks. Pass means:
+- joins and key waits in the post-#715/#718 range;
+- no circuit-denial climb;
+- 4011 reachable from outside.
+
+Test relays alone don't count. The client side is ready, because multi-relay
+parts A–C (#409, #448, #477) take a relay list and a bootstrap list. Once the
+gate passes, what's left is configuration, nothing in git:
 
 1. **Router (owner):** 4011/tcp and 4011/udp forwarded to this PC (above).
+   Confirm it from outside in the live measurement.
 2. **A public hostname for relay-2 (owner, Q10):** a DNS name that points at
    the public IP. Never the private domain, never a bare IP in the build.
 3. **Repository variables (owner or manager only).** List entries are

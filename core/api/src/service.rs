@@ -1000,6 +1000,11 @@ impl Core {
         let result = {
             let mut inner = self.lock();
             let result = f(&mut inner, &self.ports, &mut events);
+            // SL on #715: what a prune or purge deleted leaves the WAL too.
+            // Never fails the command; a failed scrub stays pending.
+            if let Err(e) = inner.db.scrub() {
+                eprintln!("mvs-core: the WAL wasn't checkpointed: {:?}", e.code);
+            }
             // Member relays: anything the command changed is announced.
             let started = std::time::Instant::now();
             inner.check_member_relay(&self.ports, &mut events);
@@ -3146,14 +3151,28 @@ impl Core {
                 let topics_before = inner.view(server)?.state.topics.clone();
                 let mut changed = false;
                 let mut joins = 0usize;
-                for record in records {
-                    if record.server() == server {
-                        let join = record.kind() == Kind::Join && record.author() != me;
-                        let stored = inner.store(server, record)?;
-                        joins += usize::from(join && stored);
-                        changed |= stored;
+                // One transaction per server and round (TL on the WAL PR):
+                // one WAL append, not one per record. `NORMAL`: fetched.
+                inner.db.begin(false)?;
+                let ingested = (|| -> CoreResult<()> {
+                    for record in records {
+                        if record.server() == server {
+                            let join = record.kind() == Kind::Join && record.author() != me;
+                            let stored = inner.store(server, record)?;
+                            joins += usize::from(join && stored);
+                            changed |= stored;
+                        }
                     }
+                    Ok(())
+                })();
+                let ended = inner.db.end(ingested.is_ok());
+                if ingested.is_err() || ended.is_err() {
+                    // The loaded log may hold records that never reached the
+                    // disk (a rollback, or a failed commit): reload it.
+                    inner.logs.remove(&server);
                 }
+                ingested?;
+                ended?;
                 if joins > 0 {
                     // Latency (TL plan): when another member's join is stored here.
                     tracing::debug!(target: "mvs::keys", joins, "a member's join stored");
@@ -6291,7 +6310,7 @@ impl Inner {
             return Ok(record);
         }
         for record in &joined {
-            self.db.put_record(record)?;
+            self.db.put_own_record(record)?;
         }
         ports.network.publish(&record);
         Ok(record)
@@ -6631,10 +6650,17 @@ impl Inner {
     /// Offers a record to the loaded log and stores whatever joined because
     /// of it; false if nothing joined (a duplicate, or still waiting on deps).
     fn store(&mut self, server: ServerId, record: Record) -> CoreResult<bool> {
+        let me = self.me.as_ref().map(Me::key);
         let log = self.logs.get_mut(&server).ok_or(ErrorCode::Internal)?;
         let joined = log.add(record);
         for record in &joined {
-            self.db.put_record(record)?;
+            // Mine durably (TL on the WAL PR): it is published next, and only
+            // this device has it until then. Others' come back from the network.
+            if Some(record.author()) == me {
+                self.db.put_own_record(record)?;
+            } else {
+                self.db.put_record(record)?;
+            }
         }
         Ok(!joined.is_empty())
     }
@@ -6784,30 +6810,49 @@ impl Inner {
                 sign(&view, view.deps(None), &action)
             })
             .transpose()?;
-        for record in log.records.iter().chain(&log.channel) {
-            self.db.put_record(record)?;
-        }
-        self.logs.insert(server, log);
-        if let Some(profile) = profile {
-            mine.push(profile.clone());
-            self.store(server, profile)?;
-        }
-        // Likewise a member without a birth date keeps its earlier claim:
-        // a claim from no date would say "not adult", which counts at once.
-        if !age_unknown_member {
-            if let Some(claim) = self.age_claim(ports, server)? {
-                mine.push(claim.clone());
-                self.store(server, claim)?;
+        // Latency (TL, gap 1): the local writes before the first publish,
+        // timed. Counts and durations only.
+        let writing = std::time::Instant::now();
+        let fetched_records = log.records.len() + log.channel.len();
+        // One durable batch (TL on the WAL PR): the fetched log, my join,
+        // profile and claim, the secret and the server row commit together
+        // with one fsync, before anything is published that refers to them.
+        self.db.begin(true)?;
+        let stored = (|| -> CoreResult<()> {
+            for record in log.records.iter().chain(&log.channel) {
+                self.db.put_record(record)?;
             }
+            self.logs.insert(server, log);
+            if let Some(profile) = profile {
+                mine.push(profile.clone());
+                self.store(server, profile)?;
+            }
+            // Likewise a member without a birth date keeps its earlier claim:
+            // a claim from no date would say "not adult", which counts at once.
+            if !age_unknown_member {
+                if let Some(claim) = self.age_claim(ports, server)? {
+                    mine.push(claim.clone());
+                    self.store(server, claim)?;
+                }
+            }
+            self.save_secret(server, secret)?;
+            self.db.add_server(server, ports.clock.now_ms())
+        })();
+        let ended = self.db.end(stored.is_ok());
+        if stored.is_err() || ended.is_err() {
+            // Nothing of the join reached the disk: no loaded log either.
+            self.logs.remove(&server);
         }
+        stored?;
+        ended?;
+        let store_ms = writing.elapsed().as_millis() as u64;
+        tracing::debug!(target: "mvs::join", records = fetched_records, store_ms, "join: stored locally");
         let started = std::time::Instant::now();
         for record in &mine {
             ports.network.publish(record);
         }
         let publish_ms = started.elapsed().as_millis() as u64;
         tracing::debug!(target: "mvs::join", records = mine.len(), publish_ms, "join: records published");
-        self.save_secret(server, secret)?;
-        self.db.add_server(server, ports.clock.now_ms())?;
         events.push(Event::ServerAdded(self.summary(server)?));
         Ok(JoinStatus::Joined { link, server_id: server_hex })
     }

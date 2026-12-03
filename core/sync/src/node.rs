@@ -455,7 +455,76 @@ enum Command {
     Shutdown { reply: oneshot::Sender<()> },
 }
 
+/// A command and when it was sent (latency hunt: its wait in the queue).
+struct Queued {
+    at: Instant,
+    command: Command,
+}
+
+/// Latency hunt (TL plan, gap 1): a node-task step at or over this long is
+/// logged, since every node round trip the core makes under its lock waits
+/// behind it.
+const SLOW_NODE_STEP: Duration = Duration::from_millis(250);
+
+/// Logs (debug, target `mvs::node`) a node-task step that took at least
+/// [`SLOW_NODE_STEP`], or a command that waited that long in the queue. Only
+/// the step's name and times: never a peer, a log name or a record.
+fn slow_node_step(name: &'static str, started: Instant, waited: Option<Duration>) {
+    let took = started.elapsed();
+    if took >= SLOW_NODE_STEP || waited.is_some_and(|w| w >= SLOW_NODE_STEP) {
+        let waited_ms = waited.map(|w| w.as_millis() as u64);
+        debug!(target: "mvs::node", step = name, took_ms = took.as_millis() as u64, waited_ms, "slow node step");
+    }
+}
+
 impl Command {
+    /// The command's name, for the slow-step log (never its contents).
+    fn name(&self) -> &'static str {
+        match self {
+            Command::Append { .. } => "append",
+            Command::Heads { .. } => "heads",
+            Command::Open { .. } => "open",
+            Command::OpenServer { .. } => "open server",
+            Command::OpenChannel { .. } => "open channel",
+            Command::State { .. } => "state",
+            Command::Presence { .. } => "presence",
+            Command::Peers { .. } => "peers",
+            Command::DirectPeers { .. } => "direct peers",
+            Command::ListenAddrs { .. } => "listen addrs",
+            Command::RelayOnly { .. } => "relay only",
+            Command::NoDirectDials => "no direct dials",
+            Command::Quiet => "quiet",
+            Command::NoHolePunch => "no hole punch",
+            Command::PortMap { .. } => "port map",
+            Command::PortMapState { .. } => "port map state",
+            Command::PortMapClose { .. } => "port map close",
+            Command::MemberRelay { .. } => "member relay",
+            Command::Prune { .. } => "prune",
+            Command::VoiceSend { .. } => "voice send",
+            Command::TypingSend { .. } => "typing send",
+            Command::ReportSend { .. } => "report send",
+            Command::ReportSink { .. } => "report sink",
+            Command::VoiceCall { .. } => "voice call",
+            Command::RelayReachable { .. } => "relay reachable",
+            Command::ServeInvite { .. } => "serve invite",
+            Command::DropInvite { .. } => "drop invite",
+            Command::DropServerInvites { .. } => "drop server invites",
+            Command::FetchInvite { .. } => "fetch invite",
+            Command::PutBackup { .. } => "put backup",
+            Command::FetchBackup { .. } => "fetch backup",
+            Command::PutNotice { .. } => "put notice",
+            Command::FetchNotices { .. } => "fetch notices",
+            Command::NoticeSigner { .. } => "notice signer",
+            Command::LanBeacon { .. } => "lan beacon",
+            Command::LinkOpen { .. } => "link open",
+            Command::LinkClose => "link close",
+            Command::LinkFind { .. } => "link find",
+            Command::LinkRequest { .. } => "link request",
+            Command::Shutdown { .. } => "shutdown",
+            _ => "test",
+        }
+    }
+
     /// Quiet (RU1, SL on #593): what still runs. Reading local state, and
     /// local-only changes; never anything that signs, sends, dials or
     /// subscribes. Everything else is dropped, so its caller fails.
@@ -741,7 +810,7 @@ const VOICE_OVERLAP: Duration = Duration::from_secs(1);
 /// [`Node::shutdown`].
 pub struct Node {
     peer_id: PeerId,
-    commands: mpsc::UnboundedSender<Command>,
+    commands: mpsc::UnboundedSender<Queued>,
     /// G-81: frames to send, bounded; full drops the frame (`voice_frame`).
     voice_frames: mpsc::Sender<VoiceFrame>,
     /// NC-1: success counts by path, read without a round-trip.
@@ -1515,7 +1584,7 @@ impl Node {
     }
 
     fn send(&self, command: Command) -> Result<()> {
-        self.commands.send(command).ok().context("node has stopped")
+        self.commands.send(Queued { at: Instant::now(), command }).ok().context("node has stopped")
     }
 }
 
@@ -2061,7 +2130,7 @@ enum Ingest {
 impl Task {
     async fn run(
         mut self,
-        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut commands: mpsc::UnboundedReceiver<Queued>,
         mut answers: mpsc::UnboundedReceiver<Answer>,
         mut decoded: mpsc::UnboundedReceiver<Decoded>,
         mut beacon_rx: mpsc::Receiver<(std::net::IpAddr, Vec<u8>)>,
@@ -2074,17 +2143,17 @@ impl Task {
         let mut soon = tokio::time::interval(ACK_PULL);
         loop {
             tokio::select! {
-                command = commands.recv() => match command {
+                command = commands.recv() => match command.map(|q| (q.at, q.command)) {
                     // R1b: the app is quitting or signing out: the router
                     // mapping goes now, waited for (bounded), and isn't
                     // asked for again (PM4; SL on #647).
-                    Some(Command::PortMapClose { reply }) => {
+                    Some((_, Command::PortMapClose { reply })) => {
                         self.port_map_want = false;
                         self.portmap_shutdown().await;
                         self.port_map.state = PortMapState::Off;
                         let _ = reply.send(());
                     }
-                    Some(Command::Shutdown { reply }) => {
+                    Some((_, Command::Shutdown { reply })) => {
                         // R1b: the router mapping goes first (PM4, TL B4).
                         self.portmap_shutdown().await;
                         drop(self.swarm);
@@ -2094,18 +2163,32 @@ impl Task {
                     }
                     // Quiet (RU1): nothing but shutting down; a dropped reply
                     // makes its caller fail (no put, send or fetch goes out).
-                    Some(command) if self.quiet && !command.quiet_ok() => drop(command),
-                    Some(command) => self.on_command(command),
+                    Some((_, command)) if self.quiet && !command.quiet_ok() => drop(command),
+                    Some((at, command)) => {
+                        let (name, started) = (command.name(), Instant::now());
+                        self.on_command(command);
+                        slow_node_step(name, started, Some(started.duration_since(at)));
+                    }
                     None => return,
                 },
                 event = self.swarm.select_next_some() => {
+                    let started = Instant::now();
                     self.on_swarm_event(event);
                     if self.voice_dirty {
                         self.voice_reroute();
                     }
+                    slow_node_step("swarm event", started, None);
                 }
-                Some(answer) = answers.recv() => self.send_answer(answer),
-                Some((key, records, more, acked)) = decoded.recv() => self.on_decoded(key, records, more, acked),
+                Some(answer) = answers.recv() => {
+                    let started = Instant::now();
+                    self.send_answer(answer);
+                    slow_node_step("send answer", started, None);
+                }
+                Some((key, records, more, acked)) = decoded.recv() => {
+                    let started = Instant::now();
+                    self.on_decoded(key, records, more, acked);
+                    slow_node_step("store decoded page", started, None);
+                }
                 Some((ip, packet)) = beacon_rx.recv() => self.on_beacon(ip, packet),
                 Some(frame) = voice_frame_rx.recv() => self.voice_out_frame(frame),
                 Some((identity, connection, frame)) = self.voice_in_rx.recv() => self.voice_in_frame(identity, connection, frame),
@@ -2114,6 +2197,7 @@ impl Task {
                     if self.quiet {
                         continue;
                     }
+                    let started = Instant::now();
                     // T24: send what the outgoing rate held back.
                     let waiting: Vec<PeerId> = self.queued_pulls.keys().copied().collect();
                     for peer in waiting {
@@ -2134,6 +2218,9 @@ impl Task {
                     self.check_remembered();
                     let gone = self.presence.expire(Instant::now());
                     self.went_offline(gone);
+                    // Includes direct_fallback: direct dials are only
+                    // scheduled here (Swarm::dial doesn't wait for them).
+                    slow_node_step("1 s tick", started, None);
                 }
                 _ = anti_entropy.tick() => {
                     if self.quiet {
@@ -2145,16 +2232,20 @@ impl Task {
                     let now = Instant::now();
                     self.empty_from.retain(|_, until| now < *until);
                     self.probed.retain(|_, at| now < *at + UNBOUND_REPROBE);
+                    let started = Instant::now();
                     self.log_gossip_mesh();
                     self.pull_all("round");
+                    slow_node_step("anti-entropy round", started, None);
                 }
                 _ = discovery.tick() => {
                     if self.quiet {
                         continue;
                     }
+                    let started = Instant::now();
                     self.discover();
                     self.member_relay_fallback();
                     self.redial_remembered();
+                    slow_node_step("discovery", started, None);
                 }
             }
         }

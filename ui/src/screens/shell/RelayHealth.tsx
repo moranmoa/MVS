@@ -25,16 +25,20 @@ export function useRelayHealth(serverId: Id): RelayHealth | null {
   const [health, setHealth] = useState<RelayHealth | null>(null);
   useEffect(() => {
     let live = true;
+    // TL: once a tick's event is in, the mount's answer may be older: it's dropped.
+    let evented = false;
     setHealth(null);
     // An older core has no relayHealth: no chip.
     Promise.resolve()
       .then(() => core.relayHealth(serverId))
       .then(
-        (v) => live && setHealth(v ?? null),
+        (v) => live && !evented && setHealth(v ?? null),
         () => {},
       );
     const off = core.on('relayHealth.changed', (e) => {
-      if (live && e.serverId === serverId) setHealth(e.health ?? null);
+      if (!live || e.serverId !== serverId) return;
+      evented = true;
+      setHealth(e.health ?? null);
     });
     return () => {
       live = false;

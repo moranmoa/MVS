@@ -122,7 +122,7 @@ describe('the staff chip', () => {
     fireEvent.focus(c);
     expect(tip()!.hidden).toBe(false);
     expect(tip()!.getAttribute('role')).toBe('tooltip');
-    expect(tip()!.textContent).toBe(HINT + 'This computer is still collecting data. This takes about 6 hours with MVS running.');
+    expect(tip()!.textContent).toBe(HINT + 'This computer is still collecting data. This takes about 6\u00a0hours with MVS running.');
     fireEvent.keyDown(c, { key: 'Escape' });
     expect(tip()!.hidden).toBe(true);
     fireEvent.blur(c);
@@ -207,6 +207,20 @@ describe('the chip asks on mount and after an unlock', () => {
     return b;
   }
   afterEach(() => Reflect.deleteProperty(window, 'mvs'));
+
+  it("TL: a tick's event that lands before the mount's answer wins; the late answer is dropped", async () => {
+    const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
+    let answer: (v: unknown) => void = () => {};
+    vi.spyOn(core, 'relayHealth').mockImplementation(() => new Promise((res) => (answer = res as never)));
+    render(<App core={core} initialSettings={en} />);
+    await screen.findByRole('textbox');
+    await act(async () => {});
+    const [server] = await core.listServers();
+    await act(async () => core.simulateRelayHealth(server.id, { countBucket: 1, colour: 'low', measuring: false }));
+    await waitFor(() => expect(document.querySelector('.relay-health')?.className).toContain('rh-low'));
+    await act(async () => answer({ countBucket: 4, colour: 'fair', measuring: false }));
+    expect(document.querySelector('.relay-health')!.className).toContain('rh-low');
+  });
 
   it('on mount: one ask for the open server, and the chip shows its answer without any event', async () => {
     const { asked, chip } = await setup({ countBucket: 3, colour: 'fair', measuring: false });

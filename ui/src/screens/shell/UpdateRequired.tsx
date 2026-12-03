@@ -11,7 +11,7 @@ import { FormattedMessage, useIntl } from 'react-intl';
 import { useAppStore } from '../../app/App';
 import { useStore } from '../../app/store';
 import { isCoreError, useCore } from '../../core';
-import { RefreshIcon } from '../../components/icons';
+import { RefreshIcon, WarningIcon } from '../../components/icons';
 import { paragraphs, useUiDir } from '../../app/textDir';
 
 /** The hidden reason every disabled control points at (aria-describedby). */
@@ -30,8 +30,10 @@ export function useGateMode(): GateMode {
   return useStore(useAppStore(), (s) => {
     const g = s.gate;
     if (g?.required === true) return 'required';
-    if (g?.active && g.reason === 'checking') return 'checking';
     if (g?.active && g.reason === 'unverified') return 'unverified';
+    // TL: main holds the app (active, not required) for a reason this UI doesn't
+    // know: fail closed, read-only like 'checking' (main sends only the two today).
+    if (g?.active) return 'checking';
     return 'none';
   });
 }
@@ -127,7 +129,8 @@ function UnverifiedBanner() {
   const last = gate?.lastVerifiedAt ?? null;
   return (
     <section className="banner update-required update-unverified" aria-labelledby="update-unverified-title">
-      <RefreshIcon />
+      {/* UX: ⚠, not the update icon: this state never says an update exists. */}
+      <WarningIcon />
       <div className="update-required-text">
         <p id="update-unverified-title" className="update-required-title">
           <FormattedMessage id="update.unverified.title" />

@@ -2167,7 +2167,8 @@ export class MockCore implements CoreApi {
     const r = this.options.updateRequired ?? (this.gateEnded ? 'downloading' : undefined);
     if (!r && this.launch) {
       const lastVerifiedAt = this.launch === 'unverified' ? MockCore.LAST_VERIFIED : null;
-      return { required: false, version: null, active: true, phase: 'gated', endedCall: false, downloadPercent: null, reason: this.launch, lastVerifiedAt };
+      // As main (#727): a hold is active with phase 'none' (phase is the required case's).
+      return { required: false, version: null, active: true, phase: 'none', endedCall: false, downloadPercent: null, reason: this.launch, lastVerifiedAt };
     }
     if (!r) return { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null };
     const downloadPercent = r === 'downloading' ? (this.options.requiredPercent ?? null) : null;

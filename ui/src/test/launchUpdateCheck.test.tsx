@@ -46,6 +46,34 @@ describe('the gate data (sanitizer)', () => {
   });
 });
 
+describe("main's real update.gate (#727)", () => {
+  // As desktop/src/required.js state(): reason null when nothing holds; required false under a hold.
+  const MAIN = { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null, reason: null, lastVerifiedAt: null } as const;
+
+  it("checking → unverified → cleared, in main's exact shapes: the bar, the banner, then the toast", async () => {
+    const { core } = await setup();
+    emit(core, 'update.gate', { ...MAIN, active: true, reason: 'checking' } as never);
+    expect(composer().readOnly).toBe(false);
+    expect(send().title).toBe('You can do this once the update check is done.');
+    emit(core, 'update.gate', { ...MAIN, active: true, reason: 'unverified', lastVerifiedAt: 1_764_000_000_000 } as never);
+    expect(unverified()).not.toBeNull();
+    expect(composer().readOnly).toBe(true);
+    emit(core, 'update.gate', MAIN as never);
+    expect(unverified()).toBeNull();
+    expect(composer().readOnly).toBe(false);
+    expect(await screen.findByText('The update check worked. You can carry on as usual.')).toBeTruthy();
+  });
+
+  it('a checking hold that ends with nothing held: no toast, everything back', async () => {
+    const { core } = await setup();
+    emit(core, 'update.gate', { ...MAIN, active: true, reason: 'checking' } as never);
+    emit(core, 'update.gate', MAIN as never);
+    expect(send().title).toBe('');
+    await act(async () => {});
+    expect(screen.queryByText('The update check worked. You can carry on as usual.')).toBeNull();
+  });
+});
+
 describe('the launch check (§1)', () => {
   it('nothing for 2 s, then the neutral bar; the draft is typeable, sending waits with the reason; the end clears it', async () => {
     const { core } = await setup({ launchCheckMs: 600_000 });

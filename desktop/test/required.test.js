@@ -217,7 +217,7 @@ test('cleanHold: getAppInfo and update.hold shapes; lastVerifiedAt only with unv
 test('checking: active and read-only, required false, reason checking; cleared by null', () => {
   const { gate, states } = harness();
   assert.equal(gate.setHold({ updateHold: 'checking', updateLastVerifiedAt: 9 }), true);
-  assert.deepEqual(gate.state, { required: false, version: null, active: true, phase: 'gated', endedCall: false, downloadPercent: null, reason: 'checking', lastVerifiedAt: null });
+  assert.deepEqual(gate.state, { required: false, version: null, active: true, phase: 'none', endedCall: false, downloadPercent: null, reason: 'checking', lastVerifiedAt: null });
   assert.deepEqual(states.at(-1), gate.state, 'the page hears it (update.gate)');
   // The TL's blocker: the first seconds of every start stay readable.
   for (const c of ['listServers', 'getMessages', 'getAppInfo', 'exportDiagnostics', 'restartToUpdate', 'leaveCall']) assert.equal(gate.allows(c), true, c);
@@ -267,4 +267,18 @@ test('required wins over a hold, and a cleared hold never clears required', () =
   assert.equal(gate.state.active, true);
   assert.equal(gate.state.reason, 'required');
   assert.equal(gate.allows('sendMessage'), false);
+});
+
+test('SL nit (#727): a getAppInfo answer older than the latest update.hold never re-applies the hold', () => {
+  const { gate } = harness();
+  const asked = gate.holdMark(); // getAppInfo sent
+  gate.setHold({ reason: null, lastVerifiedAt: null }); // the core clears it; this line is read first
+  assert.equal(gate.setHold({ updateHold: 'checking' }, asked), false, 'the stale answer is dropped');
+  assert.equal(gate.state.active, false);
+  // No event in between: the answer counts.
+  const fresh = gate.holdMark();
+  assert.equal(gate.setHold({ updateHold: 'unverified', updateLastVerifiedAt: 3 }, fresh), true);
+  assert.equal(gate.state.reason, 'unverified');
+  // A hold is never 'gated' (phase is the required case only, for optional downloads' banner check).
+  assert.equal(gate.state.phase, 'none');
 });

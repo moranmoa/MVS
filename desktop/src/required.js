@@ -175,7 +175,10 @@ function cleanPercent(payload) {
  * (the banner says so: update.required.callEnded). `downloadPercent` (0.7.0,
  * UX spec §2/§6): the payload download in 25 % steps from the core's
  * update.progress, null when no download is running (none yet, failed, or
- * staged: update.ready then says the update is ready).
+ * staged: update.ready then says the update is ready). It follows every
+ * payload download, optional ones too, not only while required: an optional
+ * download also sends update.gate with phase 'none' and a percent, so a
+ * banner that only cares about the required case checks `phase` first.
  */
 function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
   let required = null; // { version } once set; never cleared in this process
@@ -185,9 +188,12 @@ function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
   // check has worked for 7 days. Cleared when the core says so.
   let hold = null; // { reason: 'checking' | 'unverified', lastVerifiedAt }
 
+  // update.hold events seen; a getAppInfo answer sent before the latest one is stale (SL nit, #727).
+  let holdEvents = 0;
+
   const active = () => !!required || !!hold;
-  /** 'none' | 'gated'. */
-  const phase = () => (active() ? 'gated' : 'none');
+  /** 'none' | 'gated': the required case only (a hold shows as active + reason). */
+  const phase = () => (required ? 'gated' : 'none');
   /** 'required' wins over a hold; null when nothing holds the app. */
   const reason = () => (required ? 'required' : hold ? hold.reason : null);
   const state = () => ({
@@ -232,16 +238,27 @@ function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
       changed();
       return true;
     },
+    /** Take before sending getAppInfo; pass to setHold with its answer. */
+    holdMark() {
+      return holdEvents;
+    },
     /**
      * The launch gate (#712, #714): getAppInfo's { updateHold,
      * updateLastVerifiedAt } or update.hold's { reason, lastVerifiedAt }, as
      * cleanHold reads them. A hold never ends a call (sync isn't up while it
      * holds, so there is none to end); it only keeps the page read-only. True
      * if the state changed.
+     *
+     * `asked` (getAppInfo only): holdMark() taken before that request was
+     * sent. An update.hold that came after it is newer than the answer (the
+     * answer resolves a tick after the event line behind it), so the answer's
+     * hold is dropped (SL nit, #727). Events pass no `asked`.
      */
-    setHold(payload) {
+    setHold(payload, asked) {
       const next = cleanHold(payload);
       if (next === undefined) return false;
+      if (asked === undefined) holdEvents++;
+      else if (asked !== holdEvents) return false;
       const before = state();
       hold = next;
       if (same(before, state())) return false;

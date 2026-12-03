@@ -143,10 +143,12 @@ const updateCheck = required.createCheckThrottle({
  */
 function checkRequired() {
   if (!core) return;
+  const asked = requiredGate.holdMark();
   Promise.resolve(core.request('getAppInfo', {}))
     .then((res) => {
       if (res && res.ok && res.ok.updateRequired) requiredGate.set(res.ok.updateRequired);
-      if (res && res.ok) requiredGate.setHold(res.ok);
+      // Dropped if an update.hold came meanwhile (newer than this answer).
+      if (res && res.ok) requiredGate.setHold(res.ok, asked);
     })
     .catch(() => {});
 }
@@ -365,7 +367,11 @@ function startCore() {
       // 0.7.0 launch gate (#712, #714): checking / unverified / cleared.
       if (name === 'update.hold') requiredGate.setHold(payload);
       // 0.7.0: the banner's progress (update.gate.downloadPercent); staged clears it.
-      if (name === 'update.progress') requiredGate.progress(payload);
+      // Pages get the percent only through update.gate, never the raw event.
+      if (name === 'update.progress') {
+        requiredGate.progress(payload);
+        return;
+      }
       if (name === 'update.ready') requiredGate.progress(null);
       callGate.onEvent(name, payload);
       syncCall();

@@ -5,11 +5,13 @@
 //!
 //! - The count: this server's members (me excluded) whose relay offer this
 //!   computer holds now, capped at 6+.
-//! - good: at least [`GOOD_RELAYS`] current relays present in at least
-//!   [`GOOD_BUCKETS`] of the last [`DAY_BUCKETS`] ten-minute buckets (95%).
+//! - good: at least [`GOOD_RELAYS`] relays that are current now and were
+//!   present in at least 95% of the buckets this computer observed the
+//!   server in (PO on #686: off, asleep or offline time counts for nothing).
 //! - low: 0 to [`LOW_MAX`] current relays, even while measuring.
 //! - fair: anything else.
-//! - measuring: this computer's data covers under 24 h; it only blocks good.
+//! - measuring: fewer than [`MEASURING_BELOW`] observed buckets (6 h) in the
+//!   last 24 h; it only blocks good.
 //!
 //! Recomputed only on the fixed 10-minute tick ([`TICK_MS`], SL): never on
 //! an event, so a change can't be tied to a member turning relaying on.
@@ -20,19 +22,18 @@ use std::collections::BTreeSet;
 use records::PublicKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::ports::RelayPresence;
+use crate::ports::ServerPresence;
 
 /// The fixed tick, wall-clock aligned.
 pub const TICK_MS: u64 = 10 * 60 * 1000;
-/// Ten-minute buckets in 24 h.
-pub const DAY_BUCKETS: u16 = 144;
-/// 95% of a day's buckets, rounded up.
-pub const GOOD_BUCKETS: u16 = 137;
+/// Observed buckets (6 h) below which a server is still measuring (#686).
+pub const MEASURING_BELOW: u16 = 36;
+/// Uptime for good, in percent of the observed buckets.
+pub const GOOD_PERCENT: u32 = 95;
 /// Relays at 95% for "good".
 pub const GOOD_RELAYS: usize = 6;
 /// Up to this many current relays is "low".
 pub const LOW_MAX: usize = 2;
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// `relayHealth`'s answer (UX spec §1): the bucketed count, the state and
 /// whether this computer is still measuring. Never `good` while measuring.
@@ -91,19 +92,20 @@ pub fn tick_of(now_ms: u64) -> u64 {
     now_ms / TICK_MS
 }
 
-/// One server's health from the presence sync holds, for the staff view.
-pub fn compute(presence: &RelayPresence, members: &BTreeSet<PublicKey>, me: PublicKey) -> RelayHealth {
+/// One server's health from the presence sync holds for it, for the staff
+/// view. A relay counts toward good only if it is current now and at
+/// 95% of the observed buckets (TL on #686); integers only.
+pub fn compute(presence: &ServerPresence, members: &BTreeSet<PublicKey>, me: PublicKey) -> RelayHealth {
+    let observed = u32::from(presence.observed_buckets);
     let ours = presence.relays.iter().filter(|r| r.member != me && members.contains(&r.member));
     let (mut current, mut steady) = (0usize, 0usize);
-    for relay in ours {
-        if relay.current {
-            current += 1;
-            if relay.buckets_present >= GOOD_BUCKETS {
-                steady += 1;
-            }
+    for relay in ours.filter(|r| r.current) {
+        current += 1;
+        if u32::from(relay.present_observed) * 100 >= GOOD_PERCENT * observed {
+            steady += 1;
         }
     }
-    let measuring = presence.covered_ms < DAY_MS;
+    let measuring = presence.observed_buckets < MEASURING_BELOW;
     let colour = if current <= LOW_MAX {
         RelayColour::Low
     } else if steady >= GOOD_RELAYS && !measuring {
@@ -123,10 +125,14 @@ mod tests {
         PublicKey::from_bytes(records::SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes())
     }
 
-    fn presence(relays: &[(u8, bool, u16)], covered_ms: u64) -> RelayPresence {
-        RelayPresence {
-            relays: relays.iter().map(|&(n, current, buckets_present)| RelayStat { member: key(n), current, buckets_present }).collect(),
-            covered_ms,
+    /// Relays as (member, current, present_observed).
+    fn presence(observed: u16, relays: &[(u8, bool, u16)]) -> ServerPresence {
+        ServerPresence {
+            observed_buckets: observed,
+            relays: relays
+                .iter()
+                .map(|&(n, current, present_observed)| RelayStat { member: key(n), current, present_observed })
+                .collect(),
         }
     }
 
@@ -134,44 +140,56 @@ mod tests {
         ns.into_iter().map(key).collect()
     }
 
-    /// The PO's boundary tests (#638): 2/3 relays, 5/6 relays, 94/95%.
-    #[test]
-    fn the_thresholds_match_the_po_tests() {
-        let all = members(1..=10);
-        let me = key(99);
-        let h = |relays: &[(u8, bool, u16)]| compute(&presence(relays, DAY_MS), &all, me);
-        let steady = |ns: std::ops::RangeInclusive<u8>| ns.map(|n| (n, true, 144)).collect::<Vec<_>>();
-        assert_eq!(h(&steady(1..=2)).colour, RelayColour::Low, "2 relays: low");
-        assert_eq!(h(&steady(1..=3)).colour, RelayColour::Fair, "3 relays: fair");
-        assert_eq!(h(&steady(1..=5)).colour, RelayColour::Fair, "5 at 100%: fair");
-        assert_eq!(h(&steady(1..=6)).colour, RelayColour::Good, "6 at 100%: good");
-        // 95% of 144 buckets is 136.8: 137 counts, 136 doesn't.
-        let at = |buckets: u16| (1..=6u8).map(|n| (n, true, buckets)).collect::<Vec<_>>();
-        assert_eq!(h(&at(137)).colour, RelayColour::Good, "95%");
-        assert_eq!(h(&at(136)).colour, RelayColour::Fair, "94%");
-        assert_eq!(h(&[]).colour, RelayColour::Low);
-        assert_eq!(h(&[]).count_bucket, Some(CountBucket(0)));
-        assert_eq!(h(&steady(1..=9)).count_bucket, Some(CountBucket(6)), "capped at 6+");
+    fn colour(observed: u16, relays: &[(u8, bool, u16)]) -> RelayColour {
+        compute(&presence(observed, relays), &members(1..=10), key(99)).colour
     }
 
-    /// Measuring blocks only good: low still shows, good becomes fair.
+    fn steady(n: u8, present: u16) -> Vec<(u8, bool, u16)> {
+        (1..=n).map(|i| (i, true, present)).collect()
+    }
+
+    /// The PO's boundaries (#638, #686): 2/3 relays, 5/6 relays, and 95% of
+    /// the observed buckets: 34/36 isn't good, 35/36 is.
+    #[test]
+    fn the_thresholds_match_the_po_tests() {
+        assert_eq!(colour(144, &steady(2, 144)), RelayColour::Low, "2 relays: low");
+        assert_eq!(colour(144, &steady(3, 144)), RelayColour::Fair, "3 relays: fair");
+        assert_eq!(colour(144, &steady(5, 144)), RelayColour::Fair, "5 at 100%: fair");
+        assert_eq!(colour(144, &steady(6, 144)), RelayColour::Good, "6 at 100%: good");
+        assert_eq!(colour(36, &steady(6, 34)), RelayColour::Fair, "34/36 = 94.4%");
+        assert_eq!(colour(36, &steady(6, 35)), RelayColour::Good, "35/36 = 97.2%");
+        // Off for 16 h: 48 observed buckets, present in all of them.
+        assert_eq!(colour(48, &steady(6, 48)), RelayColour::Good, "unobserved buckets are neutral");
+        assert_eq!(colour(144, &[]), RelayColour::Low);
+        let all = compute(&presence(144, &steady(9, 144)), &members(1..=10), key(99));
+        assert_eq!(all.count_bucket, Some(CountBucket(6)), "capped at 6+");
+    }
+
+    /// TL on #686: a relay at 100% that isn't current now doesn't count
+    /// toward the 6.
+    #[test]
+    fn good_needs_six_that_are_current_now() {
+        let mut six = steady(6, 144);
+        six[5].1 = false;
+        assert_eq!(colour(144, &six), RelayColour::Fair);
+    }
+
+    /// Measuring below 36 observed buckets blocks only good.
     #[test]
     fn measuring_blocks_only_good() {
-        let all = members(1..=10);
-        let young = |relays: &[(u8, bool, u16)]| compute(&presence(relays, DAY_MS - 1), &all, key(99));
-        let six: Vec<_> = (1..=6u8).map(|n| (n, true, 144)).collect();
-        assert_eq!(young(&six), RelayHealth { count_bucket: Some(CountBucket(6)), colour: RelayColour::Fair, measuring: true });
-        assert_eq!(young(&[(1, true, 144)]).colour, RelayColour::Low);
+        let young = compute(&presence(35, &steady(6, 35)), &members(1..=10), key(99));
+        assert_eq!(young, RelayHealth { count_bucket: Some(CountBucket(6)), colour: RelayColour::Fair, measuring: true });
+        let ready = compute(&presence(36, &steady(6, 36)), &members(1..=10), key(99));
+        assert_eq!((ready.colour, ready.measuring), (RelayColour::Good, false), "36 observed: a colour");
+        assert_eq!(colour(0, &[(1, true, 0)]), RelayColour::Low);
     }
 
     /// Only this server's current members count, never me, and an offer
     /// that isn't current doesn't either.
     #[test]
     fn only_current_offers_of_other_members_count() {
-        let me = key(1);
-        let ours = members([1, 2, 3, 4]);
-        let p = presence(&[(1, true, 144), (2, true, 144), (3, false, 144), (4, true, 10), (50, true, 144)], DAY_MS);
-        let h = compute(&p, &ours, me);
+        let p = presence(144, &[(1, true, 144), (2, true, 144), (3, false, 144), (4, true, 10), (50, true, 144)]);
+        let h = compute(&p, &members([1, 2, 3, 4]), key(1));
         assert_eq!(h.count_bucket, Some(CountBucket(2)), "2 and 4");
         assert_eq!(h.colour, RelayColour::Low);
     }

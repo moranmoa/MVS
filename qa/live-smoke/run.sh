@@ -14,7 +14,9 @@
 # - CORE_TGZ + CORE_SHA256: a CI-built core tarball instead of TAG's release.
 # - CFG_A / CFG_B: a side's own mvs-config.json instead of the release's
 #   (e.g. B through another relay). Keep such a file out of git: it holds a
-#   relay address.
+#   relay address. Give both on both machines: mask() hides the hosts of
+#   both configs, and each side's log can name the other side's relay.
+# - RUN_ID: a new one per run; a side refuses a folder with its own old files.
 # - IMAGE: the side's image. Default mvs-voice-e2e-app; the small one is
 #   qa/live-smoke/Dockerfile (docker build -t mvs-live-smoke qa/live-smoke).
 # - Cross-machine B->A / A->B times compare two clocks: sync both first.
@@ -50,7 +52,7 @@ if [ -n "${CORE_TGZ:-}" ]; then
   dl="$repo/qa/upgrade/.build/$TAG"
   if [ ! -f "$dl/mvs-core" ]; then
     mkdir -p "$dl"
-    tar -xzf "$CORE_TGZ" -C "$dl"
+    tar --force-local -xzf "$CORE_TGZ" -C "$dl" # --force-local: "C:/..." is a file, not host:path
     cp "$(find "$dl" -type f -name mvs-core -path '*resources*' | head -1)" "$dl/mvs-core"
   fi
   echo "live smoke: core $TAG (sha256 checked)"
@@ -75,6 +77,13 @@ else
 fi
 # This run's own copies, so runs of different tags can overlap.
 mkdir -p "$rv/core" "$rdv"
+# A reused RUN_ID would hand the other side this side's old invites or timings.
+for s in $SIDES; do
+  if compgen -G "$rdv/$s.*.json" >/dev/null || [ -e "$rdv/rows-$s.json" ]; then
+    echo "live smoke: $rdv already has side $s files from an earlier run: use a new RUN_ID" >&2
+    exit 2
+  fi
+done
 cp "$dl/mvs-core" "$rv/core/mvs-core"
 release_cfg=$(find "$dl" -name mvs-config.json -path '*resources*' | head -1)
 for s in a b; do
@@ -89,7 +98,7 @@ done
 # mvs::join and clock times stay readable: an IPv6 must start after a
 # non-word character.
 # Every host in either side's config (relay and bootstrap entries).
-relay_hosts=$(cat "$rv"/cfg-a/mvs-config.json "$rv"/cfg-b/mvs-config.json | grep -oE '/(dns4|dns6|dns|ip4|ip6)/[^/"]+' | sed -E 's#.*/##; s#\.#\\.#g' | sort -u | paste -sd'|' -)
+relay_hosts=$(cat "$rv"/cfg-a/mvs-config.json "$rv"/cfg-b/mvs-config.json | grep -oE '/(dns4|dns6|dnsaddr|dns|ip4|ip6)/[^/"]+' | sed -E 's#.*/##; s#\.#\\.#g' | sort -u | paste -sd'|' -)
 mask() {
   sed -E \
     -e "s#(${relay_hosts:-<no-relay-host>})#<relay-host>#g" \
@@ -100,7 +109,8 @@ mask() {
     -e 's#[0-9a-fA-F]{64}#<id>#g' \
     -e 's#\[[0-9a-fA-F:.%]*:[0-9a-fA-F:.%]*\](:[0-9]+)?#<ip6>#g' \
     -e 's#([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]+)?#<ip>#g' \
-    -e 's#(^|[^0-9A-Za-z_:])[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}#\1<ip6>#g'
+    -e 's#(^|[^0-9A-Za-z_:])([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}#\1<ip6>#g' \
+    -e 's#(^|[^0-9A-Za-z_:])[0-9a-fA-F:]*::[0-9a-fA-F:]*#\1<ip6>#g'
 }
 echo "live smoke $TAG, OK: $MVS_LIVE_SMOKE_OK" | mask
 

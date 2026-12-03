@@ -35,7 +35,9 @@ To put side B on another machine and network (for example a second relay), run o
 - `CORE_TGZ=<mvs-…-linux-x86_64.tar.gz>` with `CORE_SHA256=<sha256>` runs a CI-built core (e.g. from a release dry run on main) instead of `TAG`'s release. The run stops if the sha256 doesn't match, so both machines provably run the same core. Without it, the script uses `TAG`'s release core, or whatever is already staged in `qa/upgrade/.build/<TAG>/` (`mvs-core` plus `resources/mvs-config.json`). Pass the core explicitly when the version matters.
 - `CFG_B=<path>` (or `CFG_A`) gives a side its own `mvs-config.json`, e.g. one that names another relay. Keep that file out of git, and keep `RV_DIR` out of any public share: the invite links are in it until the run ends.
 - Each side still needs the manager's OK (`MVS_LIVE_SMOKE_OK`) and Docker: never run a test `mvs-core` natively on a machine with MVS installed. Its keychain entry names are fixed, so it would use that machine's real identity. In Docker it gets a throwaway keyring.
-- B→A and A→B then compare two machines' clocks: sync both first. Join and key-wait times are measured on B alone.
+- Give both `CFG_A` and `CFG_B` on both machines: `mask()` hides the hosts of both configs, and either side's log can name the other side's relay.
+- Use a new `RUN_ID` per run: a side refuses a folder that still has its own files from an earlier run.
+- Each receiver watches its core for the message from the moment it could be sent and stamps the arrival on its own clock, so the folder sync isn't timed. B→A and A→B still compare two machines' clocks: sync both first. Join and key-wait times are measured on B alone.
 - `live.mjs` speaks the core's stdin/stdout line protocol and drops the core's stderr.
 
 ## The first send after a join (#285)

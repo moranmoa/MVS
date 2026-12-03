@@ -1121,9 +1121,9 @@ impl Node {
     /// that isn't in `keep` and isn't open here is closed and purged (see
     /// [`Node::close_server`]): a server left, closed or removed while the
     /// app was down or mid-close. `identity`: a tag of the identity the
-    /// core loaded `keep` for. store.db keeps the first one it is given;
-    /// a reconcile with another identity's tag does nothing, and the very
-    /// first one only tags the store (it deletes nothing). The core calls
+    /// core loaded `keep` for. store.db keeps the first one it is given
+    /// (an untagged store is tagged and reconciled in the same step: SL on
+    /// #720); a reconcile with another identity's tag does nothing. The core calls
     /// this once its identity is open and its server list loaded, never
     /// while locked or restoring. Only a count is logged.
     pub fn retain_servers(&self, identity: [u8; 32], keep: BTreeSet<ServerId>) -> Result<()> {
@@ -2573,12 +2573,12 @@ impl Task {
                 warn!("reconcile: store.db belongs to another identity; nothing purged");
                 return;
             }
+            // SL on #720: an untagged store is tagged, then reconciled now.
             Ok(None) => {
                 if let Err(err) = self.store.set_identity_tag(&identity) {
-                    warn!(%err, "reconcile: tagging store.db failed");
+                    warn!(%err, "reconcile: tagging store.db failed; nothing purged");
+                    return;
                 }
-                debug!("reconcile: store.db tagged; nothing purged this time");
-                return;
             }
             Err(err) => {
                 warn!(%err, "reconcile: reading store.db's tag failed; nothing purged");
@@ -8165,9 +8165,9 @@ mod tests {
     /// GAP-27 part 2 (TL guard rails, SL 6/7, TL on #719): the startup
     /// reconcile. A close that died inside its flush window (the app quit)
     /// is purged at the next start. A keep set from another identity purges
-    /// nothing; the first reconcile only tags store.db. A server the core
-    /// keeps stays, and so does one open here that the keep set misses (a
-    /// join in progress).
+    /// nothing. A server the core keeps stays, and so does one open here
+    /// that the keep set misses (a join in progress), on the first
+    /// reconcile (which tags store.db) as on any later one.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_startup_reconcile_purges_only_what_the_core_no_longer_keeps() {
         use crate::testutil::{genesis, genesis_of, test_key};
@@ -8179,7 +8179,7 @@ mod tests {
         let other_control = log_name(other.server(), Scope::Control);
         let other_secret = ServerSecret::from_bytes([43; 32]);
 
-        // First start: the reconcile tags store.db and deletes nothing.
+        // First start: the reconcile tags store.db; both servers are open.
         let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
         node.open_server(server(), ServerSecret::from_bytes([42; 32])).unwrap();
         node.append(genesis()).await.unwrap();
@@ -8189,7 +8189,7 @@ mod tests {
         // Nobody took the genesis: the close waits, and the app quits.
         node.close_server(server()).unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(counts(&node).await, (1, 0), "tagged only, and still in the flush window");
+        assert_eq!(counts(&node).await, (1, 0), "open, and still in the flush window");
         assert_eq!(node.state(&other_control).await.unwrap().count, 1);
         node.shutdown().await.unwrap();
 
@@ -8208,6 +8208,31 @@ mod tests {
         node.retain_servers(mine, BTreeSet::new()).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(node.state(&other_control).await.unwrap().count, 1, "an open server was purged");
+        node.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SL on #720: an untagged store.db (a first start with this version)
+    /// is tagged and reconciled in the same step: a server half-closed
+    /// before the upgrade goes on the very first reconcile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untagged_store_purges_a_half_closed_server_on_the_first_reconcile() {
+        use crate::testutil::{genesis, test_key};
+        let access = || Access { binder: Some(Arc::new(test_key(0))), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let dir = std::env::temp_dir().join(format!("sync-gap27-{}-untagged", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // No reconcile ever ran: the close dies in its flush window.
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.open_server(server(), ServerSecret::from_bytes([44; 32])).unwrap();
+        node.append(genesis()).await.unwrap();
+        node.close_server(server()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(counts(&node).await, (1, 0));
+        node.shutdown().await.unwrap();
+
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.retain_servers([1; 32], BTreeSet::new()).unwrap();
+        eventually(&node, (0, 0), 10).await;
         node.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7522,7 +7522,7 @@ mod relay_only_tests {
 
 #[cfg(test)]
 mod device_notice_tests {
-    use super::{notice_label, restore_settles, Db, KV_DEVICE_NOTICES, MAX_DEVICE_NOTICES};
+    use super::{notice_label, restore_settles, unconfirmed_removed_retries, Db, KV_DEVICE_NOTICES, MAX_DEVICE_NOTICES};
     use crate::types::{AgeRestriction, ErrorCode, JoinStatus};
 
     /// G-91 (Security Lead on #457): only a definite answer drops a server

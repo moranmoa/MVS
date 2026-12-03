@@ -4796,10 +4796,49 @@ impl Inner {
                 None => groups.push((key, vec![(*record).clone()])),
             }
         }
-        Ok(groups.iter().rev().find_map(|(_, parts)| {
-            let last = parts.last()?.id();
-            cipher.open_secret(server, parts).ok().map(|opened| (opened, last))
-        }))
+        // G-53r-2 (SL and TL on #742): the latest one I'd move to. A rotation
+        // sealed for me whose `replaces` names no secret I held is skipped,
+        // here and so everywhere this is read (the move, the rotate-again
+        // decision, the next rotation's `prev`): a forged one never stands
+        // in for the real one. Recomputed from the log every round.
+        for (_, parts) in groups.iter().rev() {
+            let Some(last) = parts.last().map(Record::id) else { continue };
+            let Ok(opened) = cipher.open_secret(server, parts) else { continue };
+            if self.replaces_a_secret_i_held(cipher, server, &opened, last)? {
+                return Ok(Some((opened, last)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// G-53r-2: the complete rotations sealed for me, newer than the one I'd
+    /// move to, that I skip for their `replaces` (for `exportDiagnostics`).
+    fn ignored_secret_rotations(&self, cipher: &dyn GroupCipher, server: ServerId) -> CoreResult<Vec<RecordId>> {
+        let log = self.logs.get(&server).ok_or(ErrorCode::Internal)?;
+        let current = self.current_secret_rotation(cipher, server)?.map(|(opened, _)| opened.rotation);
+        let by_id: HashMap<RecordId, &Record> = log.records.iter().map(|r| (r.id(), r)).collect();
+        let mut groups: BTreeMap<(PublicKey, RecordId), Vec<Record>> = BTreeMap::new();
+        let mut order: Vec<(PublicKey, RecordId)> = Vec::new();
+        for id in &log.resolver.state().secret_rotations {
+            let Some(record) = by_id.get(id) else { continue };
+            let Some(Action::SecretRotation { rotation, .. }) = Action::from_record(record) else { continue };
+            let key = (record.author(), rotation);
+            order.retain(|k| *k != key);
+            order.push(key);
+            groups.entry(key).or_default().push((*record).clone());
+        }
+        let mut ignored = Vec::new();
+        for key in order.iter().rev() {
+            let parts = &groups[key];
+            let Ok(opened) = cipher.open_secret(server, parts) else { continue };
+            if Some(opened.rotation) == current {
+                break;
+            }
+            if opened.secret.is_some() {
+                ignored.push(opened.rotation);
+            }
+        }
+        Ok(ignored)
     }
 
     /// T17: moves this device to `server`'s new sync secret: the one it
@@ -4881,16 +4920,19 @@ impl Inner {
     /// member (S2 `Required`) or misses a member (S2 `Add`): see
     /// [`Self::secret_rotation_due`].
     fn apply_secret_rotation(&mut self, ports: &Ports, server: ServerId, events: &mut Events) -> CoreResult<()> {
+        // The latest rotation I'd move to: one whose `replaces` names no
+        // secret I held never counts (`current_secret_rotation`).
         let current = self.current_secret_rotation(&*ports.cipher, server)?;
         if let Some((opened, last_part)) = &current {
             let seen = self.db.get(&secret_rotation_key(server))?.is_some_and(|v| v == opened.rotation.as_bytes());
             if !seen {
-                if self.replaces_a_secret_i_held(&*ports.cipher, server, opened, *last_part)? {
-                    self.move_to_secret(ports, server, (opened, *last_part), events)?;
-                } else if self.rotations_ignored.insert(opened.rotation) {
-                    // Counts only: no secret, handle or rotation in the log.
-                    tracing::warn!(target: "mvs::rotation", "a rotation named a secret this device didn't hold: not moving");
-                }
+                self.move_to_secret(ports, server, (opened, *last_part), events)?;
+            }
+        }
+        for rotation in self.ignored_secret_rotations(&*ports.cipher, server)? {
+            if self.rotations_ignored.insert(rotation) {
+                // Counts only: no secret, handle or rotation in the log.
+                tracing::warn!(target: "mvs::rotation", "a rotation named a secret this device didn't hold: not moving");
             }
         }
         if self.secret_rotation_due(server, current.as_ref())? {
@@ -5062,9 +5104,13 @@ impl Inner {
         events: &mut Events,
     ) -> CoreResult<()> {
         let members = self.view(server)?.state.members.clone();
-        // G-53r-2: every part names the control handle of the secret this
-        // device syncs on now, the one the rotation replaces.
-        let replaces = control_handle(&*self.secret(server)?.ok_or(ErrorCode::Internal)?);
+        // G-53r-2: every part names the control handle of the secret the
+        // rotation replaces: `current`'s when it was sealed for me (TL nit on
+        // #742: the one `prev` names), else the one this device syncs on.
+        let replaces = match current.and_then(|opened| opened.secret.as_ref()) {
+            Some(secret) => control_handle(secret),
+            None => control_handle(&*self.secret(server)?.ok_or(ErrorCode::Internal)?),
+        };
         let (epoch, prev) = match current {
             Some(opened) => (opened.epoch.checked_add(1).ok_or(ErrorCode::Internal)?, Some(opened.rotation)),
             None => (0, None),

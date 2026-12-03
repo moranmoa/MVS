@@ -570,3 +570,88 @@ fn a_rotation_naming_a_secret_nobody_held_moves_nobody() {
     let joined = joined_as(&carol, &before);
     assert!(matches!(joined, JoinStatus::Joined { .. }), "{joined:?}");
 }
+
+/// G-53r-2 (SL and TL on #742): a rotation members skip for its `replaces`
+/// never stands in for the real one. A moderator on a modified client kicks
+/// Bob, then signs a complete rotation that leaves him out but names a
+/// secret nobody held. Nobody moves to it, and it doesn't count for the
+/// rotate-again decision either: the owner still rotates for the kick,
+/// Alice moves with the owner, and Bob opens nothing current.
+#[test]
+fn a_skipped_rotation_never_stops_the_real_one_after_a_kick() {
+    let world = World::new();
+    let [(owner, _, _), (alice, _, _), (bob, bob_cipher, bob_id)] = team(&world);
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let id = server_key(&server);
+    alice.core.join_server(&server.invite_link).unwrap();
+    bob.core.join_server(&server.invite_link).unwrap();
+    let mallory = records::SigningKey::from_bytes(&[67; 32]);
+    let mallory_key = PublicKey::from_bytes(mallory.verifying_key().to_bytes());
+    let invite = {
+        let link = server.invite_link.trim_start_matches("mvs://join/");
+        records::RecordId::from_bytes(hex::decode(link.split('/').nth(1).unwrap()).unwrap().try_into().unwrap())
+    };
+    let control = |world: &World| -> Vec<records::RecordId> {
+        let all = world.network.fetch(id);
+        let state = authority::resolve(id, &all);
+        let referenced: std::collections::BTreeSet<_> =
+            all.iter().filter(|r| state.accepted.contains(&r.id())).flat_map(|r| r.deps().to_vec()).collect();
+        let mut heads: Vec<_> =
+            all.iter().filter(|r| state.accepted.contains(&r.id()) && !referenced.contains(&r.id())).map(Record::id).collect();
+        heads.sort();
+        heads
+    };
+    let mut deps = control(&world);
+    deps.push(invite);
+    deps.sort();
+    deps.dedup();
+    let join = authority::sign_control(&mallory, id, 1, deps, 1, &authority::Action::Join { invite }).unwrap();
+    world.network.publish(&join);
+    owner.core.sync_now().unwrap();
+    owner.core.grant_role(&server.id, &hex::encode(mallory_key.as_bytes()), Role::Moderator).unwrap();
+    alice.core.sync_now().unwrap();
+    let before = link(&owner, &server);
+    assert!(rotations(&world, &server).is_empty());
+
+    // Mallory kicks Bob, then signs a junk-`replaces` rotation without him.
+    let kick = authority::sign_control(&mallory, id, 2, control(&world), 2, &authority::Action::kick(key(&bob_id))).unwrap();
+    world.network.publish(&kick);
+    let members = authority::resolve(id, &world.network.fetch(id)).members;
+    assert!(!members.contains(&key(&bob_id)));
+    let (bodies, _) =
+        groupkeys::Rotation::create_secret(id, mallory_key, 0, None, &members, &mut rand_core::OsRng).unwrap();
+    for (seq, body) in bodies.iter().enumerate() {
+        let (rotation, rest) = body.split_at(32);
+        let action = authority::Action::SecretRotation {
+            rotation: records::RecordId::from_bytes(rotation.try_into().unwrap()),
+            part: rest[0],
+            parts: rest[1],
+            sealed: rest[2..].to_vec(),
+            replaces: [0x5A; 32],
+        };
+        let part = authority::sign_control(&mallory, id, 3 + seq as u64, control(&world), 3, &action).unwrap();
+        world.network.publish(&part);
+    }
+
+    let state = authority::resolve(id, &world.network.fetch(id));
+    assert_eq!(state.secret_rotations.len(), bodies.len(), "authority accepts the forged rotation");
+    // Both meet the forged rotation first: Alice (no rotator) stays put;
+    // the owner stays put too, and rotates for the kick all the same.
+    alice.core.sync_now().unwrap();
+    assert_eq!(link(&alice, &server), before, "Alice moved to the forged rotation");
+    owner.core.sync_now().unwrap();
+    owner.core.sync_now().unwrap();
+    alice.core.sync_now().unwrap();
+    let owner_key = key(&owner.core.get_identity().unwrap().unwrap().id);
+    let real: Vec<Record> = rotations(&world, &server).into_iter().filter(|r| r.author() == owner_key).collect();
+    assert!(!real.is_empty(), "the forged rotation stopped the owner's");
+    let after = link(&owner, &server);
+    assert_ne!(after, before, "the owner moved to its own rotation");
+    assert_eq!(link(&alice, &server), after, "Alice moved with the owner, not to the forged one");
+    let opened = bob_cipher.open_secret(id, &real).unwrap();
+    assert!(opened.secret.is_none() && !opened.recipients.contains(&key(&bob_id)), "Bob opens nothing current");
+    for peer in [&owner, &alice] {
+        let report: serde_json::Value = serde_json::from_str(&peer.core.export_diagnostics().unwrap()).unwrap();
+        assert_eq!(report["secretRotationsIgnored"], 1);
+    }
+}

@@ -1282,11 +1282,12 @@ impl Core {
                 self.restore.lock().expect("not poisoned").waiting.remove(&server);
                 continue;
             }
-            let fetched = self.open_and_fetch(server, &secret);
+            let (fetched, confirmed) = self.open_and_fetch(server, &secret);
             // "Invalid" is final only with evidence in the log (Security Lead
             // on #457): a partial log could otherwise drop a server I'm in.
+            // And only on a log a peer that holds the server refreshed (G-53r).
             let me = self.lock().me.as_ref().map(Me::key);
-            let judged = me.is_some_and(|me| removal_shown(server, me, &fetched));
+            let judged = confirmed && me.is_some_and(|me| removal_shown(server, me, &fetched));
             let status = self.run(|inner, ports, events| {
                 // No invite: a member I still am needs none; anyone else is
                 // refused by authority and nothing is stored or sent.
@@ -1618,8 +1619,8 @@ impl Core {
                 if self.lock().db.closed_at(server)?.is_some() {
                     return Ok(JoinStatus::Closed { link: link.to_owned() });
                 }
-                let fetched = self.open_and_fetch(server, &secret);
-                tracing::info!(target: "mvs::join", records = fetched.len(), "join: fetched the server's control log");
+                let (fetched, confirmed) = self.open_and_fetch(server, &secret);
+                tracing::info!(target: "mvs::join", records = fetched.len(), confirmed, "join: fetched the server's control log");
                 // Latency (TL plan): how long the join waits for the core lock,
                 // and how long its core work takes. Durations only.
                 let asked = std::time::Instant::now();
@@ -1630,6 +1631,7 @@ impl Core {
                 })?;
                 let took = asked.elapsed().as_millis() as u64;
                 tracing::debug!(target: "mvs::join", run_ms = took, "join: core work done");
+                let status = unconfirmed_removed_retries(status, confirmed);
                 if matches!(status, JoinStatus::Removed { .. }) {
                     // Final for me: don't stay subscribed to the server.
                     self.close_candidate(server)?;
@@ -1641,13 +1643,15 @@ impl Core {
         }
     }
 
-    /// Opens `server` with its secret and fetches what reachable peers hold.
-    fn open_and_fetch(&self, server: ServerId, secret: &[u8; 32]) -> Vec<Record> {
+    /// Opens `server` with its secret and fetches what reachable peers hold;
+    /// with whether a peer that holds the server answered (G-53r).
+    fn open_and_fetch(&self, server: ServerId, secret: &[u8; 32]) -> (Vec<Record>, bool) {
         // GAP-4: only the secret lets us ask for the server's logs.
         let general = BTreeSet::from([model::default_channel(server)]);
         self.ports.network.open_server(server, secret, &general);
         // Fetch without the lock, so UI commands don't wait on the network.
-        self.ports.network.fetch(server).into_iter().filter(|r| r.server() == server).collect()
+        let (records, confirmed) = self.ports.network.fetch_fresh(server);
+        (records.into_iter().filter(|r| r.server() == server).collect(), confirmed)
     }
 
     /// T8-02: a short link carries only k and a server-ID prefix. Ask peers
@@ -1685,8 +1689,8 @@ impl Core {
             if self.lock().db.closed_at(server)?.is_some() {
                 return Ok(JoinStatus::Closed { link: link.to_owned() });
             }
-            let fetched = self.open_and_fetch(server, &opened.secret);
-            tracing::info!(target: "mvs::join", records = fetched.len(), "join: fetched the server's control log");
+            let (fetched, confirmed) = self.open_and_fetch(server, &opened.secret);
+            tracing::info!(target: "mvs::join", records = fetched.len(), confirmed, "join: fetched the server's control log");
             let author = ServerView::build(server, &Log::new(server, fetched.clone()))
                 .and_then(|view| view.state.invites.get(&opened.invite).map(|invite| invite.author));
             if !fetched.is_empty() && !author.is_some_and(|author| publication.verify(&author)) {
@@ -1697,9 +1701,10 @@ impl Core {
             } else if !author.is_some_and(|author| publication.verify(&author)) {
                 JoinStatus::Invalid { link: link.to_owned() }
             } else {
-                self.run(|inner, ports, events| {
+                let status = self.run(|inner, ports, events| {
                     inner.join(ports, server, opened.invite, &opened.secret, link, fetched, events)
-                })?
+                })?;
+                unconfirmed_removed_retries(status, confirmed)
             };
             match joined {
                 JoinStatus::Invalid { .. } | JoinStatus::NobodyOnline { .. } => {
@@ -7421,6 +7426,20 @@ fn restore_settles(status: &CoreResult<JoinStatus>, judged: bool) -> bool {
     }
 }
 
+/// G-53r: `Removed` judged from a log no peer that holds the server
+/// refreshed in this attempt (this device's own copy: a kick it holds, an
+/// undo it may have missed) isn't final: the join tries again, like
+/// nobody online. A kick a peer's log confirms stays `Removed`.
+fn unconfirmed_removed_retries(status: JoinStatus, confirmed: bool) -> JoinStatus {
+    match status {
+        JoinStatus::Removed { link } if !confirmed => {
+            tracing::info!(target: "mvs::join", "join: removed in my own copy only; trying again");
+            JoinStatus::NobodyOnline { link }
+        }
+        status => status,
+    }
+}
+
 fn join_status_name(status: &JoinStatus) -> &'static str {
     match status {
         JoinStatus::Searching { .. } => "searching",
@@ -7525,6 +7544,21 @@ mod device_notice_tests {
         }
         for code in [ErrorCode::Internal, ErrorCode::NotFound, ErrorCode::NotAllowed, ErrorCode::BadRequest] {
             assert!(!restore_settles(&Err(code.into()), true), "{code:?}");
+        }
+    }
+
+    /// G-53r: `Removed` from my own copy only (no peer that holds the
+    /// server answered) tries again; a confirmed one is final; nothing
+    /// else changes.
+    #[test]
+    fn an_unconfirmed_removed_tries_again_and_a_confirmed_one_is_final() {
+        let link = String::new;
+        let removed = JoinStatus::Removed { link: link() };
+        assert_eq!(unconfirmed_removed_retries(removed.clone(), true), removed);
+        assert_eq!(unconfirmed_removed_retries(removed, false), JoinStatus::NobodyOnline { link: link() });
+        let joined = JoinStatus::Joined { link: link(), server_id: "s".into() };
+        for status in [joined, JoinStatus::Closed { link: link() }, JoinStatus::Invalid { link: link() }] {
+            assert_eq!(unconfirmed_removed_retries(status.clone(), false), status);
         }
     }
 

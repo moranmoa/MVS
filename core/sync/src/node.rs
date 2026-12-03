@@ -262,6 +262,9 @@ const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// in a row, a peer is parked for [`DIAL_PARK_FOR`] (a gone peer the relay's
 /// DHT still hands out). A connection clears it.
 const DIAL_PARK_AFTER: u32 = 4;
+/// G-53r: fresh pulls kept waiting to be sent, and joins waiting per log.
+const MAX_FRESH_WANTED: usize = 256;
+const MAX_FRESH_WAITERS: usize = 16;
 const DIAL_PARK_FOR: Duration = Duration::from_secs(30 * 60);
 /// Addresses kept per relayed peer for a direct upgrade (F2).
 const MAX_DIRECT_CANDIDATES: usize = 8;
@@ -454,6 +457,7 @@ enum Command {
     #[cfg(test)]
     Disconnect { peer: PeerId },
     Prune { id: RecordId, reply: oneshot::Sender<Result<bool>> },
+    FreshPull { server: ServerId, reply: oneshot::Sender<()> },
     VoiceSend { to: PublicKey, bytes: Vec<u8>, reply: oneshot::Sender<Result<(), VoiceError>> },
     TypingSend { to: PublicKey, bytes: Vec<u8>, reply: oneshot::Sender<Result<(), TypingError>> },
     ReportSend { to: PublicKey, bytes: Vec<u8>, reply: oneshot::Sender<Result<(), ReportError>> },
@@ -948,6 +952,9 @@ impl Node {
             rate_limited: 0,
             queued_pulls: HashMap::new(),
             empty_from: HashMap::new(),
+            fresh_waiters: HashMap::new(),
+            fresh_wanted: HashSet::new(),
+            fresh_answered: HashSet::new(),
             probed: HashMap::new(),
             #[cfg(test)]
             pulls_received: 0,
@@ -1184,6 +1191,18 @@ impl Node {
         let (reply, rx) = oneshot::channel();
         self.send(Command::Prune { id, reply })?;
         rx.await?
+    }
+
+    /// G-53r: asks every connected peer (and each that connects meanwhile)
+    /// for `server`'s whole control log, without our have-markers, and
+    /// returns once a peer that holds the server answered and its records
+    /// are stored. A peer without the server answers empty and doesn't
+    /// count. An error: the server isn't open, or it was closed meanwhile.
+    /// No time limit here: the caller sets one.
+    pub async fn fresh_pull(&self, server: ServerId) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::FreshPull { server, reply })?;
+        Ok(rx.await?)
     }
 
     /// The addresses the node listens on right now (empty until the listener
@@ -1862,6 +1881,17 @@ fn jittered(base: Duration, r: u32) -> Duration {
     base.mul_f64(0.8 + 0.4 * f64::from(r) / f64::from(u32::MAX))
 }
 
+/// G-53r: at most [`MAX_FRESH_WAITERS`] joins wait on one log; the oldest
+/// is dropped (its join sees an error, as on a timeout).
+fn cap_waiters(waiters: &mut HashMap<String, Vec<oneshot::Sender<()>>>, log: &str) {
+    if let Some(list) = waiters.get_mut(log) {
+        list.retain(|w| !w.is_closed());
+        if list.len() >= MAX_FRESH_WAITERS {
+            list.remove(0);
+        }
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -1959,6 +1989,13 @@ struct Task {
     /// GAP-27: servers closed while one of our own records of them hadn't
     /// left yet, each with when it is purged anyway.
     closing: HashMap<ServerId, Instant>,
+    /// G-53r: who waits for a fresh copy of a control log (`Node::fresh_pull`),
+    /// answered once a peer that holds the server sent its whole log.
+    fresh_waiters: HashMap<String, Vec<oneshot::Sender<()>>>,
+    /// G-53r: pulls to send without our have-markers (the whole log back).
+    fresh_wanted: HashSet<(PeerId, String)>,
+    /// G-53r: fresh pulls a peer answered with records: it holds the server.
+    fresh_answered: HashSet<(PeerId, String)>,
     sealing: Sealing,
     access: Access,
     /// Our signed bindings, per server.
@@ -2428,6 +2465,17 @@ impl Task {
             Command::Prune { id, reply } => {
                 let _ = reply.send(self.store.prune(&id, &*self.stub_gate).map_err(Into::into));
             }
+            Command::FreshPull { server, reply } => {
+                let log = log_name(server, Scope::Control);
+                if !self.logs.contains(&log) {
+                    return;
+                }
+                cap_waiters(&mut self.fresh_waiters, &log);
+                self.fresh_waiters.entry(log.clone()).or_default().push(reply);
+                for peer in self.connected.clone() {
+                    self.pull_fresh(peer, &log);
+                }
+            }
             #[cfg(test)]
             Command::Served { peer, log, reply } => {
                 let _ = reply.send(self.served.get(&(peer, log)).copied().unwrap_or(0));
@@ -2726,6 +2774,9 @@ impl Task {
         }
         self.queued_pulls.retain(|_, queued| !queued.is_empty());
         self.refused.forget_prefix(&prefix);
+        self.fresh_waiters.retain(|log, _| !log.starts_with(&prefix));
+        self.fresh_wanted.retain(|(_, log)| !log.starts_with(&prefix));
+        self.fresh_answered.retain(|(_, log)| !log.starts_with(&prefix));
         self.pending.drop_server(server);
         self.pending_stubs.retain(|_, stub| stub.server() != server);
         self.acks.retain(|(s, _)| *s != server);
@@ -3800,6 +3851,20 @@ impl Task {
         }
     }
 
+    /// G-53r: a pull of `log` without our have-markers (see `Node::fresh_pull`),
+    /// to `peer` if it shares the log.
+    fn pull_fresh(&mut self, peer: PeerId, log: &str) {
+        if !self.shares(peer, log) {
+            return;
+        }
+        let key = (peer, log.to_string());
+        if self.fresh_wanted.len() >= MAX_FRESH_WANTED && !self.fresh_wanted.contains(&key) {
+            return;
+        }
+        self.fresh_wanted.insert(key);
+        self.pull(peer, log, "fresh");
+    }
+
     /// Sends `peer` the next queued pull, control logs first (where joins
     /// and bindings start), while fewer than [`MAX_PULLS_IN_FLIGHT`] are out.
     fn pull_next(&mut self, peer: PeerId) {
@@ -3897,8 +3962,9 @@ impl Task {
         }
         let key = (peer, log.to_string());
         // T23 on every path (round, queue, again, more…): a control log an
-        // unbound peer answered empty lately isn't asked for again.
-        if self.empty_from.get(&key).is_some_and(|until| Instant::now() < *until) {
+        // unbound peer answered empty lately isn't asked for again (a fresh
+        // pull for a join is, G-53r).
+        if !self.fresh_wanted.contains(&key) && self.empty_from.get(&key).is_some_and(|until| Instant::now() < *until) {
             self.again.remove(&key);
             return;
         }
@@ -3919,9 +3985,13 @@ impl Task {
         }
         // Records we refused count as "have", so the peer stops sending them.
         let mut have = self.refused.markers(log, MAX_REFUSED_MARKERS);
-        match self.store.have_markers(log) {
-            Ok(markers) => have.extend(markers.into_iter().take(MAX_HAVE - have.len())),
-            Err(err) => return warn!(%err, "reading markers failed"),
+        // G-53r: a fresh pull sends none of ours, so a holder sends its whole
+        // log and an answer with records shows the peer holds the server.
+        if !self.fresh_wanted.remove(&key) {
+            match self.store.have_markers(log) {
+                Ok(markers) => have.extend(markers.into_iter().take(MAX_HAVE - have.len())),
+                Err(err) => return warn!(%err, "reading markers failed"),
+            }
         }
         let have = have.into_iter().map(|id| ByteBuf::from(id.as_bytes().to_vec())).collect();
         let binding = self.sealing.get(log).map(|s| s.server).and_then(|server| self.own_binding(server));
@@ -4132,6 +4202,11 @@ impl Task {
                     // (`empty_from`), so a reset doesn't re-probe what it lacks.
                     self.probed.retain(|(p, _), _| *p != peer_id);
                     self.pull_shared(peer_id, "connect", FIRST_CONTACT_PULLS);
+                    // G-53r: a join waiting for a fresh control log asks it too.
+                    let waiting: Vec<String> = self.fresh_waiters.keys().cloned().collect();
+                    for log in waiting {
+                        self.pull_fresh(peer_id, &log);
+                    }
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
@@ -5021,6 +5096,10 @@ impl Task {
                 }
             }
         }
+        // G-53r: a fresh pull answered with records: this peer holds the server.
+        if self.fresh_waiters.contains_key(&key.1) && !response.records.is_empty() {
+            self.fresh_answered.insert(key.clone());
+        }
         // T23: an unbound peer with nothing for a control log isn't asked for
         // it again for a while (each ask carries our binding).
         if response.records.is_empty() && !response.more {
@@ -5108,6 +5187,11 @@ impl Task {
         }
         if follow_up(more, added_any) || self.again.remove(&key) {
             self.pull(peer, &log, "more");
+        } else if self.fresh_answered.remove(&key) {
+            // G-53r: the holder's whole log is stored: the join may judge.
+            for waiter in self.fresh_waiters.remove(&log).unwrap_or_default() {
+                let _ = waiter.send(());
+            }
         }
     }
 

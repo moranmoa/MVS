@@ -63,7 +63,7 @@ describe('Home after sign-up (G-92)', () => {
     await act(async () => {
       fireEvent.submit(field.closest('form')!);
     });
-    expect((await screen.findByRole('alert')).textContent).toBe("That doesn't look like an invite link. Check it was copied in full.");
+    expect((await screen.findByRole('alert')).textContent).toBe("This invite link isn't valid or no longer works. Check it was copied in full, or ask the server's owner or an admin for a new one.");
     expect(field.getAttribute('aria-invalid')).toBe('true');
     expect(screen.queryByRole('dialog', { name: 'Join a server' })).toBeNull();
     expect(read).not.toHaveBeenCalled();

@@ -84,6 +84,14 @@ export interface MockOptions {
   requiredPercent?: 0 | 25 | 50 | 75 | 100;
   /** 0.7.0: the staged required update carries release notes ("What's new"; screenshots). */
   requiredNotes?: boolean;
+  /** 0.7.0: the launch update check runs this long with sync held, then ends (launchOutcome). */
+  launchCheckMs?: number;
+  /** 0.7.0: how the launch check ends: up to date (default) or past the grace. */
+  launchOutcome?: 'ok' | 'unverified';
+  /** 0.7.0: no update check has worked for over 7 days, from the start. */
+  unverified?: boolean;
+  /** 0.7.0: "Try again" while unverified: fails (default), works, or never ends (screenshots). */
+  unverifiedRetry?: 'fail' | 'ok' | 'hang';
   /** #622: this long after joining a call, a required update ends it (as main does). */
   requiredInCallMs?: number;
   /** Act as if in a voice call: restartToUpdate is refused with not-allowed. */
@@ -336,6 +344,17 @@ export class MockCore implements CoreApi {
           for (const c of s.channels) this.channelIndex.delete(c.channel.id);
           this.emit('server.removed', { serverId: s.summary.id, reason: 'age' });
         }, 600),
+      );
+    }
+    // 0.7.0: the launch check (sync held), or past the grace from the start.
+    if (options.unverified) this.launch = 'unverified';
+    if (options.launchCheckMs !== undefined) {
+      this.launch = 'checking';
+      this.timers.push(
+        setTimeout(() => {
+          this.launch = options.launchOutcome === 'unverified' ? 'unverified' : null;
+          void this.getUpdateGate().then((g) => this.emit('update.gate', g));
+        }, options.launchCheckMs),
       );
     }
     if (options.updateRequired === 'ready') {
@@ -2138,14 +2157,33 @@ export class MockCore implements CoreApi {
     this.releaseChannel = channel;
   }
 
+  /** 0.7.0: main holds the app for the launch check, or past the grace; null: not held. */
+  private launch: 'checking' | 'unverified' | null = null;
+
+  /** 0.7.0 demo: the last check that worked, 9 days ago at a fixed time of day. */
+  private static readonly LAST_VERIFIED = Date.UTC(2026, 10, 24, 8, 30);
+
   async getUpdateGate(): Promise<UpdateGate> {
     const r = this.options.updateRequired ?? (this.gateEnded ? 'downloading' : undefined);
+    if (!r && this.launch) {
+      const lastVerifiedAt = this.launch === 'unverified' ? MockCore.LAST_VERIFIED : null;
+      return { required: false, version: null, active: true, phase: 'gated', endedCall: false, downloadPercent: null, reason: this.launch, lastVerifiedAt };
+    }
     if (!r) return { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null };
     const downloadPercent = r === 'downloading' ? (this.options.requiredPercent ?? null) : null;
     return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded, downloadPercent };
   }
 
   async checkUpdate(): Promise<string> {
+    if (this.launch === 'unverified') {
+      const how = this.options.unverifiedRetry ?? 'fail';
+      if (how === 'hang') return new Promise(() => {});
+      await this.wait(150);
+      if (how === 'fail') return 'offline';
+      this.launch = null;
+      this.emit('update.gate', await this.getUpdateGate());
+      return 'ok';
+    }
     await this.wait(150);
     const r = this.options.updateRequired;
     return r === 'offline' || r === 'check-clock' ? r : r === 'failed' ? 'invalid-update' : 'ok';

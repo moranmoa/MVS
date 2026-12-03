@@ -322,6 +322,14 @@ export interface UpdateGate {
    * staged: update.ready then says it is ready).
    */
   downloadPercent: number | null;
+  /**
+   * 0.7.0 (always-required-update.md §2, launch-update-check.md §4): why main
+   * holds the app. 'checking': the launch check runs with sync held (up to 15 s);
+   * 'unverified': no check has worked for over 7 days. A missing value is 'required'.
+   */
+  reason?: 'required' | 'checking' | 'unverified';
+  /** With 'unverified': when a check last worked (ms); null otherwise. */
+  lastVerifiedAt?: number | null;
 }
 
 export type UpdateChannel = 'stable' | 'beta';

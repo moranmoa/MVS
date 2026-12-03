@@ -69,6 +69,11 @@ export function createCore(search = typeof location !== 'undefined' ? location.s
     requiredPercent: ([0, 25, 50, 75, 100] as const).find((n) => String(n) === params.get('requiredPercent')),
     requiredNotes: params.has('requiredNotes'),
     ageRemoved: params.has('ageRemoved'),
+    // 0.7.0: ?launchCheck=<ms>[&launchOutcome=unverified], ?unverified[&unverifiedRetry=ok|hang].
+    launchCheckMs: params.has('launchCheck') ? Number(params.get('launchCheck')) || 0 : undefined,
+    launchOutcome: params.get('launchOutcome') === 'unverified' ? 'unverified' : undefined,
+    unverified: params.has('unverified'),
+    unverifiedRetry: (['fail', 'ok', 'hang'] as const).find((x) => x === params.get('unverifiedRetry')),
     // Relay health: ?relayHealth=good|fair|low&relays=0..6&measuring=1 (6 is "6+").
     relayHealth: relayHealthParam(params),
     requiredInCallMs: params.has('requiredInCall') ? Number(params.get('requiredInCall')) || 0 : undefined,

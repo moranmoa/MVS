@@ -855,6 +855,9 @@ export function cleanUpdateGate(g: UpdateGate | null | undefined): UpdateGate {
     endedCall: g?.endedCall === true,
     // Only main's 25 % steps; anything else reads as "not downloading".
     downloadPercent: [0, 25, 50, 75, 100].includes(g?.downloadPercent as number) ? (g?.downloadPercent as number) : null,
+    // 0.7.0: only the known reasons; an older main sends none, which is 'required'.
+    reason: g?.reason === 'checking' || g?.reason === 'unverified' ? g.reason : 'required',
+    lastVerifiedAt: typeof g?.lastVerifiedAt === 'number' && Number.isFinite(g.lastVerifiedAt) && g.lastVerifiedAt >= 0 ? g.lastVerifiedAt : null,
   };
 }
 

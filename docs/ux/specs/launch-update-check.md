@@ -1,6 +1,6 @@
 # Launch update check, "Can't check for updates", and the opened feature gates
 
-- **Owner:** dev-ui (the banner states, the disabled reasons, the removed dialogs), with voice-shell for main's gate reasons. **Screenshots:** 630–639.
+- **Owner:** dev-ui (the banner states, the disabled reasons, the removed dialogs), with voice-shell for main's gate reasons. **Screenshots:** 630–636, 638–639 (637 is G-53r, #738).
 - **Follows the design note** `docs/design/always-required-update.md` (#700, TL; SL review pending). Every release is required, and the core checks for updates at launch, with sync held, before it syncs.
 - **Builds on** [update-required.md](update-required.md): the same banner, the same read-only allow-list (its §3), the same lock-screen order (its §5). This spec only adds two banner states and removes copy.
 
@@ -84,7 +84,7 @@ The design note opens four compatibility gates in 0.7.0: **channel topic**, **em
 | `checkUpdate()` (existing, the update-required "Try again") | Also used by "Try again" in §2. Resolves when the check ends. |
 | `update-needed` no longer returned for topic, reactions, lifecycle and server meta | dev-identity. The UI's fallback is `error.generic`. |
 
-## 5. Screenshots (630–639)
+## 5. Screenshots (630–636, 638–639)
 
 | # | File | What it shows |
 | --- | --- | --- |
@@ -96,7 +96,7 @@ The design note opens four compatibility gates in 0.7.0: **channel topic**, **em
 | 635 | `635-unverified-cleared-he.png` | The toast after a successful check, the banner gone |
 | 636 | `636-topic-no-gate-he.png` | The topic dialog saving with a member on an older version (no "need to update" text) |
 
-637–639 are reserved.
+638–639 are reserved. 637 is taken by G-53r (#738).
 
 ## 6. Acceptance criteria
 

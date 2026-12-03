@@ -516,6 +516,10 @@ pub struct AppInfo {
     /// syncs nothing, as for a required update; `null` otherwise.
     #[serde(default)]
     pub update_hold: Option<UpdateHold>,
+    /// With `updateHold: "unverified"`: when the last verified check was
+    /// (ms), for the banner's Details. `null` otherwise.
+    #[serde(default)]
+    pub update_last_verified_at: Option<u64>,
 }
 
 /// Why the launch gate holds sync (`AppInfo.updateHold`, `update.hold`).
@@ -667,8 +671,10 @@ pub enum Event {
     UpdateRequired(UpdateRequired),
     /// The launch gate changed: `checking`, `unverified`, or `null` once
     /// sync may start.
-    #[serde(rename = "update.hold")]
-    UpdateHold { reason: Option<UpdateHold> },
+    /// `lastVerifiedAt` (ms): the last verified check, only with
+    /// `unverified` (the banner's Details); `null` otherwise.
+    #[serde(rename = "update.hold", rename_all = "camelCase")]
+    UpdateHold { reason: Option<UpdateHold>, last_verified_at: Option<u64> },
     /// Voice: my call changed (join, leave, mute, timeout). After a leave,
     /// or a refusal by a full call, its participants are empty.
     #[serde(rename = "call.state")]

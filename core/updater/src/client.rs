@@ -352,6 +352,13 @@ impl<S: UpdateSource> Updater<S> {
         Ok(())
     }
 
+    /// `last_verified_at` (Unix seconds) as recorded, or `None` without a
+    /// record. Never writes.
+    pub fn last_verified_at(&self) -> Option<u64> {
+        let b = read_state_file(&self.cfg.dirs.launch_file()).ok().flatten()?;
+        serde_json::from_slice::<LaunchRecord>(&b).ok().map(|r| r.last_verified_at)
+    }
+
     /// Where this launch stands against the grace (design §2.2). Writes a
     /// first-run record when there is none, so a restart doesn't move it.
     pub fn launch_grace(&self, now: u64) -> Result<Grace, UpdateError> {

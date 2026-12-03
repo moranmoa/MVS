@@ -232,6 +232,16 @@ impl Updates {
         }
     }
 
+    /// The grace now (`None` when updates can't be set up for `ui`).
+    pub fn launch_grace(&self, ui: UpdateChannel, now: u64) -> Option<Grace> {
+        self.updater(ui).ok()?.launch_grace(now).ok()
+    }
+
+    /// The last verified check, in ms (the banner's Details).
+    pub fn last_verified_at_ms(&self, ui: UpdateChannel) -> Option<u64> {
+        self.updater(ui).ok()?.last_verified_at().map(|s| s.saturating_mul(1000))
+    }
+
     /// True when the last background round's check failed.
     pub fn last_round_failed(&self) -> bool {
         self.last_round_failed.load(std::sync::atomic::Ordering::SeqCst)

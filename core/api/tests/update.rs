@@ -743,7 +743,7 @@ fn hold_events(peer: &Peer) -> Vec<Option<UpdateHold>> {
         .take()
         .into_iter()
         .filter_map(|e| match e {
-            Event::UpdateHold { reason } => Some(reason),
+            Event::UpdateHold { reason, .. } => Some(reason),
             _ => None,
         })
         .collect()
@@ -823,12 +823,19 @@ fn a_failed_check_releases_within_the_grace_only() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(hold_events(&past.peer), [Some(UpdateHold::Unverified)]);
+        // Details: when the last verified check was (ms).
+        let eight_days_ago = (NOW - 8 * 86_400) * 1000;
+        assert_eq!(core.get_app_info().unwrap().update_last_verified_at, Some(eight_days_ago));
+        let info = core.handle_value("getAppInfo", Value::Null).unwrap();
+        assert_eq!(info["updateLastVerifiedAt"], json!(eight_days_ago));
         assert_eq!(core.create_server("X", AgeRestriction::None).unwrap_err().code, ErrorCode::UpdateRequired);
         // The update host is back: Try again verifies and releases.
         past.host.publish(release("alpha", "1.0.0", &key(1)), "alpha");
         call(&past.peer, "checkForUpdate").unwrap();
-        assert_eq!(released_within(core, 30_000), Some(true));
+        // Settled before the reply (dev-ui on #707): no waiting for the loop.
         assert_eq!(core.get_app_info().unwrap().update_hold, None);
+        assert_eq!(core.get_app_info().unwrap().update_last_verified_at, None);
+        assert_eq!(released_within(core, 30_000), Some(true));
         assert_eq!(hold_events(&past.peer), [None]);
         core.stop_updates();
         looping.join().unwrap();
@@ -867,8 +874,14 @@ fn a_build_that_cannot_check_is_held_for_good() {
 
 #[test]
 fn update_hold_matches_conformance() {
-    let e = Event::UpdateHold { reason: Some(UpdateHold::Unverified) };
-    assert_eq!(serde_json::to_value(e).unwrap(), json!({ "event": "update.hold", "payload": { "reason": "unverified" } }));
-    let e = Event::UpdateHold { reason: None };
-    assert_eq!(serde_json::to_value(e).unwrap(), json!({ "event": "update.hold", "payload": { "reason": null } }));
+    let e = Event::UpdateHold { reason: Some(UpdateHold::Unverified), last_verified_at: Some(5_000) };
+    assert_eq!(
+        serde_json::to_value(e).unwrap(),
+        json!({ "event": "update.hold", "payload": { "reason": "unverified", "lastVerifiedAt": 5_000 } })
+    );
+    let e = Event::UpdateHold { reason: None, last_verified_at: None };
+    assert_eq!(
+        serde_json::to_value(e).unwrap(),
+        json!({ "event": "update.hold", "payload": { "reason": null, "lastVerifiedAt": null } })
+    );
 }

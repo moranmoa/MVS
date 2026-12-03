@@ -3452,7 +3452,19 @@ impl Core {
             let inner = self.lock();
             (inner.update_required.clone().map(|version| UpdateRequired { version }), inner.update_hold)
         };
-        Ok(AppInfo { version: self.app_version.clone(), update_channel: channel, relay_only, update_required, update_hold })
+        let update_last_verified_at = if update_hold == Some(UpdateHold::Unverified) {
+            self.updates.as_ref().and_then(|u| u.last_verified_at_ms(channel))
+        } else {
+            None
+        };
+        Ok(AppInfo {
+            version: self.app_version.clone(),
+            update_channel: channel,
+            relay_only,
+            update_required,
+            update_hold,
+            update_last_verified_at,
+        })
     }
 
     /// `setRelayOnly(on)` (GAP-6r): stored, then applied to the network. On
@@ -3866,9 +3878,16 @@ impl Core {
         let updates = self.updates()?;
         let checked = updates.check(self.ui_channel()?, self.now_secs());
         self.refresh_required();
-        // "Can't check for updates", then Try again: the launch phase
-        // decides again now (it re-checks and reads the grace).
+        // "Can't check for updates", then Try again: settled here, before the
+        // reply, so `update.hold` reaches the page first (dev-ui on #707). A
+        // check that verified releases sync; the update loop moves on too.
         if self.lock().update_hold == Some(UpdateHold::Unverified) {
+            let channel = self.ui_channel()?;
+            if self.lock().update_required.is_some() {
+                self.set_hold(None, false);
+            } else if updates.launch_grace(channel, self.now_secs()) == Some(updater::launch::Grace::Within) {
+                self.set_hold(None, true);
+            }
             updates.wake();
         }
         checked
@@ -8257,8 +8276,18 @@ impl Core {
             cvar.notify_all();
         }
         if changed {
-            self.emit(vec![Event::UpdateHold { reason: hold }]);
+            let last_verified_at = self.hold_last_verified_at(hold);
+            self.emit(vec![Event::UpdateHold { reason: hold, last_verified_at }]);
         }
+    }
+
+    /// `lastVerifiedAt` for `unverified`, else `None`.
+    fn hold_last_verified_at(&self, hold: Option<UpdateHold>) -> Option<u64> {
+        if hold != Some(UpdateHold::Unverified) {
+            return None;
+        }
+        let (updates, channel) = (self.updates.as_ref()?, self.ui_channel().ok()?);
+        updates.last_verified_at_ms(channel)
     }
 
     /// The launch phase of `run_update_loop`. False once stopped.

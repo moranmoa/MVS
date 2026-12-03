@@ -614,7 +614,7 @@ fn dispatcher_errors() {
         // `updateRequired` is always present: `null` unless a required
         // update is pending (the contract #586 reads); `updateHold` too,
         // `null` unless the launch gate holds.
-        serde_json::json!({ "version": "0.1.0-alpha", "updateChannel": "stable", "relayOnly": false, "updateRequired": null, "updateHold": null })
+        serde_json::json!({ "version": "0.1.0-alpha", "updateChannel": "stable", "relayOnly": false, "updateRequired": null, "updateHold": null, "updateLastVerifiedAt": null })
     );
     // A bad argument is a bad request, not a change.
     assert_eq!(error(r#"{"cmd":"setRelayOnly","args":{"on":"yes"}}"#), "bad-request");

@@ -284,15 +284,23 @@ async fn an_offline_peer_is_not_asked_for_circuits_again_and_again() {
     let gone = c.peer_id();
     c.shutdown().await.unwrap();
 
-    // A keeps discovering for 30 s.
+    // A keeps discovering for 30 s once its reservation is up. A dial that
+    // failed before then doesn't count: the first reservation clears every
+    // backoff (#718: our connectivity came back), so one more dial may
+    // follow at once.
     let (a, mut a_reserved) = node("stays", &relay).await;
     reserved_within(&mut a_reserved, Duration::from_secs(20)).await;
+    let to_gone = || circuits.lock().unwrap().iter().filter(|(dst, _)| *dst == gone).count();
+    let before = to_gone();
     tokio::time::sleep(Duration::from_secs(30)).await;
-    let asked = circuits.lock().unwrap().iter().filter(|(dst, _)| *dst == gone).count();
-    eprintln!("circuit requests to the offline peer in 30 s: {asked}");
+    let asked = to_gone() - before;
+    eprintln!("circuit requests to the offline peer in 30 s: {asked}, {before} before A reserved");
     // A few tries are fine; one every discovery round (3 s) is not.
     // Every dial backs off, Kademlia's too (DialGuard). One every 3 s would be 10+.
-    assert!(asked <= 3, "{asked} circuit requests to a peer that went offline");
+    // Waits of 5, 10 and 20 s jittered by up to -20% sum to 28 s, so a 4th
+    // dial may come inside 30 s (CI, run 47094229689); a 5th never does (it
+    // waits 4 + 8 + 16 + 32 s at least), and the park (#718) comes at 4.
+    assert!(asked <= 4, "{asked} circuit requests to a peer that went offline");
     a.shutdown().await.unwrap();
 }
 

@@ -61,8 +61,9 @@ pub struct CheckResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateEvent {
-    /// `update.ready`
-    Ready { version: Version, waiting_for_call: bool },
+    /// `update.ready`. `notes`: the staged version's signed notes in the UI
+    /// language, plain text, rendered as text only.
+    Ready { version: Version, waiting_for_call: bool, notes: Option<String> },
     /// `update.installed`. Plain text, rendered as text only.
     Installed { version: Version, notes: Option<String> },
     /// `update.rolledBack`
@@ -81,8 +82,8 @@ impl UpdateEvent {
     /// Exactly the CONFORMANCE.md payload.
     pub fn payload(&self) -> serde_json::Value {
         match self {
-            UpdateEvent::Ready { version, waiting_for_call } => {
-                json!({ "version": version.to_string(), "waitingForCall": waiting_for_call })
+            UpdateEvent::Ready { version, waiting_for_call, notes } => {
+                json!({ "version": version.to_string(), "waitingForCall": waiting_for_call, "notes": notes })
             }
             UpdateEvent::Installed { version, notes } => json!({ "version": version.to_string(), "notes": notes }),
             UpdateEvent::RolledBack { failed, running } => {
@@ -335,16 +336,66 @@ impl<S: UpdateSource> Updater<S> {
         self.fetch_verified(now).map(|(_, r)| r)
     }
 
+    /// [`Updater::download_with`] in the default notes language, without
+    /// progress.
+    pub fn download(&self, now: u64) -> Result<Downloaded, UpdateError> {
+        self.download_with(now, DEFAULT_NOTES_LANG, &mut |_| {})
+    }
+
     /// `check`, then downloads, verifies, unpacks and stages the payload.
     /// Concurrent calls wait for each other (not re-entrant by design).
-    pub fn download(&self, now: u64) -> Result<Downloaded, UpdateError> {
+    ///
+    /// `progress` hears the payload download in 25 % steps (`Some(0)` first,
+    /// then each step reached, up to `Some(100)`), and `None` if that
+    /// download then fails. `update.ready` carries the signed notes in
+    /// `ui_lang` (falling back as [`notes_for`] does).
+    pub fn download_with(
+        &self,
+        now: u64,
+        ui_lang: &str,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Downloaded, UpdateError> {
         let _one_at_a_time = self.downloading.lock().unwrap_or_else(|p| p.into_inner());
         let (manifest, result) = self.fetch_verified(now)?;
         let version = match result.status {
             CheckStatus::UpToDate => return Err(UpdateError::NothingToDownload),
-            CheckStatus::Staged(v) => return Ok(ready(v)),
+            CheckStatus::Staged(v) => return Ok(self.ready(v, ui_lang)),
             CheckStatus::Available(v) => v,
         };
+        let mut started = false;
+        let staged = self.fetch_and_stage(version, manifest, &mut |percent| {
+            started = true;
+            progress(Progress { version, percent: Some(percent) })
+        });
+        match staged {
+            Ok(()) => Ok(self.ready(version, ui_lang)),
+            Err(e) => {
+                if started {
+                    progress(Progress { version, percent: None });
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// `update.ready` for the staged `version`, with its signed notes.
+    fn ready(&self, version: Version, ui_lang: &str) -> Downloaded {
+        let notes = read_state_file(&self.cfg.dirs.staged_notes())
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<StagedNotes>(&b).ok())
+            .filter(|n| n.version == version)
+            .and_then(|n| notes_for(&n.notes, ui_lang).map(str::to_string));
+        Downloaded { version, events: vec![UpdateEvent::Ready { version, waiting_for_call: false, notes }] }
+    }
+
+    /// The payload of `version`: downloaded, verified, unpacked, staged.
+    fn fetch_and_stage(
+        &self,
+        version: Version,
+        manifest: Option<VerifiedManifest>,
+        percent: &mut dyn FnMut(u8),
+    ) -> Result<(), UpdateError> {
         // A version that failed its trial here is never fetched again; only a
         // newer one is (no restart loop on a bad required release).
         if self.load_state().has_failed(version) {
@@ -362,7 +413,10 @@ impl<S: UpdateSource> Updater<S> {
         fs::create_dir_all(&downloads).map_err(|e| self.disk(e))?;
         let incoming = downloads.join(format!("{version}-{}.part", self.cfg.platform));
         let mut out = DiskWriter::create(&incoming).map_err(|e| self.disk(e))?;
-        let fetched = self.source.artifact(version, &self.cfg.platform, entry.size, &mut out);
+        let fetched = {
+            let mut counted = ProgressWriter::new(&mut out, entry.size, percent);
+            self.source.artifact(version, &self.cfg.platform, entry.size, &mut counted)
+        };
         let full = out.full;
         drop(out);
         if let Err(e) = fetched {
@@ -398,7 +452,7 @@ impl<S: UpdateSource> Updater<S> {
         let notes = StagedNotes { version, notes: manifest.body().notes.clone() };
         let json = serde_json::to_vec(&notes).expect("notes serialise");
         write_atomic(&self.cfg.dirs.staged_notes(), &json).map_err(io_err)?;
-        Ok(ready(version))
+        Ok(())
     }
 
     /// The user pressed "restart to update". On Ok, main relaunches through
@@ -486,8 +540,55 @@ impl<S: UpdateSource> Updater<S> {
     }
 }
 
-fn ready(version: Version) -> Downloaded {
-    Downloaded { version, events: vec![UpdateEvent::Ready { version, waiting_for_call: false }] }
+/// The notes language when the caller has none (the app's default UI
+/// language, as for `update.installed`).
+pub const DEFAULT_NOTES_LANG: &str = "he";
+
+/// How far the payload download got (`update.progress`): a percentage in
+/// 25 % steps, or `None` when the download stopped with an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub version: Version,
+    pub percent: Option<u8>,
+}
+
+/// Counts what is written and reports each 25 % step once, starting at 0.
+struct ProgressWriter<'a> {
+    inner: &'a mut dyn Write,
+    total: u64,
+    written: u64,
+    /// The last step reported, if any.
+    last: Option<u8>,
+    report: &'a mut dyn FnMut(u8),
+}
+
+impl<'a> ProgressWriter<'a> {
+    fn new(inner: &'a mut dyn Write, total: u64, report: &'a mut dyn FnMut(u8)) -> Self {
+        let mut w = ProgressWriter { inner, total, written: 0, last: None, report };
+        w.step();
+        w
+    }
+
+    fn step(&mut self) {
+        let pct = if self.total == 0 { 100 } else { (self.written.min(self.total) * 100 / self.total) as u8 };
+        let step = pct / 25 * 25;
+        if self.last.is_none_or(|l| step > l) {
+            self.last = Some(step);
+            (self.report)(step);
+        }
+    }
+}
+
+impl Write for ProgressWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        self.step();
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn is_disk_full_text(why: &str) -> bool {
@@ -662,7 +763,9 @@ mod tests {
         assert_eq!(up.apply(false), Err(UpdateError::NothingStaged));
 
         let d = up.download(NOW).unwrap();
-        assert_eq!(d.events, vec![UpdateEvent::Ready { version: v("1.1.0"), waiting_for_call: false }]);
+        // The default notes language (he) when the caller gives none.
+        let notes = Some("תיקונים".to_string());
+        assert_eq!(d.events, vec![UpdateEvent::Ready { version: v("1.1.0"), waiting_for_call: false, notes }]);
         assert_eq!(fs::read(w.dirs.version_exe(v("1.1.0"))).unwrap(), b"new app");
         assert_eq!(up.check(NOW).unwrap().status, CheckStatus::Staged(v("1.1.0")));
         // A second download is a no-op.
@@ -685,6 +788,71 @@ mod tests {
         assert!(!w.data.join("core.db.pre-7").exists() && !w.dirs.snapshot_file().exists());
         assert_eq!(w.launch(), Boot::Normal(v("1.1.0")));
         assert_eq!(new.check(NOW).unwrap().status, CheckStatus::UpToDate);
+    }
+
+    /// The banner's data (0.7.0): progress in 25 % steps during the payload
+    /// download, and update.ready with the notes in the UI language.
+    #[test]
+    fn download_reports_progress_steps_and_ready_carries_the_notes() {
+        let w = World::new("progress");
+        // The mock writes the payload in one call: 0, then 100. Every step in
+        // between is covered by progress_writer_reports_each_quarter_once.
+        let (zip, unpacked) = payload();
+        let up = w.updater("1.0.0", w.release(zip, unpacked));
+        let mut seen = Vec::new();
+        let d = up.download_with(NOW, "en", &mut |p| seen.push(p)).unwrap();
+        let notes = Some("Fixes".to_string());
+        assert_eq!(d.events, vec![UpdateEvent::Ready { version: v("1.1.0"), waiting_for_call: false, notes }]);
+        assert_eq!(seen.first(), Some(&Progress { version: v("1.1.0"), percent: Some(0) }));
+        assert_eq!(seen.last(), Some(&Progress { version: v("1.1.0"), percent: Some(100) }));
+        // Already staged: no download, no progress, the notes again.
+        seen.clear();
+        let again = up.download_with(NOW, "he", &mut |p| seen.push(p)).unwrap();
+        assert!(seen.is_empty());
+        let notes = Some("תיקונים".to_string());
+        assert_eq!(again.events, vec![UpdateEvent::Ready { version: v("1.1.0"), waiting_for_call: false, notes }]);
+
+        // A failing download ends with percent None.
+        let w2 = World::new("progress-fail");
+        let (zip, unpacked) = payload();
+        let mut bad = w2.release(zip, unpacked);
+        bad.payload.push(0); // one byte more than signed: refused while downloading
+        let up2 = w2.updater("1.0.0", bad);
+        let mut seen = Vec::new();
+        assert!(up2.download_with(NOW, "en", &mut |p| seen.push(p)).is_err());
+        assert_eq!(seen.first().and_then(|p| p.percent), Some(0));
+        assert_eq!(seen.last(), Some(&Progress { version: v("1.1.0"), percent: None }));
+    }
+
+    #[test]
+    fn progress_writer_reports_each_quarter_once() {
+        let mut sink = Vec::new();
+        let mut steps = Vec::new();
+        {
+            let mut report = |p: u8| steps.push(p);
+            let mut w = ProgressWriter::new(&mut sink, 100, &mut report);
+            for _ in 0..100 {
+                w.write_all(&[1]).unwrap();
+            }
+        }
+        assert_eq!(steps, vec![0, 25, 50, 75, 100]);
+        assert_eq!(sink.len(), 100);
+        // More bytes than announced never report past 100; zero length is 100.
+        let mut steps = Vec::new();
+        {
+            let mut report = |p: u8| steps.push(p);
+            let mut sink = Vec::new();
+            let mut w = ProgressWriter::new(&mut sink, 10, &mut report);
+            w.write_all(&[0; 50]).unwrap();
+        }
+        assert_eq!(steps, vec![0, 100]);
+        let mut steps = Vec::new();
+        {
+            let mut report = |p: u8| steps.push(p);
+            let mut sink = Vec::new();
+            ProgressWriter::new(&mut sink, 0, &mut report);
+        }
+        assert_eq!(steps, vec![100]);
     }
 
     /// Required updates (§2): a manifest revoking the running version makes
@@ -839,8 +1007,13 @@ mod tests {
 
     #[test]
     fn event_payloads_match_conformance() {
-        let ready = UpdateEvent::Ready { version: v("1.3.0"), waiting_for_call: true };
-        assert_eq!((ready.name(), ready.payload()), ("update.ready", json!({ "version": "1.3.0", "waitingForCall": true })));
+        let ready = UpdateEvent::Ready { version: v("1.3.0"), waiting_for_call: true, notes: Some("Fixes".into()) };
+        assert_eq!(
+            (ready.name(), ready.payload()),
+            ("update.ready", json!({ "version": "1.3.0", "waitingForCall": true, "notes": "Fixes" }))
+        );
+        let bare = UpdateEvent::Ready { version: v("1.3.0"), waiting_for_call: false, notes: None };
+        assert_eq!(bare.payload(), json!({ "version": "1.3.0", "waitingForCall": false, "notes": null }));
         let inst = UpdateEvent::Installed { version: v("1.3.0"), notes: None };
         assert_eq!((inst.name(), inst.payload()), ("update.installed", json!({ "version": "1.3.0", "notes": null })));
         let back = UpdateEvent::RolledBack { failed: v("1.3.0"), running: v("1.2.0") };

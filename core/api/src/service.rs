@@ -3775,9 +3775,25 @@ impl Core {
         checked
     }
 
-    /// `downloadUpdate` (main/core only): emits `update.ready` once staged.
+    /// The language of the update notes: the profile's, else Hebrew.
+    fn notes_lang(&self) -> &'static str {
+        match self.lock().me.as_ref().and_then(|me| me.profile.locale) {
+            Some(Locale::En) => "en",
+            _ => "he",
+        }
+    }
+
+    /// `update.progress` while a payload downloads (main builds the
+    /// banner's `downloadPercent` from it).
+    fn emit_progress(&self, p: updater::client::Progress) {
+        self.emit(vec![Event::UpdateProgress { version: p.version.to_string(), percent: p.percent }]);
+    }
+
+    /// `downloadUpdate` (main/core only): `update.progress` while the payload
+    /// downloads, then `update.ready` once staged.
     pub fn download_update(&self) -> CoreResult<serde_json::Value> {
-        let outcome = self.updates()?.download(self.ui_channel()?, self.now_secs());
+        let (channel, lang) = (self.ui_channel()?, self.notes_lang());
+        let outcome = self.updates()?.download(channel, self.now_secs(), lang, &mut |p| self.emit_progress(p));
         self.refresh_required();
         let outcome = outcome?;
         self.emit_update(outcome.events);
@@ -3793,10 +3809,7 @@ impl Core {
     /// carries the notes in the profile's language.
     pub fn mark_healthy(&self) -> CoreResult<serde_json::Value> {
         let updates = self.updates()?;
-        let lang = match self.lock().me.as_ref().and_then(|me| me.profile.locale) {
-            Some(Locale::En) => "en",
-            _ => "he",
-        };
+        let lang = self.notes_lang();
         let outcome = updates.mark_healthy(self.ui_channel()?, lang)?;
         self.emit_update(outcome.events);
         Ok(outcome.ok)
@@ -3813,7 +3826,9 @@ impl Core {
         }
         loop {
             if let Ok(channel) = self.ui_channel() {
-                self.emit_update(updates.background_round(channel, self.now_secs()));
+                let lang = self.notes_lang();
+                let events = updates.background_round(channel, self.now_secs(), lang, &mut |p| self.emit_progress(p));
+                self.emit_update(events);
                 self.refresh_required();
                 // Slice 3b: the owner's signed global switch, fetched with the
                 // check. Kept in kv; only this path writes it.
@@ -3850,8 +3865,8 @@ impl Core {
 
 fn update_event(e: UpdateEvent) -> Event {
     match e {
-        UpdateEvent::Ready { version, waiting_for_call } => {
-            Event::UpdateReady(UpdateInfo { version: version.to_string(), waiting_for_call })
+        UpdateEvent::Ready { version, waiting_for_call, notes } => {
+            Event::UpdateReady(UpdateInfo { version: version.to_string(), waiting_for_call, notes })
         }
         UpdateEvent::Installed { version, notes } => {
             Event::UpdateInstalled { version: version.to_string(), notes }

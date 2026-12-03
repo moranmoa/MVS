@@ -17,7 +17,7 @@ vi.mock('../voice', () => ({
 }));
 
 const en: Settings = { locale: 'en', theme: 'light', uiScale: 1, fontSize: 15 };
-const ENDED: CoreEvents['update.gate'] = { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: true };
+const ENDED: CoreEvents['update.gate'] = { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: true, downloadPercent: null };
 const TEXT = 'Your call ended because MVS needs an update. You can rejoin after updating.';
 
 type Emit = { emit: <E extends keyof CoreEvents>(e: E, p: CoreEvents[E]) => void };
@@ -62,7 +62,7 @@ describe('the call-ended toast (#622)', () => {
   it('with the update staged, "Restart and update" restarts', async () => {
     const { core, restart } = await setup();
     await joinCall(core);
-    act(() => emit(core, 'update.ready', { version: '0.6.0', waitingForCall: false }));
+    act(() => emit(core, 'update.ready', { version: '0.6.0', waitingForCall: false, notes: null }));
     act(() => emit(core, 'update.gate', ENDED));
     const button = toast()!.querySelector('button')!;
     expect(button.textContent).toBe('Restart and update');
@@ -120,6 +120,6 @@ describe('the call-ended toast (#622)', () => {
       endedCall: 'true',
       extra: '<b>x</b>',
     });
-    expect(seen).toEqual([{ required: false, version: null, active: false, phase: 'none', endedCall: false }]);
+    expect(seen).toEqual([{ required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null }]);
   });
 });

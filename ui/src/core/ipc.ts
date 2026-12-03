@@ -254,7 +254,7 @@ export async function setUnreadCount(count: number, bridge: DesktopBridge | unde
  * late listeners. Not update.required: main's update.gate already carries
  * that state (re-sent on every load, and asked with mvs.updateGate()).
  */
-const NO_GATE = { required: false, version: null, active: false, phase: 'none', endedCall: false };
+const NO_GATE = { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null };
 
 const STATE_EVENTS = new Set(['core.status', 'memberRelay.changed', 'update.ready']);
 

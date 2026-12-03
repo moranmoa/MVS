@@ -124,7 +124,8 @@ contextBridge.exposeInMainWorld('mvs', {
   platform: process.platform,
   /**
    * Required updates (#577): the gate's state { required, version, active,
-   * phase: 'none'|'call'|'gated', callEndsAt } (also the `update.gate` event).
+   * phase: 'none'|'gated', endedCall, downloadPercent: 0|25|50|75|100|null }
+   * (also the `update.gate` event; downloadPercent: the payload download, 0.7.0).
    */
   updateGate: () => ipcRenderer.invoke('update:gate'),
   /**

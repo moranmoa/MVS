@@ -160,6 +160,11 @@ fn call(peer: &Peer, cmd: &str) -> Result<Value, ErrorCode> {
     peer.core.handle_value(cmd, Value::Null).map_err(|e| e.code)
 }
 
+/// `update.ready` for the test release, with its Hebrew notes (no profile).
+fn hebrew_ready(version: &str) -> UpdateInfo {
+    UpdateInfo { version: version.into(), waiting_for_call: false, notes: Some("תיקונים".into()) }
+}
+
 fn ready_events(peer: &Peer) -> Vec<UpdateInfo> {
     peer.events
         .take()
@@ -183,7 +188,21 @@ fn a_newer_signed_version_is_offered_downloaded_and_staged() {
     assert_eq!(call(&i.peer, "applyUpdate"), Err(ErrorCode::NothingStaged));
 
     assert_eq!(call(&i.peer, "downloadUpdate"), Ok(json!({ "version": "1.1.0" })));
-    assert_eq!(ready_events(&i.peer), vec![UpdateInfo { version: "1.1.0".into(), waiting_for_call: false }]);
+    // update.progress in steps while downloading, then update.ready with the
+    // notes in the profile's language (none yet: Hebrew).
+    let events = i.peer.events.take();
+    let progress: Vec<Option<u8>> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::UpdateProgress { version, percent } if version == "1.1.0" => Some(*percent),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress.first(), Some(&Some(0)));
+    assert_eq!(progress.last(), Some(&Some(100)));
+    assert!(progress.iter().all(|p| p.is_some_and(|p| p % 25 == 0)));
+    let ready: Vec<&Event> = events.iter().filter(|e| matches!(e, Event::UpdateReady(_))).collect();
+    assert_eq!(ready, vec![&Event::UpdateReady(hebrew_ready("1.1.0"))]);
     assert_eq!(fs::read(i.dir.join("install/versions/1.1.0").join(APP_EXE)).unwrap(), b"new app");
     assert_eq!(call(&i.peer, "checkForUpdate").unwrap()["status"], "staged");
 
@@ -209,7 +228,7 @@ fn the_background_loop_downloads_once_the_ui_is_up() {
             std::thread::sleep(std::time::Duration::from_millis(20));
             seen = ready_events(&i.peer);
         }
-        assert_eq!(seen, vec![UpdateInfo { version: "1.1.0".into(), waiting_for_call: false }]);
+        assert_eq!(seen, vec![hebrew_ready("1.1.0")]);
         core.stop_updates();
         looping.join().unwrap();
     });
@@ -399,6 +418,21 @@ fn update_error_codes_and_events_match_conformance() {
     for (code, text) in codes {
         assert_eq!(serde_json::to_value(code).unwrap(), json!(text));
     }
+    let ready = Event::UpdateReady(UpdateInfo { version: "1.1.0".into(), waiting_for_call: false, notes: Some("Fixes".into()) });
+    assert_eq!(
+        serde_json::to_value(ready).unwrap(),
+        json!({ "event": "update.ready", "payload": { "version": "1.1.0", "waitingForCall": false, "notes": "Fixes" } })
+    );
+    let progress = Event::UpdateProgress { version: "1.1.0".into(), percent: Some(25) };
+    assert_eq!(
+        serde_json::to_value(progress).unwrap(),
+        json!({ "event": "update.progress", "payload": { "version": "1.1.0", "percent": 25 } })
+    );
+    let stopped = Event::UpdateProgress { version: "1.1.0".into(), percent: None };
+    assert_eq!(
+        serde_json::to_value(stopped).unwrap(),
+        json!({ "event": "update.progress", "payload": { "version": "1.1.0", "percent": null } })
+    );
     let installed = Event::UpdateInstalled { version: "1.1.0".into(), notes: Some("Fixes".into()) };
     assert_eq!(
         serde_json::to_value(installed).unwrap(),

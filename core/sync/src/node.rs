@@ -4203,6 +4203,11 @@ impl Task {
                     self.probed.retain(|(p, _), _| *p != peer_id);
                     self.pull_shared(peer_id, "connect", FIRST_CONTACT_PULLS);
                     // G-53r: a join waiting for a fresh control log asks it too.
+                    // A join that gave up (timed out) no longer counts (SL on #737).
+                    for list in self.fresh_waiters.values_mut() {
+                        list.retain(|w| !w.is_closed());
+                    }
+                    self.fresh_waiters.retain(|_, list| !list.is_empty());
                     let waiting: Vec<String> = self.fresh_waiters.keys().cloned().collect();
                     for log in waiting {
                         self.pull_fresh(peer_id, &log);
@@ -5096,10 +5101,6 @@ impl Task {
                 }
             }
         }
-        // G-53r: a fresh pull answered with records: this peer holds the server.
-        if self.fresh_waiters.contains_key(&key.1) && !response.records.is_empty() {
-            self.fresh_answered.insert(key.clone());
-        }
         // T23: an unbound peer with nothing for a control log isn't asked for
         // it again for a while (each ask carries our binding).
         if response.records.is_empty() && !response.more {
@@ -5169,18 +5170,24 @@ impl Task {
         // In page order: runs of full records in one transaction each,
         // stubs one at a time between them.
         let mut added = Vec::new();
+        let mut verified = false;
         let mut run = Vec::new();
         for entry in entries {
             match entry {
                 Incoming::Full(record) => run.push(record),
                 Incoming::Stub(stub) => {
-                    self.store_run(&log, std::mem::take(&mut run), &mut added);
+                    self.store_run(&log, std::mem::take(&mut run), &mut added, &mut verified);
                     self.store_stub(stub, &mut added);
                 }
                 Incoming::Unknown(unknown) => self.note_unknown(peer, unknown),
             }
         }
-        self.store_run(&log, run, &mut added);
+        self.store_run(&log, run, &mut added, &mut verified);
+        // G-53r: a fresh pull answered with a record that verified (stored now,
+        // or already held): this peer holds the server (SL on #737).
+        if verified && self.fresh_waiters.contains_key(&log) {
+            self.fresh_answered.insert(key.clone());
+        }
         let added_any = !added.is_empty();
         for id in added {
             self.release_pending(id);
@@ -5196,7 +5203,7 @@ impl Task {
     }
 
     /// Stores pulled full records in one transaction.
-    fn store_run(&mut self, log: &str, records: Vec<Record>, added: &mut Vec<RecordId>) {
+    fn store_run(&mut self, log: &str, records: Vec<Record>, added: &mut Vec<RecordId>, verified: &mut bool) {
         if records.is_empty() {
             return;
         }
@@ -5208,11 +5215,15 @@ impl Task {
         for (record, outcome) in records.into_iter().zip(outcomes) {
             match outcome {
                 Append::Added => {
+                    *verified = true;
                     added.push(record.id());
                     self.remember_ack(&record);
                     self.stored(log.to_string(), record, Via::Pull, now);
                 }
-                Append::Known => self.remember_ack(&record),
+                Append::Known => {
+                    *verified = true;
+                    self.remember_ack(&record)
+                }
                 Append::Unauthorized => self.refused.insert(log.to_string(), record.id()),
                 Append::MissingDeps(missing) if self.refused.covers(&missing) => {
                     self.refused.insert(log.to_string(), record.id())

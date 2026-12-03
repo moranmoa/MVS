@@ -5869,7 +5869,10 @@ impl Inner {
                     (_, _, true, _) => "readers changed",
                     _ => "up to date",
                 };
-                tracing::debug!(target: "mvs::keys", reason, readers = members.len(), "re-key check");
+                // Only the reasons that lead to a re-key, not every channel each round.
+                if matches!(reason, "no key yet" | "readers changed") {
+                    tracing::debug!(target: "mvs::keys", reason, readers = members.len(), "re-key check");
+                }
                 if may_rotate && (no_key || (probe.is_ok() && stale)) && members.len() > 1 {
                     joined.push(channel);
                 } else if !may_rotate && no_key {

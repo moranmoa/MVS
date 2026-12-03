@@ -66,6 +66,7 @@ fn names(events: &[Event]) -> Vec<&'static str> {
             Event::UpdateReady(_) => "update.ready",
             Event::UpdateProgress { .. } => "update.progress",
             Event::UpdateRequired(_) => "update.required",
+            Event::UpdateHold { .. } => "update.hold",
             Event::UpdateInstalled { .. } => "update.installed",
             Event::UpdateRolledBack { .. } => "update.rolledBack",
             Event::Notice { .. } => "notice",
@@ -611,8 +612,9 @@ fn dispatcher_errors() {
     assert_eq!(
         info["ok"],
         // `updateRequired` is always present: `null` unless a required
-        // update is pending (the contract #586 reads).
-        serde_json::json!({ "version": "0.1.0-alpha", "updateChannel": "stable", "relayOnly": false, "updateRequired": null })
+        // update is pending (the contract #586 reads); `updateHold` too,
+        // `null` unless the launch gate holds.
+        serde_json::json!({ "version": "0.1.0-alpha", "updateChannel": "stable", "relayOnly": false, "updateRequired": null, "updateHold": null })
     );
     // A bad argument is a bad request, not a change.
     assert_eq!(error(r#"{"cmd":"setRelayOnly","args":{"on":"yes"}}"#), "bad-request");

@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use updater::client::{CheckStatus, Progress, UpdateError, UpdateEvent, Updater, UpdaterConfig};
 use updater::source::{SourceError, UpdateSource};
+use updater::launch::Grace;
 use updater::{Baseline, Freshness, TrustRoot, UpdateDirs, Version};
 
 use crate::types::{CoreError, CoreResult, ErrorCode, UpdateChannel};
@@ -27,6 +28,20 @@ pub const CHECK_JITTER: Duration = Duration::from_secs(5 * 60);
 /// The first check waits for `markHealthy` (the UI is up and hears
 /// `update.ready`), or this long when it never comes.
 pub const FIRST_CHECK_AFTER: Duration = Duration::from_secs(2 * 60);
+/// The launch check's bound (always-required-update.md §2.1): past it, the
+/// check counts as failed (never as up to date) and the grace decides.
+pub const LAUNCH_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What the launch check decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchVerdict {
+    /// Up to date, or the check failed within the grace: sync may start.
+    Go,
+    /// A signed manifest revoked this version (the existing gate, RU1).
+    Required,
+    /// The check failed past the grace, or the clock went back.
+    Unverified,
+}
 
 /// The manifest channel for a UI channel. During the closed alpha the UI's
 /// `stable` is the `alpha` manifest (§0, devops); `beta` gets every
@@ -87,6 +102,9 @@ pub struct Updates {
     downloading: Mutex<()>,
     /// `markHealthy` was handled (the UI is up); `startup_events` sent.
     healthy_seen: Mutex<bool>,
+    /// The last background round's check failed (offline, invalid, clock):
+    /// the next one comes in 15 minutes, not an hour (§2.2).
+    last_round_failed: std::sync::atomic::AtomicBool,
     wake: (Mutex<Wake>, Condvar),
 }
 
@@ -109,6 +127,7 @@ impl Updates {
             current: Mutex::new(None),
             downloading: Mutex::new(()),
             healthy_seen: Mutex::new(false),
+            last_round_failed: std::sync::atomic::AtomicBool::new(false),
             wake: (Mutex::new(Wake::default()), Condvar::new()),
         }
     }
@@ -186,6 +205,38 @@ impl Updates {
         Ok(json!({ "version": v.to_string() }))
     }
 
+    /// The launch check (§2.1, §2.2): a check bounded by `timeout`
+    /// (`LAUNCH_CHECK_TIMEOUT` in the app), then the verdict. A revocation
+    /// gates whatever the grace (SL G3); otherwise the grace decides, so a
+    /// check that verified a manifest just now always says `Go`. A check
+    /// still running at the timeout goes on alone; what it verifies counts
+    /// next time.
+    pub fn launch_check(&self, ui: UpdateChannel, now: u64, timeout: Duration) -> LaunchVerdict {
+        let Ok(up) = self.updater(ui) else { return LaunchVerdict::Unverified };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let checking = up.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(checking.check(now));
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("mvs-core: the launch check failed: {}", e.code()),
+            Err(_) => eprintln!("mvs-core: the launch check timed out"),
+        }
+        if up.required().is_some() {
+            return LaunchVerdict::Required;
+        }
+        match up.launch_grace(now) {
+            Ok(Grace::Within) => LaunchVerdict::Go,
+            Ok(Grace::Past) | Ok(Grace::ClockBehind) | Err(_) => LaunchVerdict::Unverified,
+        }
+    }
+
+    /// True when the last background round's check failed.
+    pub fn last_round_failed(&self) -> bool {
+        self.last_round_failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// `markHealthy` (main only, A2). The first call also carries
     /// `update.rolledBack` when the launcher rolled back, and lets the
     /// first background check run (the UI now hears `update.ready`).
@@ -231,10 +282,14 @@ impl Updates {
         lang: &str,
         progress: &mut dyn FnMut(Progress),
     ) -> Vec<UpdateEvent> {
-        match self.download(ui, now, lang, progress) {
-            Ok(o) => o.events,
-            Err(_) => vec![],
-        }
+        let (events, failed) = match self.download(ui, now, lang, progress) {
+            Ok(o) => (o.events, false),
+            // Up to date: the check itself went through.
+            Err(e) if e.code == ErrorCode::NothingToDownload => (vec![], false),
+            Err(_) => (vec![], true),
+        };
+        self.last_round_failed.store(failed, std::sync::atomic::Ordering::SeqCst);
+        events
     }
 
     /// The next background check is due now (a channel switch, the first

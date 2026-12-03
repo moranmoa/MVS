@@ -133,6 +133,10 @@ pub const MAX_UNKNOWN_KINDS_PER_SERVER: usize = 4;
 /// T17: old secrets kept per server (the newest; a rotation is rare and
 /// each is kept 7 days).
 const MAX_PREVIOUS_SECRETS: usize = 8;
+/// GAP-27: how long a closed server is kept while one of our own records
+/// of it hasn't left this device yet (a close published with no peer
+/// around); then it is purged anyway.
+const CLOSE_FLUSH_MAX: Duration = Duration::from_secs(120);
 /// How a control log's name ends (`log_name`): queued first.
 const CONTROL_SUFFIX: &str = "/control";
 /// Per-peer pull buckets remembered (also after disconnecting).
@@ -409,6 +413,7 @@ enum Command {
     Open { log: String },
     OpenServer { server: ServerId, secret: Box<ServerSecret> },
     PreviousSecrets { server: ServerId, frozen: Vec<(Handle, RecordId)> },
+    CloseServer { server: ServerId },
     OpenChannel { server: ServerId, channel: ChannelId, reply: oneshot::Sender<Result<()>> },
     State { log: String, reply: oneshot::Sender<Result<LogState>> },
     Presence { server: ServerId, reply: oneshot::Sender<PresenceState> },
@@ -909,6 +914,7 @@ impl Node {
             #[cfg(any(test, feature = "test-util"))]
             test_raw: Vec::new(),
             frozen: HashMap::new(),
+            closing: HashMap::new(),
             sealing: Sealing::default(),
             stub_gate: access.stub_gate.clone().unwrap_or_else(|| Arc::new(NoStubs)),
             access,
@@ -1114,6 +1120,20 @@ impl Node {
             .map(|(secret, root)| (secret.handle(Scope::Control), *root))
             .collect();
         self.send(Command::PreviousSecrets { server, frozen })
+    }
+
+    /// GAP-27 (server lifecycle): stops syncing `server` and removes it
+    /// from this device. Its topics are left, nothing of it is pulled,
+    /// served or kept in memory any more (secret, bindings, frozen handles,
+    /// presence, invite publications, parked records), and every record,
+    /// head and remembered member address of it leaves store.db and its WAL
+    /// (see [`Store::purge_server`]). Our own records of it that haven't
+    /// left this device yet are given [`CLOSE_FLUSH_MAX`] to go first; a
+    /// `Leave` the core needs delivered is held by the core's leave outbox,
+    /// which closes the server only once a member has it. Opening the
+    /// server again before then cancels the close.
+    pub fn close_server(&self, server: ServerId) -> Result<()> {
+        self.send(Command::CloseServer { server })
     }
 
     /// Starts syncing a channel of a server opened with [`Node::open_server`].
@@ -1916,6 +1936,9 @@ struct Task {
     /// and the rotation record `R` that replaced it. Served read-only, the
     /// frozen prefix only.
     frozen: HashMap<String, (ServerId, RecordId)>,
+    /// GAP-27: servers closed while one of our own records of them hadn't
+    /// left yet, each with when it is purged anyway.
+    closing: HashMap<ServerId, Instant>,
     sealing: Sealing,
     access: Access,
     /// Our signed bindings, per server.
@@ -2260,6 +2283,7 @@ impl Task {
                 Some((identity, connection, frame)) = self.voice_in_rx.recv() => self.voice_in_frame(identity, connection, frame),
                 Some(done) = self.portmap_rx.recv() => self.on_portmap_done(done),
                 _ = soon.tick() => {
+                    self.closing_tick();
                     if self.quiet {
                         continue;
                     }
@@ -2326,6 +2350,7 @@ impl Task {
                 }
             }
             Command::OpenServer { server, secret } => {
+                self.closing.remove(&server);
                 match self.secrets.get(&server) {
                     None => {
                         self.secrets.insert(server, *secret);
@@ -2336,6 +2361,7 @@ impl Task {
                 self.open_sealed(server, Scope::Control);
             }
             Command::PreviousSecrets { server, frozen } => self.set_frozen(server, frozen),
+            Command::CloseServer { server } => self.close_server(server),
             Command::OpenChannel { server, channel, reply } => {
                 let result = if self.secrets.contains_key(&server) {
                     self.open_sealed(server, Scope::Channel(channel));
@@ -2560,6 +2586,84 @@ impl Task {
         // An old handle that is now the current one again isn't frozen.
         let control = self.secrets[&server].handle(Scope::Control).wire();
         self.frozen.remove(&control);
+    }
+
+    /// GAP-27: closes `server` now, or once our own records of it have left
+    /// (at most [`CLOSE_FLUSH_MAX`] from now). While quiet nothing leaves,
+    /// so there's nothing to wait for.
+    fn close_server(&mut self, server: ServerId) {
+        if !self.quiet && self.unsent_of(server) {
+            self.closing.entry(server).or_insert_with(|| Instant::now() + CLOSE_FLUSH_MAX);
+            debug!("closing a server once our own records of it have left");
+            return;
+        }
+        self.close_now(server);
+    }
+
+    /// Whether one of our own records of `server` hasn't left this device.
+    fn unsent_of(&self, server: ServerId) -> bool {
+        let prefix = format!("{server}/");
+        self.unsent
+            .iter()
+            .any(|id| self.store.log_of_id(id).ok().flatten().is_some_and(|log| log.starts_with(&prefix)))
+    }
+
+    /// Every round: closes what waited long enough, and retries a WAL wipe
+    /// a reader kept busy (GAP-27).
+    fn closing_tick(&mut self) {
+        let now = Instant::now();
+        let ready: Vec<ServerId> = self
+            .closing
+            .iter()
+            .filter(|(server, until)| self.quiet || now >= **until || !self.unsent_of(**server))
+            .map(|(server, _)| *server)
+            .collect();
+        for server in ready {
+            self.close_now(server);
+        }
+        if self.store.wipe_pending() && !self.store.retry_wipe() {
+            debug!("store: the WAL wipe is still busy");
+        }
+    }
+
+    /// GAP-27: `server` goes: its topics are left, every piece of state kept
+    /// for it is dropped, and store.db forgets it. The log names no server.
+    fn close_now(&mut self, server: ServerId) {
+        self.closing.remove(&server);
+        let prefix = format!("{server}/");
+        let mut logs: Vec<String> = self.logs.iter().filter(|log| log.starts_with(&prefix)).cloned().collect();
+        logs.sort();
+        for log in &logs {
+            let wire = self.sealing.wire(log);
+            let _ = self.swarm.behaviour_mut().gossipsub.unsubscribe(&topic(&wire));
+            self.sealing.remove(log);
+            self.logs.remove(log);
+            self.soon.remove(log);
+            self.joins_decided.remove(log);
+        }
+        self.secrets.remove(&server);
+        self.frozen.retain(|_, (s, _)| *s != server);
+        self.bound.retain(|(_, s), _| *s != server);
+        self.own_bindings.remove(&server);
+        self.probed.retain(|(_, s), _| *s != server);
+        self.empty_from.retain(|(_, log), _| !log.starts_with(&prefix));
+        self.decoding.retain(|(_, log)| !log.starts_with(&prefix));
+        self.again.retain(|(_, log)| !log.starts_with(&prefix));
+        for queued in self.queued_pulls.values_mut() {
+            queued.retain(|log| !log.starts_with(&prefix));
+        }
+        self.queued_pulls.retain(|_, queued| !queued.is_empty());
+        self.refused.forget_prefix(&prefix);
+        self.pending.drop_server(server);
+        self.pending_stubs.retain(|_, stub| stub.server() != server);
+        self.acks.retain(|(s, _)| *s != server);
+        self.invites.retain(|_, (s, _)| *s != server);
+        self.presence.forget(&server);
+        self.last_seen.remove(&server);
+        match self.store.purge_server(&server) {
+            Ok(records) => debug!(logs = logs.len(), records, wal_wiped = !self.store.wipe_pending(), "closed a server"),
+            Err(err) => warn!(%err, "purging a closed server failed"),
+        }
     }
 
     /// T17 (S3/S4): the old control handles of `server` served read-only
@@ -4887,6 +4991,12 @@ impl Task {
             }
         }
         let (peer, log) = key.clone();
+        // GAP-27: a page that arrives after its server was closed is dropped,
+        // so nothing of a purged server is stored again.
+        if !self.logs.contains(&log) {
+            self.again.remove(&key);
+            return;
+        }
         // In page order: runs of full records in one transaction each,
         // stubs one at a time between them.
         let mut added = Vec::new();
@@ -7600,6 +7710,16 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sync-gap4-{}-{n}-{name}", std::process::id()));
+        test_node_at(dir, listen, bootstrap, access).await
+    }
+
+    /// A test node whose data folder (store.db, node.key) is `dir`.
+    async fn test_node_at(
+        dir: PathBuf,
+        listen: Option<u16>,
+        bootstrap: Option<u16>,
+        access: Access,
+    ) -> (Node, mpsc::Receiver<NodeEvent>) {
         let _ = std::fs::remove_dir_all(&dir);
         let config = NodeConfig {
             // Nothing listens there: no relay in this test.
@@ -8098,6 +8218,98 @@ mod tests {
         tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
         assert_eq!(counts(&late).await, (0, 0));
         for node in [owner, member, straggler, late] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// GAP-27: a closed server is neither stored nor served. Its records,
+    /// heads and text leave store.db and store.db-wal; a peer that asks
+    /// afterwards gets nothing; a record pushed or pulled later isn't
+    /// stored again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_server_is_neither_stored_nor_served() {
+        use crate::testutil::{genesis, message, post, post_saying, test_key};
+        let secret = ServerSecret::from_bytes([40; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let dir = std::env::temp_dir().join(format!("sync-gap27-{}-closer", std::process::id()));
+        let (closer, _events) = test_node_at(dir.clone(), None, None, access(0)).await;
+        let port = port_of(&closer).await;
+        closer.open_server(server(), secret.clone()).unwrap();
+        closer.open_channel(server(), channel()).await.unwrap();
+        let marker = b"GAP27-MARKER-a-closed-servers-text";
+        let g = genesis();
+        let said = post_saying(1, &[g.id()], marker);
+        for record in [g.clone(), said.clone(), message(0, &[], 0)] {
+            closer.append(record).await.unwrap();
+        }
+        let peer = |name: &'static str, n: u8| {
+            let secret = secret.clone();
+            async move {
+                let node = test_node(name, None, Some(port), access(n)).await;
+                node.open_server(server(), secret).unwrap();
+                node.open_channel(server(), channel()).await.unwrap();
+                node
+            }
+        };
+        // A member takes everything (so nothing of ours is unsent), then goes.
+        let member = peer("gap27-member", 1).await;
+        eventually(&member, (2, 1), 30).await;
+        member.shutdown().await.unwrap();
+
+        let on_disk = |file: &str| {
+            let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
+            bytes.windows(marker.len()).any(|w| w == marker)
+        };
+        assert!(on_disk("store.db") || on_disk("store.db-wal"), "the marker was written");
+
+        closer.close_server(server()).unwrap();
+        eventually(&closer, (0, 0), 10).await;
+        let control = log_name(server(), Scope::Control);
+        assert!(closer.heads(&control).await.unwrap().is_empty());
+        // The text is gone from the db and the WAL (no reader holds it here;
+        // a busy wipe is retried every round: the store's own test).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while on_disk("store.db") || on_disk("store.db-wal") {
+            assert!(Instant::now() < deadline, "the marker is still in store.db or its WAL");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // Nobody gets it from us now, and a record of it isn't kept again.
+        let late = peer("gap27-late", 2).await;
+        assert!(closer.append(post(2, &[said.id()])).await.is_err(), "the log isn't open");
+        tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
+        assert_eq!(counts(&late).await, (0, 0), "a closed server is not served");
+        assert_eq!(counts(&closer).await, (0, 0));
+        for node in [closer, late] {
+            node.shutdown().await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GAP-27 (TL #261): a close waits for our own records of the server
+    /// that haven't left yet (a close published with no peer around); once
+    /// a peer took them, the server is purged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_waits_for_our_unsent_records_to_leave() {
+        use crate::testutil::{genesis, test_key};
+        let secret = ServerSecret::from_bytes([41; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let closer = test_node("gap27-alone", None, None, access(0)).await;
+        let port = port_of(&closer).await;
+        closer.open_server(server(), secret.clone()).unwrap();
+        // Nobody is around: the genesis is published to no one.
+        closer.append(genesis()).await.unwrap();
+        closer.close_server(server()).unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(counts(&closer).await, (1, 0), "held while it hasn't left");
+
+        let member = test_node("gap27-taker", None, Some(port), access(1)).await;
+        member.open_server(server(), secret.clone()).unwrap();
+        eventually(&member, (1, 0), 30).await;
+        eventually(&closer, (0, 0), 10).await;
+        for node in [closer, member] {
             node.shutdown().await.unwrap();
         }
     }

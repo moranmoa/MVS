@@ -3074,6 +3074,62 @@ impl Network for ClosingNet {
     }
 }
 
+/// GAP-27: every way out of a server ends in the network's `close_server`
+/// (the store.db purge): my leave (once delivered), the owner's close (for
+/// the owner, and for a member who reads it), and an age removal.
+#[test]
+fn a_leave_a_close_and_an_age_removal_each_close_the_server_in_sync() {
+    let world = World::new();
+    let closing = |name: &str, birth_date: &str| {
+        let net = Arc::new(ClosingNet { world: world.network.clone(), closed: Default::default() });
+        let peer = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
+        let input = NewIdentityInput { birth_date: birth_date.into(), ..adult() };
+        let created = peer.core.create_identity(input).unwrap();
+        assert!(answer(&peer, &created.words, &[]).1.unwrap().ok);
+        let profile = ProfileInput { display_name: name.into(), bio: None, avatar_data_url: None, avatar_small: None, color: None };
+        peer.core.update_profile(profile).unwrap();
+        (peer, net)
+    };
+    let id_of = |s: &ServerSummary| ServerId::from_bytes(hex::decode(&s.id).unwrap().try_into().unwrap());
+    let (owner, owner_net) = closing("Owner", "1990-05-01");
+
+    // A leave.
+    let left = owner.core.create_server("Left", AgeRestriction::None).unwrap();
+    let (leaver, leaver_net) = closing("Leaver", "1990-05-01");
+    leaver.core.join_server(&left.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    leaver.core.sync_now().unwrap();
+    assert!(leaver_net.closed.lock().unwrap().is_empty());
+    leaver.core.leave_server(&left.id).unwrap();
+    assert_eq!(*leaver_net.closed.lock().unwrap(), [id_of(&left)], "a leave closes it");
+
+    // The owner's close, and a member reading it.
+    let closed = owner.core.create_server("Closed", AgeRestriction::None).unwrap();
+    let (member, member_net) = closing("Member", "1990-05-01");
+    member.core.join_server(&closed.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    member.core.sync_now().unwrap();
+    assert!(owner_net.closed.lock().unwrap().is_empty());
+    owner.core.close_server(&closed.id).unwrap();
+    assert_eq!(*owner_net.closed.lock().unwrap(), [id_of(&closed)], "the owner's close closes it");
+    member.core.sync_now().unwrap();
+    assert_eq!(*member_net.closed.lock().unwrap(), [id_of(&closed)], "reading the close closes it");
+
+    // An age removal: a minor in a server raised to 18+.
+    let adults = owner.core.create_server("Adults", AgeRestriction::None).unwrap();
+    let (minor, minor_net) = closing("Minor", "2009-06-01");
+    minor.core.join_server(&adults.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    minor.core.sync_now().unwrap();
+    owner.core.set_age_restriction(&adults.id, AgeRestriction::Eighteen).unwrap();
+    minor.core.sync_now().unwrap();
+    assert!(minor.core.list_servers().unwrap().is_empty());
+    // It leaves: the sync subscription stays until the leave outbox has
+    // delivered the Leave (next round), then closes.
+    minor.core.sync_now().unwrap();
+    assert_eq!(*minor_net.closed.lock().unwrap(), [id_of(&adults)], "an age removal closes it");
+}
+
 /// Tech lead (#263): a forged answer that fails the join closes the server
 /// it made us open, so nothing stays subscribed for it.
 #[test]

@@ -34,6 +34,20 @@ pub fn genesis() -> Record {
     sign(Scope::Control, 0, &[], &[], Kind::Genesis, [&NONCE[..], b"test server"].concat(), 0)
 }
 
+/// The genesis of test key `key`'s own server, named `name`.
+pub fn genesis_of(key: u8, name: &[u8]) -> Record {
+    let server = ServerId::derive(&public(&test_key(key)), &NONCE);
+    let body = [&NONCE[..], name].concat();
+    Draft { server, scope: Scope::Control, seq: 0, deps: vec![], auth_deps: vec![], ts: 0, kind: Kind::Genesis, body }
+        .sign(&test_key(key))
+        .expect("test record is valid")
+}
+
+/// A control-log post by the owner whose body is `body`.
+pub fn post_saying(seq: u64, deps: &[RecordId], body: &[u8]) -> Record {
+    sign(Scope::Control, seq, deps, &[], Kind::Post, body.to_vec(), 0)
+}
+
 /// A control-log post by the owner.
 pub fn post(seq: u64, deps: &[RecordId]) -> Record {
     sign(Scope::Control, seq, deps, &[], Kind::Post, seq.to_le_bytes().to_vec(), 0)

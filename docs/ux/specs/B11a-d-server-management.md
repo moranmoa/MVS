@@ -230,7 +230,7 @@
 | `server.removed.section` | `חשבונות שהורחקו` | `Removed accounts` |
 | `server.removed.undo` | `ביטול ההרחקה` | `Undo removal` |
 | `server.removed.undoFor` | `ביטול ההרחקה של ⁨{name}⁩` | `Undo removal of ⁨{name}⁩` |
-| `kick.undo.reinvite` | `כדי שיחזרו לשרת, צריך לשלוח להם לינק הזמנה עדכני.` | `To bring them back, send them a current invite link.` |
+| `kick.undo.reinvite` | `ההרחקה בוטלה. כדי שיחזרו לשרת, צריך לשלוח להם לינק הזמנה עדכני.` | `Removal undone. To bring them back, send them a current invite link.` |
 | `server.removed.showAll` | `הצגת כל ה-{count}` | `Show all {count}` |
 | `join.removed` | `החשבון הזה הורחק מהשרת, ולכן אי אפשר להצטרף. אפשר לפנות לבעלים.` | `This account was removed from the server, so it can't join. You can contact the owner.` |
 | `join.closed` | `הבעלים סגרו את השרת הזה, ולכן אי אפשר להצטרף אליו.` | `The owner closed this server, so it can't be joined.` |

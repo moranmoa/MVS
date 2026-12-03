@@ -402,6 +402,7 @@ enum Command {
     OpenServer { server: ServerId, secret: Box<ServerSecret> },
     PreviousSecrets { server: ServerId, frozen: Vec<(Handle, RecordId)> },
     CloseServer { server: ServerId },
+    RetainServers { identity: [u8; 32], keep: BTreeSet<ServerId> },
     OpenChannel { server: ServerId, channel: ChannelId, reply: oneshot::Sender<Result<()>> },
     State { log: String, reply: oneshot::Sender<Result<LogState>> },
     Presence { server: ServerId, reply: oneshot::Sender<PresenceState> },
@@ -1114,6 +1115,19 @@ impl Node {
     /// server again before then cancels the close.
     pub fn close_server(&self, server: ServerId) -> Result<()> {
         self.send(Command::CloseServer { server })
+    }
+
+    /// GAP-27 (part 2), the startup reconcile: every server store.db holds
+    /// that isn't in `keep` and isn't open here is closed and purged (see
+    /// [`Node::close_server`]): a server left, closed or removed while the
+    /// app was down or mid-close. `identity`: a tag of the identity the
+    /// core loaded `keep` for. store.db keeps the first one it is given;
+    /// a reconcile with another identity's tag does nothing, and the very
+    /// first one only tags the store (it deletes nothing). The core calls
+    /// this once its identity is open and its server list loaded, never
+    /// while locked or restoring. Only a count is logged.
+    pub fn retain_servers(&self, identity: [u8; 32], keep: BTreeSet<ServerId>) -> Result<()> {
+        self.send(Command::RetainServers { identity, keep })
     }
 
     /// Starts syncing a channel of a server opened with [`Node::open_server`].
@@ -2301,6 +2315,7 @@ impl Task {
             }
             Command::PreviousSecrets { server, frozen } => self.set_frozen(server, frozen),
             Command::CloseServer { server } => self.close_server(server),
+            Command::RetainServers { identity, keep } => self.retain_servers(identity, keep),
             Command::OpenChannel { server, channel, reply } => {
                 let result = if self.secrets.contains_key(&server) {
                     self.open_sealed(server, Scope::Channel(channel));
@@ -2550,11 +2565,58 @@ impl Task {
         }
     }
 
+    /// GAP-27 (part 2): see [`Node::retain_servers`].
+    fn retain_servers(&mut self, identity: [u8; 32], keep: BTreeSet<ServerId>) {
+        match self.store.identity_tag() {
+            Ok(Some(tag)) if tag == identity => {}
+            Ok(Some(_)) => {
+                warn!("reconcile: store.db belongs to another identity; nothing purged");
+                return;
+            }
+            Ok(None) => {
+                if let Err(err) = self.store.set_identity_tag(&identity) {
+                    warn!(%err, "reconcile: tagging store.db failed");
+                }
+                debug!("reconcile: store.db tagged; nothing purged this time");
+                return;
+            }
+            Err(err) => {
+                warn!(%err, "reconcile: reading store.db's tag failed; nothing purged");
+                return;
+            }
+        }
+        let held = match self.store.servers() {
+            Ok(held) => held,
+            Err(err) => {
+                warn!(%err, "reconcile: listing store.db failed; nothing purged");
+                return;
+            }
+        };
+        // Open here (a join in progress, a server opened since) is in use.
+        let gone: Vec<ServerId> =
+            held.into_iter().filter(|s| !keep.contains(s) && !self.secrets.contains_key(s)).collect();
+        for server in &gone {
+            self.close_now(*server);
+        }
+        info!(servers = gone.len(), "reconcile: purged servers this device no longer has");
+    }
+
     /// GAP-27: `server` goes: its topics are left, every piece of state kept
     /// for it is dropped, and store.db forgets it. The log names no server.
     fn close_now(&mut self, server: ServerId) {
         self.closing.remove(&server);
         let prefix = format!("{server}/");
+        // Our own records of it that never left won't now (TL on #719).
+        let unsent: Vec<RecordId> = self
+            .unsent
+            .iter()
+            .filter(|id| self.store.log_of_id(id).ok().flatten().is_some_and(|log| log.starts_with(&prefix)))
+            .copied()
+            .collect();
+        for id in &unsent {
+            self.unsent.remove(id);
+            self.own.remove(id);
+        }
         let mut logs: Vec<String> = self.logs.iter().filter(|log| log.starts_with(&prefix)).cloned().collect();
         logs.sort();
         for log in &logs {
@@ -7564,17 +7626,18 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sync-gap4-{}-{n}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         test_node_at(dir, listen, bootstrap, access).await
     }
 
-    /// A test node whose data folder (store.db, node.key) is `dir`.
+    /// A test node whose data folder (store.db, node.key) is `dir`, kept
+    /// as it is (a restart).
     async fn test_node_at(
         dir: PathBuf,
         listen: Option<u16>,
         bootstrap: Option<u16>,
         access: Access,
     ) -> (Node, mpsc::Receiver<NodeEvent>) {
-        let _ = std::fs::remove_dir_all(&dir);
         let config = NodeConfig {
             // Nothing listens there: no relay in this test.
             relay: format!("/ip4/127.0.0.1/tcp/9/p2p/{}", PeerId::random()).parse().unwrap(),
@@ -8017,6 +8080,7 @@ mod tests {
         let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
         let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
         let dir = std::env::temp_dir().join(format!("sync-gap27-{}-closer", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let (closer, _events) = test_node_at(dir.clone(), None, None, access(0)).await;
         let port = port_of(&closer).await;
         closer.open_server(server(), secret.clone()).unwrap();
@@ -8096,6 +8160,56 @@ mod tests {
         for node in [closer, member] {
             node.shutdown().await.unwrap();
         }
+    }
+
+    /// GAP-27 part 2 (TL guard rails, SL 6/7, TL on #719): the startup
+    /// reconcile. A close that died inside its flush window (the app quit)
+    /// is purged at the next start. A keep set from another identity purges
+    /// nothing; the first reconcile only tags store.db. A server the core
+    /// keeps stays, and so does one open here that the keep set misses (a
+    /// join in progress).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_startup_reconcile_purges_only_what_the_core_no_longer_keeps() {
+        use crate::testutil::{genesis, genesis_of, test_key};
+        let (mine, theirs) = ([1u8; 32], [2u8; 32]);
+        let access = || Access { binder: Some(Arc::new(test_key(0))), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let dir = std::env::temp_dir().join(format!("sync-gap27-{}-reconcile", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = genesis_of(5, b"kept");
+        let other_control = log_name(other.server(), Scope::Control);
+        let other_secret = ServerSecret::from_bytes([43; 32]);
+
+        // First start: the reconcile tags store.db and deletes nothing.
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.open_server(server(), ServerSecret::from_bytes([42; 32])).unwrap();
+        node.append(genesis()).await.unwrap();
+        node.open_server(other.server(), other_secret.clone()).unwrap();
+        node.append(other.clone()).await.unwrap();
+        node.retain_servers(mine, BTreeSet::new()).unwrap();
+        // Nobody took the genesis: the close waits, and the app quits.
+        node.close_server(server()).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(counts(&node).await, (1, 0), "tagged only, and still in the flush window");
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1);
+        node.shutdown().await.unwrap();
+
+        // Next start. Another identity's keep set: nothing goes.
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.retain_servers(theirs, BTreeSet::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(counts(&node).await, (1, 0), "another identity's reconcile purged");
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1);
+        // Mine, keeping the other server: the half-closed one goes.
+        node.retain_servers(mine, BTreeSet::from([other.server()])).unwrap();
+        eventually(&node, (0, 0), 10).await;
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1, "a kept server stays");
+        // Open here though the keep set misses it (a join in progress): stays.
+        node.open_server(other.server(), other_secret).unwrap();
+        node.retain_servers(mine, BTreeSet::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1, "an open server was purged");
+        node.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

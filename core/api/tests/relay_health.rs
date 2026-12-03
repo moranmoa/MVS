@@ -194,6 +194,22 @@ fn a_closed_server_drops_its_chip_at_once() {
     assert!(changes(&owner, &server).is_empty(), "once");
 }
 
+/// GAP-27 (TL on #719): a closed server leaves sync's relay presence scope
+/// at once, not at the next 10-minute tick.
+#[test]
+fn a_closed_server_leaves_the_presence_scope_at_once() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    // No other member: the close needs nobody to have updated, and I am
+    // still staff, so the server is in the scope (with nobody to watch).
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    owner.core.sync_now().unwrap();
+    assert!(world.network.relay_scope().contains_key(&sid(&server)));
+    owner.core.close_server(&server.id).unwrap();
+    assert!(!world.network.relay_scope().contains_key(&sid(&server)), "still in the scope after the close");
+}
+
 /// SL condition 3 (dev-sync's #684): signing out clears sync's presence
 /// log, memory included.
 #[test]

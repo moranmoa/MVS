@@ -542,6 +542,12 @@ impl Db {
         self.set(&closed_key(server), &at.to_le_bytes())
     }
 
+    /// GAP-27: whether `server`'s sync secret row exists, whether or not it
+    /// decrypts (the reconcile keeps a row it can't open).
+    pub fn has_server_secret(&self, server: ServerId) -> Result<bool, CoreError> {
+        Ok(self.get(&secret_key(server))?.is_some())
+    }
+
     /// When `server`'s close was received, if it was.
     pub fn closed_at(&self, server: ServerId) -> Result<Option<u64>, CoreError> {
         Ok(self
@@ -678,6 +684,19 @@ impl Db {
 mod tests {
     use super::*;
     use authority::Action;
+
+    /// GAP-27 (SL 6): the reconcile keeps a server whose sync secret row
+    /// exists even when it won't decrypt: never judged by what decrypts.
+    #[test]
+    fn a_secret_row_that_wont_decrypt_still_counts_as_held() {
+        let db = Db::open(None).unwrap();
+        let server = ServerId::from_bytes([3; 32]);
+        assert!(!db.has_server_secret(server).unwrap());
+        db.save_server_secret(&[1; 32], server, &[9; 32]).unwrap();
+        db.set(&secret_key(server), &[0u8; 40]).unwrap();
+        assert!(db.load_server_secret(&[1; 32], server).is_err(), "it doesn't decrypt");
+        assert!(db.has_server_secret(server).unwrap(), "but it is held");
+    }
     use records::SigningKey;
 
     /// T17 (Tech Lead on #609): every replaced secret within its keep

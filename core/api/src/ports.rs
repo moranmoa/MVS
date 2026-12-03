@@ -252,6 +252,14 @@ pub trait Network: Send + Sync {
         let _ = server;
     }
 
+    /// GAP-27 (part 2), the startup reconcile: sync purges every server it
+    /// holds that isn't in `keep` and isn't open (`Node::retain_servers`).
+    /// `identity`: [`store_identity_tag`] of the identity `keep` was
+    /// loaded for; sync refuses another identity's.
+    fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+        let _ = (identity, keep);
+    }
+
     /// GAP-6r: the user's relay-only setting, at start and on each change.
     /// On: no direct listener, no direct dials, peers through relay circuits
     /// only.
@@ -422,6 +430,12 @@ type HeldBackups = HashMap<[u8; 32], Vec<u8>>;
 
 /// All cores sharing one instance see each other's records instantly, and
 /// every served invite publication (as if each core were a reachable peer).
+/// GAP-27: what store.db is tagged with for an identity (never the key
+/// itself), so sync's reconcile never runs across identities.
+pub fn store_identity_tag(identity: &PublicKey) -> [u8; 32] {
+    blake3::derive_key("mvs/sync/store-identity/v1", identity.as_bytes())
+}
+
 #[derive(Default)]
 pub struct LoopbackNetwork {
     records: Mutex<HashMap<ServerId, Vec<Record>>>,
@@ -446,11 +460,18 @@ pub struct LoopbackNetwork {
     previous: Mutex<HashMap<ServerId, Vec<[u8; 32]>>>,
     /// Latency: how many times a core asked for a sync round now (tests).
     wakes: std::sync::atomic::AtomicU64,
+    /// GAP-27: every `retain_servers` call, in order (tests).
+    retained: Mutex<Vec<([u8; 32], BTreeSet<ServerId>)>>,
 }
 
 impl LoopbackNetwork {
     pub fn new() -> LoopbackNetwork {
         LoopbackNetwork::default()
+    }
+
+    /// Tests: every `retain_servers` call so far.
+    pub fn retained(&self) -> Vec<([u8; 32], BTreeSet<ServerId>)> {
+        self.retained.lock().expect("not poisoned").clone()
     }
 
     /// Tests: how many times `wake` was called.
@@ -504,6 +525,10 @@ impl LoopbackNetwork {
 }
 
 impl Network for LoopbackNetwork {
+    fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+        self.retained.lock().expect("not poisoned").push((*identity, keep.clone()));
+    }
+
     fn wake(&self) {
         self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }

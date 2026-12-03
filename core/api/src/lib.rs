@@ -51,7 +51,7 @@ pub use ports::{
     CipherError, CipherOutcome, Clock, CollectingSink, EventSink, FixedClock, GroupCipher,
     LoopbackNetwork, Network, Opened, OpenedSecret, PendingGroupKeys, PreviousSecret, Ports, Reach, RelayPresence,
     RelayStat, ServerPresence, SharedSecrets,
-    SystemClock,
+    SystemClock, store_identity_tag,
 };
 pub use rekey::{JOIN_REKEY_BURST, JOIN_REKEY_REFILL_MS};
 pub use service::{finish_sign_out, sign_out_pending, stored_relay_only};

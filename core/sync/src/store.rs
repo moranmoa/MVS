@@ -203,6 +203,18 @@ impl<'a> ControlLog<'a> {
     }
 }
 
+/// 64 lowercase or uppercase hex characters as 32 bytes.
+fn hex32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 fn id_of(bytes: [u8; 32]) -> RecordId {
     RecordId::from_bytes(bytes)
 }
@@ -265,6 +277,12 @@ impl Store {
                  seen     INTEGER NOT NULL,
                  PRIMARY KEY (server, peer)
              );
+             -- GAP-27: whose store this is (a tag of the identity, never
+             -- the key itself), so a reconcile never runs across identities.
+             CREATE TABLE IF NOT EXISTS meta (
+                 key   TEXT PRIMARY KEY,
+                 value BLOB NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS notices (
                  tag      BLOB NOT NULL,
                  hash     BLOB NOT NULL,
@@ -305,6 +323,39 @@ impl Store {
         tx.commit()?;
         self.wipe_wal();
         Ok(removed)
+    }
+
+    /// GAP-27: the identity tag this store was first reconciled for.
+    pub fn identity_tag(&self) -> rusqlite::Result<Option<[u8; 32]>> {
+        let value: Option<Vec<u8>> =
+            self.conn.query_row("SELECT value FROM meta WHERE key = 'identity'", [], |r| r.get(0)).optional()?;
+        Ok(value.and_then(|v| v.try_into().ok()))
+    }
+
+    /// GAP-27: tags this store with its identity (only when it has none).
+    pub fn set_identity_tag(&mut self, tag: &[u8; 32]) -> rusqlite::Result<()> {
+        self.conn
+            .execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('identity', ?1)", [tag.as_slice()])
+            .map(drop)
+    }
+
+    /// GAP-27: every server this store holds anything of (records or
+    /// remembered member addresses).
+    pub fn servers(&self) -> rusqlite::Result<std::collections::BTreeSet<ServerId>> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stmt = self.conn.prepare("SELECT DISTINCT substr(log, 1, 64) FROM records WHERE substr(log, 65, 1) = '/'")?;
+        for hex in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            if let Some(id) = hex32(&hex?) {
+                out.insert(ServerId::from_bytes(id));
+            }
+        }
+        let mut stmt = self.conn.prepare("SELECT DISTINCT server FROM peer_addrs")?;
+        for bytes in stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+            if let Ok(id) = <[u8; 32]>::try_from(bytes?) {
+                out.insert(ServerId::from_bytes(id));
+            }
+        }
+        Ok(out)
     }
 
     /// Truncates the WAL, so removed data leaves it now. Never waits: a

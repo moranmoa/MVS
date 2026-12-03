@@ -4439,6 +4439,37 @@ impl Inner {
     /// `relayHealth.changed` to staff. Between ticks, only a visibility
     /// change sends anything: the last snapshot (or `null`), never fresher
     /// data. The first round after start takes the first snapshot.
+    /// Relay health (SL on #667): the members of each open server where I'm
+    /// staff, but me and the kicked.
+    fn relay_scope(&mut self, me: PublicKey) -> CoreResult<BTreeMap<ServerId, BTreeSet<PublicKey>>> {
+        let mut scope: BTreeMap<ServerId, BTreeSet<PublicKey>> = BTreeMap::new();
+        for server in self.db.servers()? {
+            if self.db.closed_at(server)?.is_some() {
+                continue;
+            }
+            self.load(server)?;
+            let view = self.view(server)?;
+            if view.state.role(me) >= authority::Role::Admin {
+                let members = view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)).copied().collect();
+                scope.insert(server, members);
+            }
+        }
+        Ok(scope)
+    }
+
+    /// GAP-27 (TL on #719): a server left, closed or purged leaves sync's
+    /// relay presence scope at once, not at the next 10-minute tick. Only
+    /// once the scope was set this run ("never set" isn't "empty", #684).
+    fn refresh_relay_scope(&mut self, ports: &Ports) {
+        let Some(me) = self.me.as_ref().map(Me::key) else { return };
+        if self.relay_tick.is_none() {
+            return;
+        }
+        if let Ok(scope) = self.relay_scope(me) {
+            ports.network.set_relay_presence_scope(&scope);
+        }
+    }
+
     fn relay_health_round(&mut self, ports: &Ports, events: &mut Events) -> CoreResult<()> {
         let Some(me) = self.me.as_ref().map(Me::key) else { return Ok(()) };
         let tick = crate::relay_health::tick_of(ports.clock.now_ms());
@@ -4448,18 +4479,7 @@ impl Inner {
         // read, in the same tick (TL on #684): sync answers nothing until its
         // scope is first set, so the first tick after a start isn't blank.
         let presence = if due {
-            let mut scope: BTreeMap<ServerId, BTreeSet<PublicKey>> = BTreeMap::new();
-            for server in self.db.servers()? {
-                if self.db.closed_at(server)?.is_some() {
-                    continue;
-                }
-                self.load(server)?;
-                let view = self.view(server)?;
-                if view.state.role(me) >= authority::Role::Admin {
-                    let members = view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)).copied().collect();
-                    scope.insert(server, members);
-                }
-            }
+            let scope = self.relay_scope(me)?;
             ports.network.set_relay_presence_scope(&scope);
             ports.network.relay_presence()
         } else {
@@ -4967,6 +4987,33 @@ impl Inner {
             self.load(server)?;
             self.open_sync(ports, server)?;
         }
+        self.reconcile_sync(ports)
+    }
+
+    /// GAP-27 (part 2): sync's store.db keeps only the servers this device
+    /// still syncs. Runs only here: the identity is open and the server
+    /// list loaded (any error above returns before it), so never while
+    /// locked, on a fresh profile, or after a failed read; and never while
+    /// a restore is still bringing servers back (an account replaced by
+    /// restore or a device link is wiped whole, never reconciled). `keep`:
+    /// my servers whose sync secret row exists (one that won't decrypt is
+    /// kept: never judged by what decrypts), and every server whose `Leave`
+    /// is still in the outbox. A closed server's row is gone, so it goes.
+    /// A join in progress is open in sync, which never purges what's open.
+    /// Sync refuses a keep set from another identity.
+    fn reconcile_sync(&self, ports: &Ports) -> CoreResult<()> {
+        if self.db.get(KV_BACKUP_PENDING)?.is_some() {
+            return Ok(());
+        }
+        let me = self.me.as_ref().ok_or(ErrorCode::NotFound)?.key();
+        let mut keep = BTreeSet::new();
+        for server in self.db.servers()? {
+            if self.db.has_server_secret(server)? {
+                keep.insert(server);
+            }
+        }
+        keep.extend(self.db.leaves()?.into_iter().map(|(server, _)| server));
+        ports.network.retain_servers(&crate::ports::store_identity_tag(&me), &keep);
         Ok(())
     }
 
@@ -6460,6 +6507,7 @@ impl Inner {
         self.join_key_wait.retain(|(s, _), _| *s != server);
         self.logs.remove(&server);
         self.announced.remove(&server);
+        self.refresh_relay_scope(ports);
         events.push(Event::ServerRemoved {
             server_id: model::hex_id(server.as_bytes()),
             reason: Some(reason),
@@ -6482,6 +6530,7 @@ impl Inner {
     ) -> CoreResult<()> {
         self.stop_using(ports, server, true, events);
         self.db.mark_closed(server, ports.clock.now_ms())?;
+        self.refresh_relay_scope(ports);
         events.push(Event::ServerClosed { server_id: model::hex_id(server.as_bytes()) });
         Ok(())
     }

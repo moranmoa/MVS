@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 
 use crate::access::{KeyBinder, MemberReadGate, MemberStubGate, NoticeKey};
 use crate::gate::MemberGate;
-use crate::ports::{DeviceLinkAddr, DeviceLinkError, DeviceLinkInbound, Network, Reach};
+use crate::ports::{DeviceLinkAddr, DeviceLinkError, DeviceLinkInbound, Network, PreviousSecret, Reach};
 use crate::types::SendState;
 use crate::voice::VoiceNet;
 use crate::Core;
@@ -114,12 +114,17 @@ fn advance(states: &SendStates, id: RecordId, to: SendState) -> bool {
     true
 }
 
+/// An opened server: its secret's tag ([`secret_tag`]) and its open channels.
+type OpenedServer = ([u8; 32], BTreeSet<ChannelId>);
+
 pub struct SyncNetwork {
     runtime: Runtime,
     node: Node,
     store: PathBuf,
-    /// Servers opened members-only (GAP-4), with the channels opened.
-    opened: Mutex<HashMap<ServerId, BTreeSet<ChannelId>>>,
+    /// Servers opened members-only (GAP-4), with a tag of the secret they
+    /// were opened with (T17: a new one moves the server) and the channels
+    /// opened.
+    opened: Mutex<HashMap<ServerId, OpenedServer>>,
     /// Servers fetched at least once (the first fetch waits for the pull).
     fetched: Mutex<HashSet<ServerId>>,
     binder: Arc<KeyBinder>,
@@ -618,7 +623,7 @@ impl Network for SyncNetwork {
             records = self.read(&log);
         }
         // And every channel opened for it.
-        let channels = self.opened.lock().expect("not poisoned").get(&server).cloned();
+        let channels = self.opened.lock().expect("not poisoned").get(&server).map(|(_, c)| c.clone());
         for channel in channels.unwrap_or_default() {
             records.extend(self.read(&log_name(server, Scope::Channel(channel))));
         }
@@ -753,16 +758,17 @@ impl Network for SyncNetwork {
 
     fn open_server(&self, server: ServerId, secret: &[u8; 32], channels: &BTreeSet<ChannelId>) {
         let mut opened = self.opened.lock().expect("not poisoned");
-        let have = match opened.get_mut(&server) {
-            Some(have) => have,
-            None => {
-                if let Err(e) = self.node.open_server(server, ServerSecret::from_bytes(*secret)) {
-                    eprintln!("mvs-core: sync can't open a server: {e}");
-                    return;
-                }
-                opened.entry(server).or_default()
+        let tag = secret_tag(secret);
+        // New, or (T17, S5) a new secret: the node opens or moves the server
+        // (its open channels move with it).
+        if opened.get(&server).is_none_or(|(had, _)| *had != tag) {
+            if let Err(e) = self.node.open_server(server, ServerSecret::from_bytes(*secret)) {
+                eprintln!("mvs-core: sync can't open a server: {e}");
+                return;
             }
-        };
+            opened.entry(server).or_default().0 = tag;
+        }
+        let Some((_, have)) = opened.get_mut(&server) else { return };
         for channel in channels {
             if have.contains(channel) {
                 continue;
@@ -786,6 +792,21 @@ impl Network for SyncNetwork {
     fn close_server(&self, server: ServerId) {
         self.opened.lock().expect("not poisoned").remove(&server);
     }
+
+    /// T17 (S3/S4): the node serves each old secret's frozen prefix
+    /// read-only (`Node::set_previous_secrets`); it keeps only their control
+    /// handles. Expired ones were already left out by the core.
+    fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
+        let previous = previous.iter().map(|p| (ServerSecret::from_bytes(*p.secret), p.replaced_by)).collect();
+        if let Err(e) = self.node.set_previous_secrets(server, previous) {
+            eprintln!("mvs-core: sync can't keep a rotated secret: {e}");
+        }
+    }
+}
+
+/// A tag of a server secret, to notice a new one without keeping a copy.
+fn secret_tag(secret: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("mvs/syncnet/secret-tag/v1", secret)
 }
 
 #[cfg(test)]

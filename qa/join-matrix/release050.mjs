@@ -225,8 +225,10 @@ try {
     log(`invite after the kick and undo: ${link1 === s.inviteLink ? 'unchanged' : 're-issued'}`);
     put('undone', { link: link1, old: s.inviteLink });
     const t4 = Date.now();
-    const back = await until(async () => (await call('listMembers', { serverId: s.id })).some((x) => x.id === bId) || null, 180_000);
-    result(!!back, 'G-53r.1 after the undo the member rejoins with the current invite', back ? secs(t4) : 'not within 180 s');
+    // 300 s (TL nit on #739): in the default order B first spends up to 120 s
+    // on the old link, so this wait covers that plus the rejoin itself.
+    const back = await until(async () => (await call('listMembers', { serverId: s.id })).some((x) => x.id === bId) || null, 300_000);
+    result(!!back, 'G-53r.1 after the undo the member rejoins with the current invite', back ? secs(t4) : 'not within 300 s');
     // G-53r.3: a kept kick (no undo) still ends the rejoin with "removed".
     await take('rejoin-checked', 300_000);
     await call('kickMember', { serverId: s.id, userId: bId });
@@ -351,10 +353,14 @@ try {
     };
     const { link: again, old } = await take('undone', 120_000);
     // G-53r.2: the pre-kick link after the rotation: "invalid", never "removed".
-    const oldLink = async () => {
+    // alreadyBack: B rejoined first (G53_CURRENT_FIRST), so any link to this
+    // server answers "joined" (the core checks "already mine" first). Then the
+    // point is only that it never says "removed".
+    const oldLink = async (alreadyBack = false) => {
       if (old && old !== again) {
         const r2 = await joinOutcome(old);
-        result(r2.phase === 'invalid', 'G-53r.2 the old invite after the rotation says "invalid", never "removed"', `${r2.phase} in ${r2.in}`);
+        const ok = alreadyBack ? ['invalid', 'joined'].includes(r2.phase) : r2.phase === 'invalid';
+        result(ok, `G-53r.2 the old invite after the rotation says "invalid"${alreadyBack ? ' (or "joined": I am back already)' : ''}, never "removed"`, `${r2.phase} in ${r2.in}`);
       } else {
         log('G-53r.2 skipped: the kick did not re-issue the invite (old link = current link)');
       }
@@ -369,7 +375,7 @@ try {
     // purges a stale local copy, which would hide G-53r-1 (stale log).
     if (process.env.G53_CURRENT_FIRST === '1') {
       await currentLink();
-      await oldLink();
+      await oldLink(true);
     } else {
       await oldLink();
       await currentLink();

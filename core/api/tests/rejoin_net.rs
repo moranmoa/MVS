@@ -145,6 +145,29 @@ impl World {
         }
     }
 
+    /// G-53r-2: the member joins with `link` and gets its final answer
+    /// (`joined`, `removed` or `invalid`), syncing both sides meanwhile.
+    fn final_status(&self, link: &str, secs: u64) -> JoinStatus {
+        self.member.events.take();
+        self.member.core.join_server(link).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let last = self.member.events.take().into_iter().rev().find_map(|e| match e {
+                Event::JoinStatus(
+                    status @ (JoinStatus::Joined { .. } | JoinStatus::Removed { .. } | JoinStatus::Invalid { .. }),
+                ) => Some(status),
+                _ => None,
+            });
+            if let Some(status) = last {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the join gave no final answer");
+            self.owner.core.sync_now().unwrap();
+            self.member.core.sync_now().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
     /// The owner's current invite (re-issued once a kick rotated the secret).
     fn current_link(&self) -> String {
         self.owner.core.list_servers().unwrap().into_iter().find(|s| s.id == self.server.id).unwrap().invite_link
@@ -180,15 +203,24 @@ fn a_member_let_back_rejoins_and_a_kept_kick_still_says_removed() {
     assert!(world.rejoin(&world.current_link(), 90), "a rejoin after `removed` didn't recover");
 }
 
-/// G-53r with the member's first invite. The kick rotated the server's
-/// secret (T17): for the old one the owner serves the frozen prefix only,
-/// which holds the kick and never the undo, so this rejoin says `removed`.
-/// The invite part (#717) is dev-identity's, on top of this fix.
+/// G-53r-2 (TL decision; SL and PO sign-off) with the member's first invite.
+/// The kick rotated the server's secret (T17): for the old one the owner
+/// serves the frozen prefix only, which holds the kick and the rotation and
+/// never the undo. The rotation names the secret it replaced, so the old
+/// invite answers the plain `invalid`, never `removed` and never `joined`,
+/// whether the kick was kept or undone. Let back, the member rejoins with
+/// the owner's current invite.
 #[test]
-#[ignore = "G-53r: the old invite after a rotation needs the #717 invite part (dev-identity)"]
 fn a_member_let_back_rejoins_with_its_old_invite() {
     let world = World::new("old");
     world.kick();
+    let kept = world.final_status(&world.first_link, 90);
+    assert!(matches!(kept, JoinStatus::Invalid { .. }), "a kept kick, the old invite: {kept:?}");
+    assert!(!world.member_in());
+
     world.undo_kick();
-    assert!(world.rejoin(&world.first_link, 90), "the old invite after the undo said removed");
+    let undone = world.final_status(&world.first_link, 90);
+    assert!(matches!(undone, JoinStatus::Invalid { .. }), "an undone kick, the old invite: {undone:?}");
+    assert!(!world.member_in());
+    assert!(world.rejoin(&world.current_link(), 90), "the current invite after the undo said removed");
 }

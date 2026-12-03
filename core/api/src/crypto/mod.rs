@@ -278,8 +278,15 @@ impl GroupCipher for GroupKeysCipher {
                     return Err(CipherError::Rejected);
                 }
                 // The records header (rotation, part, parts) comes first;
-                // groupkeys reads the whole body.
-                Part::decode_secret(server, r.author(), r.body()).map_err(cipher_error)
+                // groupkeys reads all of it but the trailing `replaces`
+                // (G-53r-2), which is authority's.
+                let Some(authority::Action::SecretRotation { rotation, part, parts, sealed, .. }) =
+                    authority::Action::from_record(r)
+                else {
+                    return Err(CipherError::Rejected);
+                };
+                let body = [rotation.as_bytes().as_slice(), &[part, parts], &sealed].concat();
+                Part::decode_secret(server, r.author(), &body).map_err(cipher_error)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let rotation = Rotation::assemble(server, decoded).map_err(cipher_error)?;
@@ -293,6 +300,7 @@ impl GroupCipher for GroupKeysCipher {
         Ok(OpenedSecret {
             rotation: rotation.id(),
             epoch: rotation.epoch(),
+            prev: rotation.prev(),
             recipients: rotation.recipients().copied().collect(),
             secret,
         })

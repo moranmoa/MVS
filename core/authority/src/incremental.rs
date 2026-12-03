@@ -793,6 +793,8 @@ impl Resolver {
             .filter(|id| matches!(self.actions[*id], Some(Action::SecretRotation { .. })))
             .copied()
             .collect();
+        let known = &self.known;
+        crate::drop_split_rotations(&mut self.state.secret_rotations, |id| known.get(id));
         for id in self.server_edits.iter().rev().filter(|id| self.state.accepted.contains(*id)) {
             match &self.actions[id] {
                 Some(Action::ServerEdit { name: n }) if name.is_none() => name = Some(n.clone()),

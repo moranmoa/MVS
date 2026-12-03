@@ -38,12 +38,24 @@ fn part(
     rotation: u8,
     (part, parts): (u8, u8),
 ) -> Record {
+    replacing(author, seq, deps, rotation, (part, parts), [0xAA; 32])
+}
+
+/// A part naming `replaces` (G-53r-2).
+fn replacing(
+    author: u8,
+    seq: u64,
+    deps: Vec<RecordId>,
+    rotation: u8,
+    (part, parts): (u8, u8),
+    replaces: [u8; 32],
+) -> Record {
     let rotation = RecordId::from_bytes([rotation; 32]);
     rec(
         author,
         seq,
         deps,
-        Action::SecretRotation { rotation, part, parts, sealed: b"boxes".to_vec() },
+        Action::SecretRotation { rotation, part, parts, sealed: b"boxes".to_vec(), replaces },
     )
 }
 
@@ -108,6 +120,7 @@ fn the_body_round_trips_and_a_bad_header_never_signs() {
         part: 2,
         parts: 3,
         sealed: b"sealed boxes".to_vec(),
+        replaces: [5; 32],
     };
     let record = rec(0, 1, vec![common::genesis().id()], action.clone());
     assert_eq!(record.kind(), Kind::SecretRotation);
@@ -122,10 +135,89 @@ fn the_body_round_trips_and_a_bad_header_never_signs() {
         kind: Kind::SecretRotation,
         body,
     };
-    // Header only, no boxes: parses (groupkeys judges the boxes).
-    let bare = draft([vec![1; 32], vec![0, 1]].concat()).sign(&common::key(0)).unwrap();
-    assert!(Action::from_record(&bare).is_some());
+    // The body ends in `replaces`, after the boxes.
+    assert_eq!(&record.body()[record.body().len() - 32..], &[5; 32]);
+    // Header and `replaces` only, no boxes: parses (groupkeys judges the
+    // boxes).
+    let bare = draft([vec![1; 32], vec![0, 1], vec![5; 32]].concat()).sign(&common::key(0)).unwrap();
+    assert_eq!(
+        Action::from_record(&bare),
+        Some(Action::SecretRotation {
+            rotation: RecordId::from_bytes([1; 32]),
+            part: 0,
+            parts: 1,
+            sealed: Vec::new(),
+            replaces: [5; 32],
+        })
+    );
+    // G-53r-2: `replaces` is required; a body too short for it doesn't
+    // parse (no released build wrote rotations without it).
+    let short = draft([vec![1; 32], vec![0, 1], vec![5; 31]].concat()).sign(&common::key(0)).unwrap();
+    assert_eq!(Action::from_record(&short), None);
     // part >= parts, or a short header: records refuses to sign.
     assert!(draft([vec![1; 32], vec![1, 1]].concat()).sign(&common::key(0)).is_err());
     assert!(draft(vec![1; 33]).sign(&common::key(0)).is_err());
+}
+
+/// G-53r-2 (TL): every part of one rotation names the same `replaces`. A
+/// rotation whose parts disagree counts for nothing, every part of it, in
+/// every delivery order; another author's rotation is untouched, even one
+/// replaying the same rotation ID.
+#[test]
+fn a_rotation_whose_parts_disagree_on_replaces_counts_for_nothing() {
+    let (mut records, head) = staffed();
+    let split = [
+        replacing(2, 1, vec![head], 1, (0, 2), [1; 32]),
+        replacing(2, 2, vec![head], 1, (1, 2), [2; 32]),
+    ];
+    let agreeing = [
+        replacing(0, 10, vec![head], 1, (0, 2), [1; 32]),
+        replacing(0, 11, vec![head], 1, (1, 2), [1; 32]),
+    ];
+    records.extend(split.iter().cloned());
+    records.extend(agreeing.iter().cloned());
+    let state = all_orders(&records);
+    assert!(split.iter().all(|r| state.accepted.contains(&r.id())), "each part alone is a moderator's");
+    let mut listed = state.secret_rotations.clone();
+    listed.sort();
+    let mut expected = vec![agreeing[0].id(), agreeing[1].id()];
+    expected.sort();
+    assert_eq!(listed, expected, "only the owner's agreeing parts count");
+}
+
+/// G-53r-2 (SL, TL): no "duplicate replaces" rule. Two moderators rotating
+/// concurrently from the same secret both name its handle; both are
+/// accepted, in every delivery order, and every node ends in the same state
+/// (`all_orders`). Which one is current is #717's settlement: the latest
+/// complete rotation in linear order (`core/api`).
+#[test]
+fn concurrent_rotations_replacing_the_same_secret_settle_the_same_everywhere() {
+    let (mut records, head) = staffed();
+    let by_moderator = replacing(2, 1, vec![head], 1, (0, 1), [7; 32]);
+    let by_admin = replacing(1, 1, vec![head], 2, (0, 1), [7; 32]);
+    records.extend([by_moderator.clone(), by_admin.clone()]);
+    let state = all_orders(&records);
+    let mut listed = state.secret_rotations.clone();
+    listed.sort();
+    let mut expected = vec![by_moderator.id(), by_admin.id()];
+    expected.sort();
+    assert_eq!(listed, expected);
+}
+
+/// G-53r-2: the kind-25 body, pinned: `rotation ‖ part ‖ parts ‖ sealed ‖
+/// replaces`.
+#[test]
+fn the_kind_25_body_is_pinned() {
+    let action = Action::SecretRotation {
+        rotation: RecordId::from_bytes([0x11; 32]),
+        part: 0,
+        parts: 2,
+        sealed: vec![0x22, 0x33],
+        replaces: [0x44; 32],
+    };
+    let record = rec(0, 1, vec![common::genesis().id()], action.clone());
+    let pinned: Vec<u8> = [[0x11u8; 32].as_slice(), &[0x00, 0x02], &[0x22, 0x33], &[0x44; 32]].concat();
+    assert_eq!(record.body(), pinned.as_slice());
+    assert_eq!(record.body().len(), 32 + 2 + 2 + 32);
+    assert_eq!(Action::from_record(&record), Some(action));
 }

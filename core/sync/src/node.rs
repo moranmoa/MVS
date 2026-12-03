@@ -1013,6 +1013,7 @@ impl Node {
             member_reserved: HashSet::new(),
             remembered_dialed: HashMap::new(),
             remembered_checked: Instant::now(),
+            remembered_ids: HashSet::new(),
             relay_ping_misses: HashMap::new(),
             member_relay_rest: HashMap::new(),
             fallback_dialed: HashMap::new(),
@@ -2083,6 +2084,9 @@ struct Task {
     /// Remembered members dialled lately, and when the rows were last checked.
     remembered_dialed: HashMap<PeerId, Instant>,
     remembered_checked: Instant,
+    /// Remembered members with an address for an open server (TL N2 on
+    /// #718: never parked), refreshed when a server opens and every check.
+    remembered_ids: HashSet<PeerId>,
     /// Failed pings in a row to our relay, per connection (`relay_ping`):
     /// one dead connection among several (TCP and QUIC) is closed on its own
     /// count (Security Lead, #400).
@@ -2278,6 +2282,7 @@ impl Task {
                     Some(_) => self.move_server(server, *secret),
                 }
                 self.open_sealed(server, Scope::Control);
+                self.refresh_remembered_ids();
             }
             Command::PreviousSecrets { server, frozen } => self.set_frozen(server, frozen),
             Command::OpenChannel { server, channel, reply } => {
@@ -5258,12 +5263,17 @@ impl Task {
         if self.bound.keys().any(|(p, _)| p == peer) || self.known_members.contains_key(peer) {
             return true;
         }
-        let bytes = peer.to_bytes();
-        self.store
-            .remembered_peers(unix_now(), crate::store::REMEMBERED_TTL)
-            .unwrap_or_default()
+        self.remembered_ids.contains(peer)
+    }
+
+    /// Re-reads which remembered members have an address for an open server.
+    fn refresh_remembered_ids(&mut self) {
+        let rows = self.store.remembered_peers(unix_now(), crate::store::REMEMBERED_TTL).unwrap_or_default();
+        self.remembered_ids = rows
             .iter()
-            .any(|(server, p, _, _)| *p == bytes && self.secrets.contains_key(server))
+            .filter(|(server, _, _, _)| self.secrets.contains_key(server))
+            .filter_map(|(_, peer, _, _)| PeerId::from_bytes(peer).ok())
+            .collect();
     }
 
     fn relay_lost(&mut self) {
@@ -5497,6 +5507,7 @@ impl Task {
         for (server, peer) in gone {
             let _ = self.store.forget_peer(&server, &peer);
         }
+        self.refresh_remembered_ids();
     }
 
     /// Relay-only: every remembered address goes (Security Lead).
@@ -5504,13 +5515,15 @@ impl Task {
         if let Err(err) = self.store.forget_all_peers() {
             warn!(%err, "forgetting remembered members failed");
         }
+        self.remembered_ids.clear();
     }
 }
 
 /// Whether a dial failed only because a relay holds no reservation for the
 /// peer (`NoReservation`, the relay's circuit denial), on every address
 /// tried. The relay client's error is boxed through the transport stack,
-/// so it is recognised by its name.
+/// so it is recognised by its name: `the_relays_no_reservation_is_recognised`
+/// fails if a libp2p upgrade (#256) renames it (TL N1 on #718).
 fn no_reservation(error: &libp2p::swarm::DialError) -> bool {
     let libp2p::swarm::DialError::Transport(failed) = error else { return false };
     !failed.is_empty() && failed.iter().all(|(addr, e)| has_circuit(addr) && format!("{e:?}").contains("NoReservation"))
@@ -7401,6 +7414,26 @@ mod tests {
         assert!(follow_up(true, true));
         assert!(!follow_up(true, false));
         assert!(!follow_up(false, true));
+    }
+
+    #[test]
+    fn the_relays_no_reservation_is_recognised() {
+        use libp2p::core::transport::TransportError;
+        use libp2p::relay::{client::transport::Error as RelayError, outbound::hop::ConnectError};
+        let circuit: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{}/p2p-circuit", PeerId::random()).parse().unwrap();
+        let direct: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let boxed = |e: ConnectError| TransportError::Other(std::io::Error::other(RelayError::Connect(e)));
+        let dial = |failed: Vec<(Multiaddr, TransportError<std::io::Error>)>| libp2p::swarm::DialError::Transport(failed);
+        // As the swarm's boxed transport reports it.
+        assert!(no_reservation(&dial(vec![(circuit.clone(), boxed(ConnectError::NoReservation))])));
+        // Any other circuit error, or a direct address, never parks.
+        assert!(!no_reservation(&dial(vec![(circuit.clone(), boxed(ConnectError::ConnectionFailed))])));
+        assert!(!no_reservation(&dial(vec![(direct, boxed(ConnectError::NoReservation))])));
+        assert!(!no_reservation(&dial(vec![
+            (circuit.clone(), boxed(ConnectError::NoReservation)),
+            (circuit, TransportError::Other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))),
+        ])));
+        assert!(!no_reservation(&dial(Vec::new())));
     }
 
     #[test]

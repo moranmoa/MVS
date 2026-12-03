@@ -16,3 +16,12 @@ is never committed.
 Changing this file changes which keys can ship code to every user. Any PR
 that touches it needs the tech lead **and** the security lead, and the test
 `embedded_root_is_the_owners_v1_key` must be updated in the same PR.
+
+## `relay-list-keys.json`
+
+The relay-list public key(s) every build pins (`updater::relays`): one key,
+or two during a rotation (current, then next). It is empty until the owner
+creates the key with `.github/scripts/new-relay-list-key.ps1`, and while it is
+empty no relay list verifies. A separate key from the update root: see
+`docs/security/relay-list-key.md`. Same review rule: the tech lead **and** the
+security lead.

@@ -2189,6 +2189,7 @@ impl Task {
                     self.empty_from.retain(|_, until| now < *until);
                     self.probed.retain(|_, at| now < *at + UNBOUND_REPROBE);
                     self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
+                    self.log_gossip_mesh();
                     self.pull_all("round");
                 }
                 _ = discovery.tick() => {
@@ -2435,7 +2436,19 @@ impl Task {
             Some(s) => access::seal(&s.key, &s.handle, &record.encode()),
             None => record.encode(),
         };
-        let published = self.swarm.behaviour_mut().gossipsub.publish(topic(&self.sealing.wire(&log)), data).is_ok();
+        let topic = topic(&self.sealing.wire(&log));
+        let mesh = self.swarm.behaviour_mut().gossipsub.mesh_peers(&topic.hash()).count();
+        let published = match self.swarm.behaviour_mut().gossipsub.publish(topic, data) {
+            Ok(_) => {
+                debug!(mesh, "gossip: published");
+                true
+            }
+            Err(e) => {
+                // Latency hunt: InsufficientPeers means only a pull delivers it.
+                debug!(mesh, error = %e, "gossip: not published");
+                false
+            }
+        };
         let id = record.id();
         if published {
             self.emit(NodeEvent::Sent { id });
@@ -4034,6 +4047,17 @@ impl Task {
                     acceptance,
                 );
             }
+            // Latency hunt: when a peer's subscriptions reach us (no topic
+            // names in the log: they're per-server handles).
+            SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Subscribed { peer_id, .. })) => {
+                debug!(peer = %peer_id, direct = self.direct.contains_key(&peer_id), "gossip: peer subscribed");
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Unsubscribed { peer_id, .. })) => {
+                debug!(peer = %peer_id, "gossip: peer unsubscribed");
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::GossipsubNotSupported { peer_id })) => {
+                debug!(peer = %peer_id, "gossip: peer has no gossipsub on this connection");
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Sync(request_response::Event::Message { peer, connection_id, message })) => {
                 match message {
                     request_response::Message::Request { request, channel, .. } => self.on_request(peer, request, channel),
@@ -4488,6 +4512,26 @@ impl Task {
                 Ingest::Known
             }
         }
+    }
+
+    /// Latency hunt: each round, how far gossip reaches (counts only, no
+    /// topic names): our topics, how many have a mesh peer, the mesh and
+    /// gossip peers per topic at most, and peers that speak gossipsub.
+    fn log_gossip_mesh(&mut self) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let gossip = &self.swarm.behaviour().gossipsub;
+        let topics: Vec<_> = gossip.topics().cloned().collect();
+        let meshed = topics.iter().filter(|t| gossip.mesh_peers(t).next().is_some()).count();
+        let mesh_max = topics.iter().map(|t| gossip.mesh_peers(t).count()).max().unwrap_or(0);
+        let subscribed_max = topics
+            .iter()
+            .map(|t| gossip.all_peers().filter(|(_, ts)| ts.contains(&t)).count())
+            .max()
+            .unwrap_or(0);
+        let peers = gossip.all_peers().count();
+        debug!(topics = topics.len(), meshed, mesh_max, subscribed_max, peers, connected = self.connected.len(), "gossip: mesh");
     }
 
     /// NC-1: a join completes when a server's control log first arrives:

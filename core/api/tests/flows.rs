@@ -3505,6 +3505,73 @@ impl Network for RelayOnlyNet {
     }
 }
 
+/// R1b (PM11, SL; TL's spec): whatever state the network reports, the wire
+/// `portMap` carries no address: exactly `on`, `state` and `ask`; `state`
+/// holds `kind` (one of six words) and at most a port number; no other
+/// string anywhere under it, and none with a '.' or ':'.
+#[test]
+fn port_map_on_the_wire_never_carries_an_address() {
+    let world = World::new();
+    let net = RelayOnlyNet::new(&world.network);
+    let owner = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
+    sign_up(&owner, "Owner");
+    owner.core.create_server("Relay", AgeRestriction::None).unwrap();
+    owner.core.mark_member_relay_disclosure_seen().unwrap();
+    owner.core.set_on_battery(false).unwrap();
+    owner.core.set_metered(false).unwrap();
+    owner.core.set_port_map(true).unwrap();
+
+    fn strings(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| {
+                out.push(k.clone());
+                strings(x, out)
+            }),
+            _ => {}
+        }
+    }
+    let kinds = ["off", "asking", "on", "refused", "not-possible", "unavailable"];
+    let states = [
+        PortMapStatus::Off,
+        PortMapStatus::Asking,
+        PortMapStatus::On { port: 4100 },
+        PortMapStatus::Refused { port: Some(4001) },
+        PortMapStatus::Refused { port: None },
+        PortMapStatus::NotPossible,
+        PortMapStatus::Unavailable { port: Some(65535) },
+        PortMapStatus::Unavailable { port: None },
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for status in states {
+        *net.map_state.lock().unwrap() = status;
+        owner.core.sync_now().unwrap();
+        let got: serde_json::Value = serde_json::from_str(&owner.core.handle(r#"{"cmd":"getMemberRelay"}"#)).unwrap();
+        let pm = got["ok"]["portMap"].as_object().unwrap_or_else(|| panic!("no portMap: {got}"));
+        let keys: Vec<&str> = pm.keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 3, "{status:?}: {keys:?}");
+        assert!(["on", "state", "ask"].iter().all(|k| pm.contains_key(*k)), "{status:?}: {keys:?}");
+        let state = pm["state"].as_object().unwrap();
+        assert!(state.keys().all(|k| k == "kind" || k == "port"), "{status:?}: {state:?}");
+        let kind = state["kind"].as_str().unwrap();
+        assert!(kinds.contains(&kind), "{status:?}: {kind}");
+        seen.insert(kind.to_owned());
+        if let Some(port) = state.get("port") {
+            let port = port.as_u64().unwrap_or_else(|| panic!("{status:?}: port {port}"));
+            assert!((1..=65535).contains(&port), "{status:?}: port {port}");
+        }
+        // The only strings under portMap: its keys and the kind.
+        let mut all = Vec::new();
+        strings(&serde_json::Value::Object(pm.clone()), &mut all);
+        for s in &all {
+            assert!(["on", "state", "ask", "kind", "port"].contains(&s.as_str()) || s == kind, "{status:?}: {s:?}");
+            assert!(!s.contains('.') && !s.contains(':'), "{status:?}: {s:?}");
+        }
+    }
+    assert_eq!(seen.len(), kinds.len(), "not every kind was driven: {seen:?}");
+}
+
 /// R1b (PM1, SL and TL on #646, owner v2 §1): the router is asked only by
 /// the person's choice and only while relaying is effective; relay-only (or
 /// any pause) removes it at once. The state shows only while mapping; the

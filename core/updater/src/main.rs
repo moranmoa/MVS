@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand_core::OsRng;
 use updater::flags::{FlagsBody, SignedFlags, FLAGS_FORMAT};
+use updater::relays::{pinned_relay_list_keys, RelayEntry, RelayListBody, SignedRelayList, RELAYS_FORMAT};
 use updater::{
     hash_reader, parse_root_fetch, verify_artifact, ClientPolicy, Decision, ManifestBody, SignedManifest, SignedRoot,
     SigningKey, TrustRoot, TrustRootFile, Version,
@@ -52,6 +53,20 @@ updater - signed update manifests (spike 7)
   updater verify-flags --flags <flags.json> --root <root.json> [--root-update <rotation.json>]...
       Applies root rotations, then checks the flags signatures. Exit code 0
       only if they verify; prints the value.
+
+  updater check-relays --relays <relays.json> [--days <N>]
+      Checks a relay list ([{\"peer\": \"<peer id>\", \"addrs\": [\"/dns4/.../tcp/4001\"]}])
+      against the format rules and prints what would be signed. No key.
+      N is the validity in days: default 30, at most 90.
+
+  updater sign-relays --key <relay-list.key> --relays <relays.json> --out <signed.json> [--days <N>]
+      Signs the public-relay list (Q8) with the relay-list key, under its own
+      context; issuedAt is now. Never overwrites --out. The key must not be
+      inside a git checkout (see docs/security/relay-list-key.md).
+
+  updater verify-relays --list <signed.json> [--pub <FILE.pub | hex>]... [--now <UNIX>]
+      Checks the signature, format and dates against --pub, or against the
+      keys this build pins (trust/relay-list-keys.json) when none is given.
 ";
 
 /// Refuse to sign a manifest issued further in the future than this: a
@@ -73,6 +88,9 @@ fn main() -> ExitCode {
         "verify" => verify(&a),
         "sign-flags" => sign_flags(&a),
         "verify-flags" => verify_flags(&a),
+        "check-relays" => check_relays(&a).map(|_| ()),
+        "sign-relays" => sign_relays(&a),
+        "verify-relays" => verify_relays(&a),
         _ => Err(format!("unknown command {cmd:?}\n\n{USAGE}")),
     });
     match result {
@@ -496,5 +514,90 @@ fn verify_flags(a: &Args) -> Result<(), String> {
     let root = chained_root(a)?;
     let v = flags.verify(&root, unix_now()?).map_err(|e| e.to_string())?;
     println!("flags ok: memberRelayOff {}, issuedAt {}", v.member_relay_off(), v.issued_at());
+    Ok(())
+}
+
+/// The relay list to sign from `--relays`, dated now and valid `--days`.
+fn check_relays(a: &Args) -> Result<RelayListBody, String> {
+    let path = a.need("relays")?;
+    let relays: Vec<RelayEntry> = serde_json::from_slice(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
+    let days: u64 = a.get("days").unwrap_or("30").parse().map_err(|_| "--days must be a number".to_string())?;
+    let issued_at = unix_now()?;
+    let expires_at = issued_at.saturating_add(days.saturating_mul(86_400));
+    let body = RelayListBody { v: RELAYS_FORMAT, issued_at, expires_at, relays };
+    body.check().map_err(|e| format!("{path}: {e}"))?;
+    print_relays(&body);
+    Ok(body)
+}
+
+fn print_relays(body: &RelayListBody) {
+    println!(
+        "relay list v{}: {} relay(s), issuedAt {}, expiresAt {}",
+        body.v,
+        body.relays.len(),
+        body.issued_at,
+        body.expires_at
+    );
+    for r in &body.relays {
+        println!("  {} {}", r.peer, r.addrs.join(" "));
+    }
+}
+
+fn sign_relays(a: &Args) -> Result<(), String> {
+    let key_path = a.need("key")?;
+    let full = fs::canonicalize(key_path).map_err(|e| format!("--key: {e}"))?;
+    if let Some(repo) = enclosing_git_checkout(&full) {
+        return Err(format!(
+            "refusing to use a secret key from inside the git checkout {}; keep it outside any repository",
+            shown(&repo)
+        ));
+    }
+    let key = load_secret(key_path)?;
+    let body = check_relays(a)?;
+    let mut list = SignedRelayList::new(&body).map_err(|e| e.to_string())?;
+    list.sign(&key);
+    let out = a.need("out")?;
+    write_new(Path::new(out), &format!("{}\n", list.to_json()), false)?;
+    println!("{out}: signed by {}", hex::encode(key.verifying_key().to_bytes()));
+    Ok(())
+}
+
+fn verify_relays(a: &Args) -> Result<(), String> {
+    let path = a.need("list")?;
+    let list = SignedRelayList::from_json(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
+    let given = a.all("pub");
+    let keys = if given.is_empty() {
+        let pinned = pinned_relay_list_keys();
+        if pinned.is_empty() {
+            return Err("this build pins no relay-list key yet (trust/relay-list-keys.json); pass --pub".into());
+        }
+        pinned
+    } else {
+        given
+            .into_iter()
+            .map(|p| {
+                let text = if Path::new(p).is_file() {
+                    String::from_utf8(read(p)?).map_err(|_| format!("{p}: not text"))?
+                } else {
+                    p.to_string()
+                };
+                updater::parse_public_key(text.trim()).ok_or_else(|| format!("{p}: not a hex Ed25519 public key"))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    let now = match a.get("now") {
+        Some(n) => n.parse().map_err(|_| "--now must be Unix seconds".to_string())?,
+        None => unix_now()?,
+    };
+    let v = list.verify(&keys, now).map_err(|e| e.to_string())?;
+    println!(
+        "relay list ok: {} relay(s), issuedAt {}, expiresAt {}",
+        v.relays().len(),
+        v.issued_at(),
+        v.expires_at()
+    );
+    for r in v.relays() {
+        println!("  {} {}", r.peer, r.addrs.join(" "));
+    }
     Ok(())
 }

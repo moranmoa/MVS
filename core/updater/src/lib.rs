@@ -21,6 +21,7 @@
 mod artifact;
 mod error;
 pub mod flags;
+pub mod relays;
 mod layout;
 pub mod launcher;
 mod manifest;

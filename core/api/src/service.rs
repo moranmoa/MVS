@@ -1000,6 +1000,11 @@ impl Core {
         let result = {
             let mut inner = self.lock();
             let result = f(&mut inner, &self.ports, &mut events);
+            // SL on #715: what a prune or purge deleted leaves the WAL too.
+            // Never fails the command; a failed scrub stays pending.
+            if let Err(e) = inner.db.scrub() {
+                eprintln!("mvs-core: the WAL wasn't checkpointed: {:?}", e.code);
+            }
             // Member relays: anything the command changed is announced.
             let started = std::time::Instant::now();
             inner.check_member_relay(&self.ports, &mut events);
@@ -3160,12 +3165,14 @@ impl Core {
                     }
                     Ok(())
                 })();
-                if ingested.is_err() {
-                    // The loaded log may hold records the rollback dropped.
+                let ended = inner.db.end(ingested.is_ok());
+                if ingested.is_err() || ended.is_err() {
+                    // The loaded log may hold records that never reached the
+                    // disk (a rollback, or a failed commit): reload it.
                     inner.logs.remove(&server);
                 }
-                inner.db.end(ingested.is_ok())?;
                 ingested?;
+                ended?;
                 if joins > 0 {
                     // Latency (TL plan): when another member's join is stored here.
                     tracing::debug!(target: "mvs::keys", joins, "a member's join stored");
@@ -6831,11 +6838,13 @@ impl Inner {
             self.save_secret(server, secret)?;
             self.db.add_server(server, ports.clock.now_ms())
         })();
-        if stored.is_err() {
+        let ended = self.db.end(stored.is_ok());
+        if stored.is_err() || ended.is_err() {
+            // Nothing of the join reached the disk: no loaded log either.
             self.logs.remove(&server);
         }
-        self.db.end(stored.is_ok())?;
         stored?;
+        ended?;
         let store_ms = writing.elapsed().as_millis() as u64;
         tracing::debug!(target: "mvs::join", records = fetched_records, store_ms, "join: stored locally");
         let started = std::time::Instant::now();

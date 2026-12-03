@@ -97,6 +97,10 @@ pub(crate) struct Db {
     file: bool,
     /// Inside `begin`..`end`: whether that batch commits durably.
     batch_durable: Cell<Option<bool>>,
+    /// SL on #715: a prune or purge deleted data whose old bytes still sit
+    /// in `-wal` frames (`secure_delete` only clears the main file once
+    /// checkpointed): `scrub` checkpoints and truncates the WAL.
+    scrub_pending: Cell<bool>,
 }
 
 fn internal(_: impl std::fmt::Debug) -> CoreError {
@@ -125,15 +129,21 @@ impl Db {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;").map_err(internal)?;
         }
         conn.execute_batch(SCHEMA).map_err(internal)?;
-        Ok(Db { conn, file: path.is_some(), batch_durable: Cell::new(None) })
+        Ok(Db { conn, file: path.is_some(), batch_durable: Cell::new(None), scrub_pending: Cell::new(false) })
     }
 
     /// Runs `write` with the WAL fsynced at its commit(s). SQLite refuses to
     /// change `synchronous` inside a transaction, so within a batch the
-    /// batch decides. A `NORMAL` batch is only sync's ingest of fetched
-    /// records: one of mine there (from my other device, or my own echo)
-    /// is on the network already.
+    /// batch decides, and it must have begun durable.
     fn durably<T>(&self, write: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+        debug_assert_ne!(self.batch_durable.get(), Some(false), "a durable write inside a NORMAL batch");
+        self.durably_unless_fetched(write)
+    }
+
+    /// `durably`, but inside a `NORMAL` batch it is that batch's: the only
+    /// one is sync's ingest of fetched records, and one of mine there (from
+    /// my other device, or my own echo) is on the network already.
+    fn durably_unless_fetched<T>(&self, write: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
         if !self.file || self.batch_durable.get().is_some() {
             return write();
         }
@@ -179,6 +189,34 @@ impl Db {
             self.conn.execute_batch("PRAGMA synchronous = NORMAL").map_err(internal)?;
         }
         done
+    }
+
+    /// `PRAGMA wal_checkpoint(TRUNCATE)`: every WAL frame copied into the
+    /// main file (where `secure_delete` has zeroed what was deleted) and
+    /// `-wal` cut to nothing. A busy checkpoint (a reader in the way) is no
+    /// SQLite error, only its `busy` column: false then.
+    fn checkpoint(&self) -> Result<bool, CoreError> {
+        let (busy, frames, copied): (i64, i64, i64) = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(internal)?;
+        // TL on #715: counts only.
+        tracing::debug!(target: "mvs::db", busy, frames, copied, "WAL checkpoint (truncate)");
+        Ok(busy == 0)
+    }
+
+    /// After a command or sync round (`Core::run`): if it pruned or purged,
+    /// the WAL's copies of what went are checkpointed away. At most once per
+    /// command or round; outside a batch only. A busy checkpoint stays
+    /// pending for the next one.
+    pub fn scrub(&self) -> Result<(), CoreError> {
+        if !self.scrub_pending.get() || self.batch_durable.get().is_some() {
+            return Ok(());
+        }
+        if !self.file || self.checkpoint()? {
+            self.scrub_pending.set(false);
+        }
+        Ok(())
     }
 
     /// `f` in one transaction, or inside the open batch.
@@ -227,7 +265,13 @@ impl Db {
         }
         // In WAL mode the deleted pages also sit in `-wal` until a
         // checkpoint: copy them back and truncate it to nothing.
-        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").map_err(internal)
+        self.conn.execute_batch("VACUUM;").map_err(internal)?;
+        // SL on #715: busy is a column, not an error.
+        if self.file && !self.checkpoint()? {
+            return Err(internal("WAL checkpoint busy at sign-out"));
+        }
+        self.scrub_pending.set(false);
+        Ok(())
     }
 
     /// The profile JSON, sealed with XChaCha20-Poly1305 under the storage
@@ -462,7 +506,7 @@ impl Db {
 
     /// A record I signed, durably: it is published right after.
     pub fn put_own_record(&self, record: &Record) -> Result<(), CoreError> {
-        self.durably(|| self.put_record(record))
+        self.durably_unless_fetched(|| self.put_record(record))
     }
 
     /// My own `records` (a key rotation's parts), all or none, durably.
@@ -494,9 +538,11 @@ impl Db {
     }
 
     /// Replaces a stored record by its stub (B6-p), in one transaction. With
-    /// `secure_delete` on, the record's bytes are overwritten, not left in
-    /// free pages.
+    /// `secure_delete` on, the record's bytes are overwritten in the main
+    /// file, not left in free pages; their copies in `-wal` frames go at the
+    /// `scrub` after this command or round (SL on #715).
     pub fn prune_record(&self, stub: &Stub) -> Result<(), CoreError> {
+        self.scrub_pending.set(true);
         self.atomically(|| self.prune_record_now(stub))
     }
 
@@ -613,6 +659,7 @@ impl Db {
             }
             kept
         };
+        self.scrub_pending.set(true);
         let tx = self.conn.transaction().map_err(internal)?;
         for sql in [
             "DELETE FROM send_states WHERE id IN (SELECT id FROM records WHERE server = ?1)",
@@ -646,6 +693,7 @@ impl Db {
     /// we received it). A tombstone kept forever: an old invite or a stale
     /// peer then reads as "closed", and its sync secret is gone.
     pub fn mark_closed(&self, server: ServerId, at: u64) -> Result<(), CoreError> {
+        self.scrub_pending.set(true);
         self.delete(&secret_key(server))?;
         self.set(&closed_key(server), &at.to_le_bytes())
     }
@@ -708,6 +756,7 @@ impl Db {
 
     /// Also purges the server's invite publications and short-link keys.
     pub fn remove_server(&self, server: ServerId) -> Result<(), CoreError> {
+        self.scrub_pending.set(true);
         self.conn
             .execute("DELETE FROM servers WHERE id = ?1", [server.as_bytes().as_slice()])
             .map_err(internal)?;
@@ -856,6 +905,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// TL N1 on #715: a durable write inside a `NORMAL` batch is a bug in
+    /// debug builds; only my own fetched records may fold into one.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_durable_write_in_a_normal_batch_is_caught() {
+        let dir = std::env::temp_dir().join(format!("mvs-db-n1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(Some(&dir.join("core.db"))).unwrap();
+        db.begin(false).unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.save_profile(&[1; 32], b"{}")));
+        assert!(caught.is_err(), "a secret-class write slipped into a NORMAL batch");
+        db.end(false).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Durable writes go back to `NORMAL` after their commit; a batch
     /// commits as one or leaves nothing; batches don't nest.
     #[test]
@@ -873,6 +939,7 @@ mod tests {
         assert_eq!(sync(&db), 2, "a durable batch runs FULL");
         assert!(db.begin(false).is_err(), "batches don't nest");
         db.set("a", b"1").unwrap();
+        db.put_records(&[]).unwrap(); // its own transaction folds into the batch
         db.save_server_secret(&[1; 32], ServerId::from_bytes([2; 32]), &[3; 32]).unwrap();
         db.end(true).unwrap();
         assert_eq!(sync(&db), 1);
@@ -880,7 +947,6 @@ mod tests {
 
         db.begin(false).unwrap();
         db.set("b", b"2").unwrap();
-        db.put_records(&[]).unwrap(); // its own transaction folds into the batch
         db.end(false).unwrap();
         assert_eq!(db.get("b").unwrap(), None, "a failed batch leaves nothing");
         assert!(db.end(true).is_err(), "no batch open");
@@ -952,6 +1018,56 @@ mod tests {
 
         db.purge_server(server, &[], false).unwrap();
         assert!(db.records(server).unwrap().is_empty());
+    }
+
+    /// SL on #715: after a prune (B6-p) or a purge (rule 5) and the scrub
+    /// that follows the command or round, the deleted text is in neither
+    /// core.db nor core.db-wal.
+    #[test]
+    fn pruned_and_purged_text_leaves_the_file_and_its_wal() {
+        let has = |path: &Path, marker: &[u8]| {
+            std::fs::read(path).map(|b| b.windows(marker.len()).any(|w| w == marker)).unwrap_or(false)
+        };
+        for purge in [false, true] {
+            let dir = std::env::temp_dir().join(format!("mvs-db-scrub-{purge}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (path, wal) = (dir.join("core.db"), dir.join("core.db-wal"));
+            let mut db = Db::open(Some(&path)).unwrap();
+            let owner = SigningKey::from_bytes(&[1; 32]);
+            let genesis = authority::sign_genesis(&owner, [2; 16], 1, b"{}").unwrap();
+            let server = genesis.server();
+            let marker = format!("deleted-text-must-go-{purge}-0123456789");
+            // A channel message: the kind a delete or edit prunes (B6-p).
+            let post = records::Draft {
+                server,
+                scope: records::Scope::Channel(records::ChannelId::from_bytes([4; 32])),
+                seq: 1,
+                deps: vec![genesis.id()],
+                auth_deps: vec![],
+                ts: 2,
+                kind: records::Kind::Message,
+                body: marker.clone().into_bytes(),
+            }
+            .sign(&owner)
+            .unwrap();
+            db.put_records(&[genesis.clone(), post.clone()]).unwrap();
+            db.add_server(server, 1).unwrap();
+            let marker = marker.as_bytes();
+            assert!(has(&path, marker) || has(&wal, marker), "the test wrote no marker");
+
+            if purge {
+                db.purge_server(server, &[], false).unwrap();
+            } else {
+                db.prune_record(&post.prune().expect("a post prunes")).unwrap();
+            }
+            db.scrub().unwrap();
+            assert!(!has(&path, marker), "core.db holds deleted text (purge {purge})");
+            assert!(!has(&wal, marker), "core.db-wal holds deleted text (purge {purge})");
+            assert_eq!(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0), 0);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// T8-02: a purge takes the server's invite publications and short-link

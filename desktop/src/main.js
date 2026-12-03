@@ -137,12 +137,18 @@ const updateCheck = required.createCheckThrottle({
   run: () => (core ? core.request('checkForUpdate', {}) : Promise.resolve({ error: { code: 'core-unavailable' } })),
 });
 
-/** Asks the core whether this version must update (at every core start). */
+/**
+ * Asks the core whether this version must update, and whether its launch
+ * gate holds sync (0.7.0, #712: checking / unverified), at every core start.
+ */
 function checkRequired() {
   if (!core) return;
+  const asked = requiredGate.holdMark();
   Promise.resolve(core.request('getAppInfo', {}))
     .then((res) => {
       if (res && res.ok && res.ok.updateRequired) requiredGate.set(res.ok.updateRequired);
+      // Dropped if an update.hold came meanwhile (newer than this answer).
+      if (res && res.ok) requiredGate.setHold(res.ok, asked);
     })
     .catch(() => {});
 }
@@ -358,6 +364,8 @@ function startCore() {
         return;
       }
       if (name === 'update.required') requiredGate.set(payload);
+      // 0.7.0 launch gate (#712, #714): checking / unverified / cleared.
+      if (name === 'update.hold') requiredGate.setHold(payload);
       // 0.7.0: the banner's progress (update.gate.downloadPercent); staged clears it.
       // Pages get the percent only through update.gate, never the raw event.
       if (name === 'update.progress') {
@@ -832,7 +840,8 @@ function createWindow() {
     if (sec.isInternalUrl(win.webContents.getURL())) win.webContents.send('core:event', 'core.status', statusForPage(coreStatus));
     // Required updates (#577, TL): every load (cold start, reload, the lock's
     // reload) gets the gate's state, so the banner never goes missing.
-    if (sec.isInternalUrl(win.webContents.getURL()) && requiredGate.state.required) win.webContents.send('core:event', 'update.gate', requiredGate.state);
+    // 0.7.0: a launch-gate hold too (checking / unverified).
+    if (sec.isInternalUrl(win.webContents.getURL()) && requiredGate.state.active) win.webContents.send('core:event', 'update.gate', requiredGate.state);
     // QA MR.1: state events held while locked, now that an open page is loaded.
     deliverHeld();
     // Commit this version once the UI is up and the core answers (main only, once).

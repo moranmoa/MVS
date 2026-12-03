@@ -3,8 +3,14 @@ name: update manifest expiry
 # SL ops rule: every live update channel always carries a signed, unexpired
 # manifest (clients refuse an expired one). The owner re-signs at least every
 # 10 days (14-day validity), so a channel with 5 days or less left fails this
-# daily check, and the failed scheduled run notifies the owner.
+# daily check. It also warns when a channel isn't signed by the pinned root's
+# keys, or serves an older version than the newest published release.
 # Alpha and beta are checked separately. See docs/release/RELEASING.md.
+#
+# Who hears about it: a failed scheduled run emails only the user who last
+# edited the cron line below, so a failed run on main also opens (or comments
+# on) one issue titled "Update manifest check failing", which notifies the
+# repository's watchers. Close it once the channels are re-signed.
 
 on:
   schedule:
@@ -27,15 +33,36 @@ jobs:
     name: manifest expiry
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            core/updater/trust
       - name: unit tests
         run: node --test .github/scripts/check-manifest-expiry.test.mjs
       # On a PR this only proves the script runs: a live channel's state is
       # not the PR's fault, so it can't fail the PR.
       - name: check alpha and beta
+        id: check
         run: node .github/scripts/check-manifest-expiry.mjs --channels "alpha beta" --warn-days 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         continue-on-error: ${{ github.event_name == 'pull_request' }}
+      - name: open or update the issue
+        if: failure() && steps.check.outcome == 'failure' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Update manifest check failing"
+          printf '%s\n\nRun: %s\nRe-sign: docs/release/RELEASING.md, "The re-sign duty".\n' "$(cat manifest-expiry-report.md)" "$RUN_URL" > body.md
+          n=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+                --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$n" ]; then gh issue comment "$n" --body-file body.md
+          else gh issue create --title "$title" --body-file body.md; fi

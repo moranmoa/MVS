@@ -415,17 +415,14 @@ Every app now checks for updates before it syncs (`docs/design/always-required-u
 2. Check the summary: the new `expires` date, the same version and the same `revoked` list.
 
 **Reminders:** devops' CI check warns when the live manifest is under 5 days from expiry, and again at expiry (§1, SL E3). It's only a reminder: nothing ever signs automatically, and the key stays offline.
+- The daily **update manifest expiry** workflow (`.github/workflows/manifest-expiry.yml`) checks `update-alpha` and `update-beta` separately.
+- It fails when a channel has 5 days or less left, or is expired, missing, unsigned or for the wrong channel.
+- It also warns when a channel isn't signed by the pinned root's keys (`core/updater/trust/root.json`), or serves an older version than the newest published release, which means in-app updates never offered that release.
+- It reads the manifest only. Signatures are verified by `updater verify` when publishing.
+- A failed run on main opens, or comments on, the issue "Update manifest check failing", which notifies the repository's watchers. GitHub's own failure email goes only to whoever last edited the workflow's cron line. Close the issue once both channels are re-signed.
+- To check by hand: `node .github/scripts/check-manifest-expiry.mjs`.
 
 **If it ran out anyway:** re-sign as above as soon as you can. Apps that stopped syncing pick up the fresh manifest at their next check (every 15 minutes, or on Try again) and sync again. Nothing else is needed.
-
-Every live channel must always carry a signed, unexpired manifest (SL ops
-rule), so re-sign at least every 10 days. The daily **update manifest
-expiry** workflow (`.github/workflows/manifest-expiry.yml`) checks
-`update-alpha` and `update-beta` separately. It fails, and GitHub notifies
-the owner, once a channel has 5 days or less left, or is expired, missing,
-unsigned or for the wrong channel. It reads expiry only and does not verify
-signatures (`updater verify` does that when publishing). To check by hand:
-`node .github/scripts/check-manifest-expiry.mjs`.
 
 To pull a bad version, put it in the next body's `revoked` list (edit
 `manifest-body-beta.json` before signing). A manifest cannot revoke its own

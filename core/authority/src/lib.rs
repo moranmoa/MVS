@@ -196,15 +196,23 @@ pub enum Action {
     /// T17: one part of a server secret rotation, by a moderator or above.
     /// Body: `rotation [u8; 32]`, `part u8`, `parts u8` (records checks the
     /// header), then the sealed boxes, opaque here (`groupkeys`, box label
-    /// `mvs/sync-secret-box/v1`). Privileged, so a concurrent kick or revoke
-    /// voids it; `State::secret_rotations` lists the accepted parts in
-    /// linear order, and `core/api` assembles and picks the latest complete
-    /// rotation.
+    /// `mvs/sync-secret-box/v1`), then `replaces [u8; 32]`. Privileged, so
+    /// a concurrent kick or revoke voids it; `State::secret_rotations` lists
+    /// the accepted parts in linear order, and `core/api` assembles and
+    /// picks the latest complete rotation.
+    ///
+    /// `replaces` (G-53r-2, TL): the control-log handle of the sync secret
+    /// this rotation replaces, the same in every part of one rotation (a
+    /// rotation whose parts disagree counts for nothing:
+    /// [`State::secret_rotations`]). A joiner whose link's secret has that
+    /// handle knows, from a verified record, that its link no longer works.
+    /// Required: no released build wrote rotations before it.
     SecretRotation {
         rotation: RecordId,
         part: u8,
         parts: u8,
         sealed: Vec<u8>,
+        replaces: [u8; 32],
     },
     /// G-52: the owner changes the server's age limit. Body: `min u8`, one
     /// of 0, 16 and 18; anything else doesn't parse. 18 only from an owner
@@ -303,8 +311,8 @@ impl Action {
             Action::ServerIcon { icon: None } => vec![0, 0],
             Action::ServerIcon { icon: Some(icon) } => [vec![0, icon.kind.byte()], icon.bytes.clone()].concat(),
             Action::ServerDescription { text } => [vec![0], text.as_bytes().to_vec()].concat(),
-            Action::SecretRotation { rotation, part, parts, sealed } => {
-                [rotation.as_bytes().as_slice(), &[*part, *parts], sealed].concat()
+            Action::SecretRotation { rotation, part, parts, sealed, replaces } => {
+                [rotation.as_bytes().as_slice(), &[*part, *parts], sealed, replaces].concat()
             }
             Action::ServerAgeLimit { min } => vec![*min],
             Action::Leave { cut } => {
@@ -426,12 +434,14 @@ impl Action {
             // T17: records already checked the header (part < parts <= 32).
             Kind::SecretRotation => {
                 let (rotation, rest) = body.split_at_checked(32)?;
-                let [part, parts, sealed @ ..] = rest else { return None };
+                let [part, parts, rest @ ..] = rest else { return None };
+                let (sealed, replaces) = rest.split_at_checked(rest.len().checked_sub(32)?)?;
                 Some(Action::SecretRotation {
                     rotation: id(rotation)?,
                     part: *part,
                     parts: *parts,
                     sealed: sealed.to_vec(),
+                    replaces: replaces.try_into().ok()?,
                 })
             }
             Kind::ServerAgeLimit => match body {
@@ -960,7 +970,9 @@ pub struct State {
     /// G-51: the latest accepted description in linear order; `None` when
     /// cleared or never set.
     pub server_description: Option<String>,
-    /// T17: accepted `SecretRotation` parts, in linear order.
+    /// T17: accepted `SecretRotation` parts, in linear order. G-53r-2: the
+    /// parts of a rotation (one author, one rotation ID) that don't all name
+    /// the same `replaces` are left out, every one of them.
     pub secret_rotations: Vec<RecordId>,
     /// G-52: the latest accepted age limit in linear order (0, 16 or 18);
     /// `None` keeps the genesis value.
@@ -1256,6 +1268,29 @@ fn apply(state: &mut State, record: &Record, action: &Action) -> Option<(Actor, 
     }
 }
 
+/// G-53r-2: leaves out every part of a rotation (one author, one rotation ID)
+/// whose parts don't all name the same `replaces`. Shared by the reference
+/// run and the incremental resolver, so both agree.
+pub(crate) fn drop_split_rotations<'a>(ids: &mut Vec<RecordId>, record: impl Fn(&RecordId) -> Option<&'a Record>) {
+    let key = |id: &RecordId| {
+        let record = record(id)?;
+        match Action::from_record(record)? {
+            Action::SecretRotation { rotation, replaces, .. } => Some(((record.author(), rotation), replaces)),
+            _ => None,
+        }
+    };
+    let mut named: HashMap<(PublicKey, RecordId), [u8; 32]> = HashMap::new();
+    let mut split: HashSet<(PublicKey, RecordId)> = HashSet::new();
+    for (group, replaces) in ids.iter().filter_map(key) {
+        if *named.entry(group).or_insert(replaces) != replaces {
+            split.insert(group);
+        }
+    }
+    if !split.is_empty() {
+        ids.retain(|id| key(id).is_none_or(|(group, _)| !split.contains(&group)));
+    }
+}
+
 /// Applies an accepted rename or close: the latest rename in linear order
 /// counts.
 fn apply_server(state: &mut State, record: &Record, action: &Action) {
@@ -1503,9 +1538,11 @@ fn resolve_set(by_id: &HashMap<RecordId, &Record>, order: Vec<RecordId>) -> Run 
                 })
                 .collect();
             let excluded = (0..order.len()).filter(|i| excluded[*i]).map(|i| order[i]).collect();
+            let mut state = pass.state;
+            drop_split_rotations(&mut state.secret_rotations, |id| by_id.get(id).copied());
             return Run {
                 order,
-                state: pass.state,
+                state,
                 excluded,
                 kick_targets,
                 revoke_targets,

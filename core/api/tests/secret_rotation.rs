@@ -39,6 +39,21 @@ fn rotations(world: &World, server: &ServerSummary) -> Vec<Record> {
     world.network.fetch(server_key(server)).into_iter().filter(|r| r.kind() == Kind::SecretRotation).collect()
 }
 
+/// G-53r-2: the join's final answer (`joinServer` itself says "searching").
+fn joined_as(peer: &Peer, link: &str) -> JoinStatus {
+    peer.events.take();
+    peer.core.join_server(link).unwrap();
+    peer.events
+        .take()
+        .into_iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::JoinStatus(status) if !matches!(status, JoinStatus::Searching { .. }) => Some(status),
+            _ => None,
+        })
+        .expect("a final join status")
+}
+
 fn link(peer: &Peer, server: &ServerSummary) -> String {
     peer.core.list_servers().unwrap().into_iter().find(|s| s.id == server.id).unwrap().invite_link
 }
@@ -177,10 +192,10 @@ fn a_part_replaying_the_owners_rotation_id_spoils_nothing() {
     owner.core.kick_member(&server.id, &bob_id).unwrap();
     let owners = rotations(&world, &server);
     assert_eq!(owners.len(), 1);
-    let Some(authority::Action::SecretRotation { rotation, .. }) = authority::Action::from_record(&owners[0]) else {
+    let Some(authority::Action::SecretRotation { rotation, replaces, .. }) = authority::Action::from_record(&owners[0]) else {
         panic!("a rotation part")
     };
-    let forged = authority::Action::SecretRotation { rotation, part: 0, parts: 1, sealed: vec![7; 200] };
+    let forged = authority::Action::SecretRotation { rotation, part: 0, parts: 1, sealed: vec![7; 200], replaces };
     let forged = authority::sign_control(&mallory, id, 2, control(&world), 2, &forged).unwrap();
     world.network.publish(&forged);
     let state = authority::resolve(id, &world.network.fetch(id));
@@ -219,10 +234,18 @@ fn only_a_join_through_an_older_invite_rotates() {
     carol.core.sync_now().unwrap();
     assert_eq!(link(&carol, &server), link(&owner, &server));
 
-    // Dave joins through the server's first invite, made before it: the
-    // owner rotates to include him.
+    // Dave holds the server's first link, from before the rotation: its
+    // secret was rotated away, so it no longer works (T17 Q3, G-53r-2).
     let (dave, _, _) = person(&world, "Dave");
-    dave.core.join_server(&server.invite_link).unwrap();
+    let old = joined_as(&dave, &server.invite_link);
+    assert!(matches!(old, JoinStatus::Invalid { .. }), "{old:?}");
+    assert!(dave.core.list_servers().unwrap().is_empty());
+    owner.core.sync_now().unwrap();
+    assert_eq!(rotations(&world, &server).len(), 1);
+
+    // The same first invite, re-issued with the new secret, is made before
+    // the rotation: the owner rotates to include him.
+    dave.core.join_server(&link(&owner, &server)).unwrap();
     owner.core.sync_now().unwrap();
     assert_eq!(rotations(&world, &server).len(), 2);
     dave.core.sync_now().unwrap();
@@ -371,4 +394,179 @@ fn a_future_dated_leave_still_rotates_a_day_after_it_arrives() {
     *world.clock.0.lock().unwrap() += api::ADMIN_LEAVE_ROTATE_MS / 2 + api::ADMIN_LEAVE_JITTER_MS;
     alice.core.sync_now().unwrap();
     assert_eq!(rotations(&world, &server).len(), 2, "a day after it arrived, whatever it says");
+}
+
+/// G-53r-2 (TL decision, SL and PO sign-off): after a kick rotated the
+/// secret, the kicked member's old link answers the plain `invalid`, never
+/// `removed`, whether the kick was kept or undone: only a log under the
+/// current secret judges the kick. With the current link, a kept kick says
+/// `removed` and an undone one lets them back. A fresh joiner with the
+/// current link, right after the kick with nothing posted since, joins.
+#[test]
+fn an_old_link_after_a_rotation_is_invalid_and_only_the_current_link_judges_the_kick() {
+    let world = World::new();
+    let [(owner, _, _), (alice, _, _), (bob, _, bob_id)] = team(&world);
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    joined_as(&alice, &server.invite_link);
+    joined_as(&bob, &server.invite_link);
+    owner.core.sync_now().unwrap();
+    owner.core.kick_member(&server.id, &bob_id).unwrap();
+    assert_eq!(rotations(&world, &server).len(), 1);
+    bob.core.sync_now().unwrap();
+    assert!(bob.core.list_servers().unwrap().is_empty());
+    let current = link(&owner, &server);
+    assert_ne!(current, server.invite_link);
+
+    // A fresh joiner with the current link, nothing written since the
+    // rotation: the kick logic runs as usual, and they're in.
+    let (carol, _, _) = person(&world, "Carol");
+    let joined = joined_as(&carol, &current);
+    assert!(matches!(joined, JoinStatus::Joined { .. }), "{joined:?}");
+
+    // The kick stands. Old link: invalid, not removed. Current: removed.
+    let old = joined_as(&bob, &server.invite_link);
+    assert!(matches!(old, JoinStatus::Invalid { .. }), "{old:?}");
+    let now = joined_as(&bob, &current);
+    assert!(matches!(now, JoinStatus::Removed { .. }), "{now:?}");
+    assert!(bob.core.list_servers().unwrap().is_empty());
+
+    // Undone. Old link: still invalid, never removed. Current: back in.
+    owner.core.undo_kick(&server.id, &bob_id).unwrap();
+    let old = joined_as(&bob, &server.invite_link);
+    assert!(matches!(old, JoinStatus::Invalid { .. }), "{old:?}");
+    assert!(bob.core.list_servers().unwrap().is_empty());
+    let current = link(&owner, &server);
+    let back = joined_as(&bob, &current);
+    assert!(matches!(back, JoinStatus::Joined { .. }), "{back:?}");
+    assert_eq!(bob.core.list_servers().unwrap().len(), 1);
+}
+
+/// G-53r-2 (TL): two rotations, S0 -> R1 -> R2. Links on S0 and on S1 both
+/// answer `invalid` (each was replaced by a verified rotation); the current
+/// one joins.
+#[test]
+fn every_link_a_rotation_chain_replaced_is_invalid() {
+    let world = World::new();
+    let [(owner, _, _), (alice, _, alice_id), (bob, _, bob_id)] = team(&world);
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    joined_as(&alice, &server.invite_link);
+    joined_as(&bob, &server.invite_link);
+    owner.core.sync_now().unwrap();
+    let s0 = server.invite_link.clone();
+    owner.core.kick_member(&server.id, &bob_id).unwrap();
+    let s1 = link(&owner, &server);
+    alice.core.sync_now().unwrap();
+    owner.core.kick_member(&server.id, &alice_id).unwrap();
+    let s2 = link(&owner, &server);
+    assert_eq!(rotations(&world, &server).len(), 2);
+    assert!(s0 != s1 && s1 != s2);
+
+    let (dave, _, _) = person(&world, "Dave");
+    for old in [&s0, &s1] {
+        let status = joined_as(&dave, old);
+        assert!(matches!(status, JoinStatus::Invalid { .. }), "{status:?}");
+        assert!(dave.core.list_servers().unwrap().is_empty());
+    }
+    let status = joined_as(&dave, &s2);
+    assert!(matches!(status, JoinStatus::Joined { .. }), "{status:?}");
+}
+
+/// G-53r-2, SL condition 4: a holder serves the old secret's prefix but
+/// withholds the rotation. With no evidence of it, the kick in the prefix
+/// still blocks: the old link never reaches `Joined`, for a kept kick or an
+/// undone one (the undo is under the new secret only).
+#[test]
+fn a_withheld_rotation_never_lets_the_old_link_in() {
+    let world = World::new();
+    let [(owner, _, _), (alice, _, _), (bob, _, bob_id)] = team(&world);
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    joined_as(&alice, &server.invite_link);
+    joined_as(&bob, &server.invite_link);
+    owner.core.sync_now().unwrap();
+    owner.core.kick_member(&server.id, &bob_id).unwrap();
+    // The old secret's prefix, as a holder hands it out minus the rotation.
+    let holder = Arc::new(LoopbackNetwork::new());
+    for record in world.network.fetch(server_key(&server)) {
+        if record.kind() != Kind::SecretRotation {
+            holder.publish(&record);
+        }
+    }
+    owner.core.undo_kick(&server.id, &bob_id).unwrap();
+
+    let bob_there = world.peer_on(holder.clone(), bob.secrets.clone(), None, Arc::new(GroupKeysCipher::locked()));
+    assert_eq!(bob_there.core.get_identity().unwrap().unwrap().id, bob_id);
+    let status = joined_as(&bob_there, &server.invite_link);
+    assert!(!matches!(status, JoinStatus::Joined { .. }), "the old link got in: {status:?}");
+    assert!(bob_there.core.list_servers().unwrap().is_empty());
+}
+
+/// G-53r-2 (TL and SL): authority can't check `replaces` (it holds no
+/// secrets), so members do. A moderator on a modified client signs a
+/// well-sealed rotation whose `replaces` names a handle nobody held (here,
+/// its own new secret's). Authority accepts it, but no member moves to it,
+/// each counts it once in `exportDiagnostics`, and the joiner's verdict is
+/// unchanged: the current link still joins.
+#[test]
+fn a_rotation_naming_a_secret_nobody_held_moves_nobody() {
+    let world = World::new();
+    let [(owner, _, _), (alice, _, _), _] = team(&world);
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let id = server_key(&server);
+    alice.core.join_server(&server.invite_link).unwrap();
+    let mallory = records::SigningKey::from_bytes(&[66; 32]);
+    let mallory_key = PublicKey::from_bytes(mallory.verifying_key().to_bytes());
+    let invite = {
+        let link = server.invite_link.trim_start_matches("mvs://join/");
+        records::RecordId::from_bytes(hex::decode(link.split('/').nth(1).unwrap()).unwrap().try_into().unwrap())
+    };
+    let control = |world: &World| -> Vec<records::RecordId> {
+        let all = world.network.fetch(id);
+        let state = authority::resolve(id, &all);
+        let referenced: std::collections::BTreeSet<_> =
+            all.iter().filter(|r| state.accepted.contains(&r.id())).flat_map(|r| r.deps().to_vec()).collect();
+        let mut heads: Vec<_> =
+            all.iter().filter(|r| state.accepted.contains(&r.id()) && !referenced.contains(&r.id())).map(Record::id).collect();
+        heads.sort();
+        heads
+    };
+    let mut deps = control(&world);
+    deps.push(invite);
+    deps.sort();
+    deps.dedup();
+    let join = authority::sign_control(&mallory, id, 1, deps, 1, &authority::Action::Join { invite }).unwrap();
+    world.network.publish(&join);
+    owner.core.sync_now().unwrap();
+    owner.core.grant_role(&server.id, &hex::encode(mallory_key.as_bytes()), Role::Moderator).unwrap();
+    alice.core.sync_now().unwrap();
+    let before = link(&owner, &server);
+
+    let members = authority::resolve(id, &world.network.fetch(id)).members;
+    let (bodies, secret) =
+        groupkeys::Rotation::create_secret(id, mallory_key, 0, None, &members, &mut rand_core::OsRng).unwrap();
+    let own_handle = *sync::ServerSecret::from_bytes(*secret.as_bytes()).handle(sync::Scope::Control).as_bytes();
+    for (seq, body) in bodies.iter().enumerate() {
+        let (rotation, rest) = body.split_at(32);
+        let action = authority::Action::SecretRotation {
+            rotation: records::RecordId::from_bytes(rotation.try_into().unwrap()),
+            part: rest[0],
+            parts: rest[1],
+            sealed: rest[2..].to_vec(),
+            replaces: own_handle,
+        };
+        let part = authority::sign_control(&mallory, id, 2 + seq as u64, control(&world), 2, &action).unwrap();
+        world.network.publish(&part);
+    }
+    let state = authority::resolve(id, &world.network.fetch(id));
+    assert_eq!(state.secret_rotations.len(), bodies.len(), "authority accepts it: it can't check replaces");
+
+    for peer in [&owner, &alice] {
+        peer.core.sync_now().unwrap();
+        peer.core.sync_now().unwrap();
+        assert_eq!(link(peer, &server), before, "a member moved to a rotation naming a secret nobody held");
+        let report: serde_json::Value = serde_json::from_str(&peer.core.export_diagnostics().unwrap()).unwrap();
+        assert_eq!(report["secretRotationsIgnored"], 1);
+    }
+    let (carol, _, _) = person(&world, "Carol");
+    let joined = joined_as(&carol, &before);
+    assert!(matches!(joined, JoinStatus::Joined { .. }), "{joined:?}");
 }

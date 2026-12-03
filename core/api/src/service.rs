@@ -431,6 +431,10 @@ struct Inner {
     /// launch check runs or past its grace. Held like RU1: nothing signed,
     /// nothing synced, and the network not even started.
     update_hold: Option<UpdateHold>,
+    /// G-53r-2 (TL, SL): rotations this core didn't move to because their
+    /// `replaces` named no secret it held before them. Their count is in
+    /// `exportDiagnostics`; nothing else about them is kept or logged.
+    rotations_ignored: HashSet<RecordId>,
     /// G-48: delivers report boxes (sync); `None` without a network.
     report_net: Option<Arc<dyn crate::report::ReportNet>>,
     /// G-48: reports kept per server ([`MAX_STORED_REPORTS`]; lower only in
@@ -644,6 +648,69 @@ pub const ADMIN_LEAVE_ROTATE_MS: u64 = 24 * 60 * 60 * 1000;
 /// server, so several admins rarely rotate at once.
 pub const ADMIN_LEAVE_JITTER_MS: u64 = 6 * 60 * 60 * 1000;
 
+/// G-53r-2: the control-log handle of a server's sync secret (what a
+/// `SecretRotation` names in `replaces`). Never logged.
+fn control_handle(secret: &[u8; 32]) -> [u8; 32] {
+    *sync::ServerSecret::from_bytes(*secret).handle(sync::Scope::Control).as_bytes()
+}
+
+/// G-53r-2: one rotation's (author, rotation ID), its `replaces`, and its
+/// parts.
+type RotationGroup = ((PublicKey, RecordId), [u8; 32], Vec<Record>);
+
+/// G-53r-2 (TL, SL conditions 1 and 2): whether this link's secret, by its
+/// control handle, was rotated away for `me`. Then the link no longer works
+/// for me, whatever the log says about a kick: the kick and undo logic only
+/// judge a log under the current secret.
+/// - Only authority-accepted parts count (`secret_rotations`: a forged or
+///   voided part never does), in complete rotations that open, grouped by
+///   (author, rotation) as `current_secret_rotation` does.
+/// - Only the current chain counts: the latest complete rotation in linear
+///   order (the one members move to) and the ones it names as `prev`, back
+///   to epoch 0. A concurrent rotation that lost names nothing current.
+/// - Rotated away: a rotation on that chain names `handle` in `replaces`,
+///   and the latest one isn't sealed for me. If it is, I move to it once in
+///   (a restore from an older backup, a member offline through it).
+/// - A withheld rotation leaves no evidence, and the old secret still opens
+///   nothing current.
+fn rotated_away(view: &ServerView, cipher: &dyn GroupCipher, me: &PublicKey, handle: &[u8; 32]) -> bool {
+    let by_id: HashMap<RecordId, &Record> = view.records.iter().map(|r| (r.id(), r)).collect();
+    // (author, rotation) -> its `replaces` and parts, ordered by where each
+    // group's latest part sits in linear order.
+    let mut groups: Vec<RotationGroup> = Vec::new();
+    for record in view.state.secret_rotations.iter().filter_map(|id| by_id.get(id)) {
+        let Some(Action::SecretRotation { rotation, replaces, .. }) = Action::from_record(record) else { continue };
+        let key = (record.author(), rotation);
+        match groups.iter().position(|(k, _, _)| *k == key) {
+            Some(at) => {
+                let mut group = groups.remove(at);
+                group.2.push((*record).clone());
+                groups.push(group);
+            }
+            None => groups.push((key, replaces, vec![(*record).clone()])),
+        }
+    }
+    let opened: Vec<(crate::ports::OpenedSecret, [u8; 32])> = groups
+        .iter()
+        .filter_map(|(_, replaces, parts)| cipher.open_secret(view.id, parts).ok().map(|o| (o, *replaces)))
+        .collect();
+    let Some((latest, _)) = opened.last() else { return false };
+    if latest.recipients.contains(me) {
+        return false;
+    }
+    // The chain, from the latest back through `prev` (bounded: each step is
+    // a different rotation).
+    let mut at = opened.last();
+    for _ in 0..opened.len() {
+        let Some((rotation, replaces)) = at else { break };
+        if replaces == handle {
+            return true;
+        }
+        at = rotation.prev.and_then(|prev| opened.iter().rev().find(|(o, _)| o.rotation == prev));
+    }
+    false
+}
+
 /// T17: the rotation whose secret this device moved to, per server.
 fn secret_rotation_key(server: ServerId) -> String {
     format!("secret-rotation/{}", hex::encode(server.as_bytes()))
@@ -784,6 +851,7 @@ impl Core {
             typing: typing::Typing::default(),
             update_required: None,
             update_hold: None,
+            rotations_ignored: HashSet::new(),
             report_net: None,
             report_store_cap: MAX_STORED_REPORTS,
             key_pending: Vec::new(),
@@ -3441,6 +3509,7 @@ impl Core {
             "exportedAtMs": crate::netdiag::rounded_time(self.ports.clock.now_ms()),
             "hasIdentity": inner.me.is_some(),
             "network": crate::netdiag::network_json(&self.ports.network.net_counters()),
+            "secretRotationsIgnored": inner.rotations_ignored.len(),
             "servers": inner.db.servers()?.len(),
             "storageBytes": crate::netdiag::rounded_storage(inner.db.size_bytes()?),
         });
@@ -4811,13 +4880,71 @@ impl Inner {
         if let Some((opened, last_part)) = &current {
             let seen = self.db.get(&secret_rotation_key(server))?.is_some_and(|v| v == opened.rotation.as_bytes());
             if !seen {
-                self.move_to_secret(ports, server, (opened, *last_part), events)?;
+                if self.replaces_a_secret_i_held(&*ports.cipher, server, opened, *last_part)? {
+                    self.move_to_secret(ports, server, (opened, *last_part), events)?;
+                } else if self.rotations_ignored.insert(opened.rotation) {
+                    // Counts only: no secret, handle or rotation in the log.
+                    tracing::warn!(target: "mvs::rotation", "a rotation named a secret this device didn't hold: not moving");
+                }
             }
         }
         if self.secret_rotation_due(server, current.as_ref())? {
             self.rotate_secret(ports, server, current.as_ref().map(|(opened, _)| opened), events)?;
         }
         Ok(())
+    }
+
+    /// G-53r-2 (TL and SL): a member moves to a rotation only when its
+    /// `replaces` is the control handle of a secret held before it: the one
+    /// this device syncs on, one it kept from an earlier move, or the secret
+    /// of the rotation it names as `prev` (opened here: a member offline
+    /// through several rotations). Authority can't check this (it holds no
+    /// secrets); a part naming anything else, its own new secret included,
+    /// moves nobody.
+    fn replaces_a_secret_i_held(
+        &self,
+        cipher: &dyn GroupCipher,
+        server: ServerId,
+        opened: &crate::ports::OpenedSecret,
+        last_part: RecordId,
+    ) -> CoreResult<bool> {
+        let log = self.logs.get(&server).ok_or(ErrorCode::Internal)?;
+        // Not sealed for me: there's nothing to move to (`move_to_secret`
+        // does nothing), so nothing to judge either.
+        let Some(new) = &opened.secret else { return Ok(true) };
+        let Some(Action::SecretRotation { replaces, .. }) =
+            log.records.iter().find(|r| r.id() == last_part).and_then(Action::from_record)
+        else {
+            return Ok(false);
+        };
+        let held = self.secret(server)?;
+        // Already on it (joined or restored with the current link).
+        if held.as_ref().is_some_and(|held| **held == **new) {
+            return Ok(true);
+        }
+        if held.is_some_and(|held| control_handle(&held) == replaces) {
+            return Ok(true);
+        }
+        let me = self.me.as_ref().ok_or(ErrorCode::NotFound)?;
+        let key = *me.identity.storage_key().expose_secret();
+        let kept = self.db.load_previous_server_secrets(&key, server)?;
+        if kept.iter().any(|kept| control_handle(&kept.secret) == replaces) {
+            return Ok(true);
+        }
+        let Some(prev) = opened.prev else { return Ok(false) };
+        let accepted = &log.resolver.state().secret_rotations;
+        let mut by_author: BTreeMap<PublicKey, Vec<Record>> = BTreeMap::new();
+        for id in accepted {
+            let Some(part) = log.records.iter().find(|r| r.id() == *id) else { continue };
+            if matches!(Action::from_record(part), Some(Action::SecretRotation { rotation, .. }) if rotation == prev) {
+                by_author.entry(part.author()).or_default().push(part.clone());
+            }
+        }
+        Ok(by_author.values().any(|parts| {
+            cipher
+                .open_secret(server, parts)
+                .is_ok_and(|p| p.rotation == prev && p.secret.as_ref().is_some_and(|s| control_handle(s) == replaces))
+        }))
     }
 
     /// Whether I should rotate `server`'s secret now. Writing is behind
@@ -4930,6 +5057,9 @@ impl Inner {
         events: &mut Events,
     ) -> CoreResult<()> {
         let members = self.view(server)?.state.members.clone();
+        // G-53r-2: every part names the control handle of the secret this
+        // device syncs on now, the one the rotation replaces.
+        let replaces = control_handle(&*self.secret(server)?.ok_or(ErrorCode::Internal)?);
         let (epoch, prev) = match current {
             Some(opened) => (opened.epoch.checked_add(1).ok_or(ErrorCode::Internal)?, Some(opened.rotation)),
             None => (0, None),
@@ -4941,7 +5071,13 @@ impl Inner {
             let (rotation, rest) = body.split_at_checked(32).ok_or(ErrorCode::Internal)?;
             let [part, parts, sealed @ ..] = rest else { return Err(ErrorCode::Internal.into()) };
             let rotation = RecordId::from_bytes(rotation.try_into().map_err(|_| ErrorCode::Internal)?);
-            actions.push(Action::SecretRotation { rotation, part: *part, parts: *parts, sealed: sealed.to_vec() });
+            actions.push(Action::SecretRotation {
+                rotation,
+                part: *part,
+                parts: *parts,
+                sealed: sealed.to_vec(),
+                replaces,
+            });
         }
         for action in &actions {
             self.publish_control(ports, server, action)?;
@@ -6870,6 +7006,14 @@ impl Inner {
         let Some(view) = ServerView::build(server, &log) else {
             return Ok(JoinStatus::Invalid { link });
         };
+        // G-53r-2: first, before the close, kick and undo logic: a link whose
+        // secret a verified rotation replaced no longer works (T17 Q3). It is
+        // the plain `invalid`, like any other bad link (SL condition 3), and
+        // the log says "rotated" only.
+        if rotated_away(&view, &*ports.cipher, &me.key(), &control_handle(secret)) {
+            tracing::info!(target: "mvs::join", "join: the link's secret was rotated");
+            return Ok(JoinStatus::Invalid { link });
+        }
         // Server lifecycle: an old invite (or a stale peer) for a server its
         // owner closed. Its genesis and close say so: closed, not unknown.
         if view.state.closed.is_some() {
@@ -8415,5 +8559,20 @@ impl Core {
             updates.wake();
             self.emit(vec![Event::UpdateRequired(UpdateRequired { version: now })]);
         }
+    }
+}
+
+#[cfg(test)]
+mod rotation_handle_tests {
+    use super::control_handle;
+
+    /// G-53r-2 (SL): `replaces` uses the wire's own derivation (sync's
+    /// control-log topic), never a second one; pinned.
+    #[test]
+    fn replaces_is_the_wire_control_handle() {
+        let secret = [0x44; 32];
+        let wire = sync::ServerSecret::from_bytes(secret).handle(sync::Scope::Control);
+        assert_eq!(control_handle(&secret), *wire.as_bytes());
+        assert_eq!(hex::encode(control_handle(&secret)), "d994f74f15176ffec7e2bfb89304f9d9c8e9d2368e3be809b83456a0664f7eaf");
     }
 }

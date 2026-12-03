@@ -61,6 +61,7 @@ T17 closes that: after a kick, the remaining members move to a new secret the ki
 - **Serving rule (new):** after a rotation, the old secret serves only a **frozen prefix**: the logs up to and including the rotation record, never anything signed after it. A member who was offline can still fetch the rotation (sealed to them) with the old secret. The kicked member gains nothing new.
 - **Q2, the switch:** members keep fetching on the old secret until every member they can see has posted under the new one, capped at 7 days.
 - **Q3, invites:** re-issue every open invite on rotation, with a notice to owners and admins to re-share links. Old links stop working.
+  - **G-53r-2 (TL, SL and PO, 0.7.0):** each `SecretRotation` part ends in `replaces`, the control-log handle of the secret it replaces. It's required, since no released build wrote rotations before it. A joiner whose link's secret was replaced by a complete, accepted rotation that left it out gets the plain `invalid`, never `removed`, whether a kick in the old prefix was kept or undone. A member let back rejoins with the owner's current link (the owner's `kick.undo.reinvite` toast).
 - **Q4, scope:** a kick or a leave triggers a rotation; a revoke doesn't.
 - **Q5, size:** M.
 - **Gate (replaced by the PO's rule):** no blocking gate. The rotation happens at once on a kick. `lv:1` (the first use of the `lv:N` scheme) only **reports** who needs updating (`getUpdateNeeded(serverId, 'lv:1')`).

@@ -918,6 +918,9 @@ pub struct OpenedSecret {
     /// The rotation's ID (every part names it; a later one's `prev`).
     pub rotation: records::RecordId,
     pub epoch: u64,
+    /// The rotation it replaces (`None` for epoch 0: the server's first
+    /// secret).
+    pub prev: Option<records::RecordId>,
     /// Whom it was sealed for.
     pub recipients: BTreeSet<PublicKey>,
     /// Mine, if I'm a recipient. Never logged or put in an event.

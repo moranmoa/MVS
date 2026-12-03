@@ -20,6 +20,7 @@ mod devicelink;
 mod db;
 mod dispatch;
 mod gate;
+pub mod heldnet;
 pub mod invite_link;
 mod model;
 pub mod netdiag;
@@ -50,7 +51,7 @@ pub use gate::MemberGate;
 pub use ports::{
     CipherError, CipherOutcome, Clock, CollectingSink, EventSink, FixedClock, GroupCipher,
     LoopbackNetwork, Network, Opened, OpenedSecret, PendingGroupKeys, PreviousSecret, Ports, Reach, RelayPresence,
-    RelayStat, SharedSecrets,
+    RelayStat, ServerPresence, SharedSecrets,
     SystemClock,
 };
 pub use rekey::{JOIN_REKEY_BURST, JOIN_REKEY_REFILL_MS};

@@ -108,6 +108,10 @@ impl UpdateDirs {
     pub fn flags_file(&self) -> PathBuf {
         self.state.join("flags.json")
     }
+    /// The launch gate's memory (`launch::LaunchRecord`): this device's own.
+    pub fn launch_file(&self) -> PathBuf {
+        self.state.join("launch.json")
+    }
     pub fn downloads(&self) -> PathBuf {
         self.state.join("downloads")
     }

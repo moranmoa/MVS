@@ -139,7 +139,7 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - `bad-request`: the emoji fails the check, or it would be my 11th emoji on this message.
     - `not-found`: no such message I can see, or it is deleted.
     - `not-allowed`: I can't write in that channel now (the same rule as a message).
-    - `update-needed`: a current member's latest profile post lacks `reactions-v1`. `getUpdateNeeded(serverId, "reactions-v1")` says who.
+    - Never `update-needed` (#700 §3.2, from 0.7.0, which is required). `getUpdateNeeded(serverId, "reactions-v1")` still lists members whose latest profile post lacks the cap, for information.
     - `rate-limited`: 30 reaction records of mine in this channel within a minute.
   - **Record:** `Kind::Reaction = 21`, channel scope, at most 256 bytes. Authority judges it like a `Message` (any member; a kick's cut voids it the same way). The body is sealed with the channel key over a fixed 66-byte plaintext, so its length doesn't give the emoji away. The plaintext is `target (32) ‖ op (1 = add, 0 = remove) ‖ len u8 ‖ emoji ‖ zero padding`. On open, it's refused when:
     - `len` is over 32;
@@ -162,11 +162,11 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - An add is ignored while the author already has 10 emoji on that message; a removal frees a place.
     - There's no per-message cap in the state, so one member can't lock a message.
   - **Known residual:** with more than 20 distinct emoji on a message, the rarest drop out of view (not out of state). One member can add at most 10.
-  - **Rollout:** a `reactions-v1` cap in profile posts (above). An older core refuses kind 21 and would stall on every channel record after one, so nobody reacts until every current member posts the cap. The release that reads kind 21 also posts it.
+  - **Rollout:** a `reactions-v1` cap in profile posts (above). An older core refuses kind 21 and would stall on every channel record after one, so until 0.7.0 nobody reacted until every current member posted the cap; from 0.7.0 the cap is information only (#700 §3.2). The release that reads kind 21 also posts it.
   - **Known residual: late joiners on an old version.** Someone who joins later with a pre-reactions build meets the kind-21 records already there and stalls on that channel's log, as with lifecycle records (#229). The gate can't see them before they join, since their caps arrive only with their first profile post. A join can't be refused on version either: the core has no version field to check. So:
     - the release notes say reactions need everyone on that version;
     - the in-app updater (hourly check) narrows the window;
-    - once their profile post lacks the cap, `getUpdateNeeded(serverId, "reactions-v1")` names them, and new reactions wait for them again.
+    - once their profile post lacks the cap, `getUpdateNeeded(serverId, "reactions-v1")` names them. From 0.7.0 (#700 §3.2) reactions no longer wait for them: 0.7.0 is required, so a lagging core stalls only until its next update check.
 
 - Report to the owners (G-48; design `docs/design/report-to-owners.md`, with the Tech Lead's Amendment 1, the security lead's R1–R7 and the Product Owner's decisions):
   - `reportContent({ serverId, target, reason, text? })` returns `{ reportId, recipients }`.
@@ -232,7 +232,7 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - `bad-request`: the topic fails the rule.
     - `not-found`: an unknown or deleted channel.
     - `not-allowed`: I'm not the owner or an admin.
-    - `update-needed`: a current member's latest profile post lacks `channel-topic-v1`. `getUpdateNeeded(serverId, "channel-topic-v1")` says who. Clearing a topic that isn't set signs nothing, so it isn't gated.
+    - Never `update-needed` (#700 §3.2, from 0.7.0). `getUpdateNeeded(serverId, "channel-topic-v1")` still lists who lacks the cap, for information. Clearing a topic that isn't set signs nothing.
   - **Record:** `Kind::ChannelTopic = 22`, control scope, at most 1057 bytes: `channel (32) ‖ history u8 (0, reserved for D30) ‖ topic UTF-8`. A body that fails the rule never parses, so it's never accepted.
   - **Authority:** the owner or an admin, on a live channel. It's privileged, so a revoke (the only demotion) or a kick voids the author's concurrent topics. The latest accepted topic in linear order counts, per channel, and deleting the channel drops it.
   - **Plaintext:** like channel names, topics sit unsealed in the control log, so every member can read them. An 18+ channel is listed only to members with an 18+ claim, and its topic with it; every output goes through one function (`ServerView::channels`). That hiding is display-only (GAP-22: a modified client reads it), so the UI says "visible to every member of the server".
@@ -642,7 +642,7 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - `setServerDescription(serverId, description)` returns the updated `ServerSummary`.
     - The text is trimmed; empty clears it. Otherwise up to 500 code points and 5 lines (`\n` only), with no `\r` or U+2028/2029, no blank first or last line, no two blank lines in a row, and no line ending in whitespace. Anything else is `bad-request`.
     - Shown as plain text with its line breaks (`white-space: pre-line`): never Markdown or links.
-  - Both commands: the owner or an admin only (`not-allowed`), `not-found` for a server I'm not in, and `update-needed` while a member's latest profile lacks `server-meta-v1` (`getUpdateNeeded(serverId, 'server-meta-v1')` lists who). Setting what's already set signs nothing.
+  - Both commands: the owner or an admin only (`not-allowed`), `not-found` for a server I'm not in. Never `update-needed` (#700 §3.2, from 0.7.0); `getUpdateNeeded(serverId, 'server-meta-v1')` still lists who lacks the cap, for information. Setting what's already set signs nothing.
   - `ServerSummary` gains `iconDataUrl?` and `description?` (additive; absent when unset). Any change, mine or read by sync, fires `server.updated`. It's never unread, a mention or a notice.
   - Plaintext inside the server, like the name: every member, or a modified client, can read them (GAP-22).
 - `JoinStatus` gains `{ phase: 'removed', link }` (the UI string `join.removed`): I was kicked from this server and not let back (`undoKick`). It's final, like `closed`: the join stops, nothing is signed or stored, and the server's subscription is closed again. It comes before the age gate. It tells me only what I already know, that my own account was removed; it carries no server name, ID or member, and someone else with the same link joins as usual. A restore treats it as a definite answer (the log holds the accepted kick). Before, this was `invalid`.
@@ -690,16 +690,22 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - `relayHealth(serverId)` returns `{ countBucket: 0–5 | '6+', colour: 'good' | 'fair' | 'low', measuring }` or `null`.
     - It's `null` for anyone below admin (SL condition 1, enforced here), with no relay data (no R1, or an older sync), or before the first tick.
     - It's always the last tick's snapshot, never a fresh computation, so reopening a server can't bypass the tick (SL).
-  - **The count:** this server's current members (not me) whose relay offer sync holds now, capped at 6+.
+  - **The count:** this server's current members (not me) whose relay offer sync saw in this or the previous 10-minute bucket, capped at 6+.
   - **The states:**
-    - good: at least 6 of them at ≥95% (137 of the last 144 ten-minute buckets);
+    - good: at least 6 of them that are current now and were present in ≥95% of the buckets this computer observed the server in during the last 24 h (PO on #686: off, asleep or offline time counts for nothing; integers: present × 100 ≥ 95 × observed);
     - low: 0–2;
     - fair: otherwise.
-    - measuring: sync's data covers under 24 h. It blocks only good, so good shows as fair.
+    - measuring: fewer than 36 observed buckets (6 h) in the last 24 h. It blocks only good, so good shows as fair.
   - **The fixed tick (SL):** one read of `Network::relay_presence` per wall-clock 10-minute tick (the sync side is dev-sync's; no queries, RR3), and `relayHealth.changed { serverId, health }` to the owner and admins on that tick. Low shows on the next tick too.
   - **A visibility change** between ticks, such as a role change, sends only the last snapshot, or `health: null` to someone who lost the role. Nothing fresher.
   - No per-relay data ever leaves the core.
-  - **Collection scope (SL on #667):** each tick, the core sets `Network::set_relay_presence_scope` to the members (not kicked, not me) of the servers where I'm staff. Sync collects and keeps presence data only for them, drops it for anyone who leaves the scope, and an empty scope means nothing at all. It also deletes its log on sign-out. A closed server's snapshot is dropped.
+  - **Collection scope (SL on #667 and #686):** each tick, the core sets `Network::set_relay_presence_scope` to a map from each server where I'm staff to its members (not kicked, not me). `relay_presence` then answers per server: `ServerPresence { observedBuckets, relays: [{ member, current, presentObserved }] }`.
+    - Sync collects and keeps data only for the map. A relay's bits stay while it's a member of any server in the map, but they count against each server's own observed buckets.
+    - A server missing from the map drops its observed bits at once, and an empty map means nothing at all. A server where I just lost staff isn't read that tick.
+    - "Never set since start" isn't "empty": sync keeps its persisted log until the first call.
+    - A server that closes sends one `relayHealth.changed { health: null }` if its chip may be showing.
+    - The scope is set before the read in the same tick (TL on #684): sync answers nothing until its scope is first set, so the first tick after a start isn't blank.
+    - `Network::clear_relay_presence` deletes sync's presence log, memory and disk, at sign-out and when an identity is restored on this device (SL conditions on #684).
 - `syncNow()`: test-only until `sync` drives updates. It shouldn't ship in
   the UI.
 
@@ -750,7 +756,20 @@ plus a relaunch through the launcher.
 - `checkForUpdate` keeps working; it's what the banner's Try again calls.
 - **Residuals, accepted by the SL on #599:**
   - **Unreadable or missing `policy.json`:** it fails open. The version isn't required until the next accepted check (within minutes), and in that window an outdated core could run one sync round. Fail-closed would lock people out over a corrupt file, and only local file access can cause it. Network-side refusal is the backstop.
-  - **Startup:** the node starts just before the core reads `policy.json` and quiets it, so for a moment it may serve and store records. The core signs and publishes nothing in that window. Follow-up: start the node quiet.
+  - **Startup:** the node starts just before the core reads `policy.json` and quiets it, so for a moment it may serve and store records. The core signs and publishes nothing in that window. Follow-up: start the node quiet. *(Closed by the launch gate below: with updates on, the node doesn't start until the launch check settles, and a revoked version never starts it.)*
+
+**The launch gate** (`docs/design/always-required-update.md` §2, the SL's G1–G4 and E1–E2 on #700):
+- `getAppInfo` gains `updateHold: "checking" | "unverified" | null`, and the event `update.hold` `{ "reason": "checking" | "unverified" | null }` follows its changes.
+  - **`checking`:** from the start of a process with updates on, while the launch check runs, which is at once and at most `LAUNCH_CHECK_TIMEOUT` (15 s). A timeout counts as a failed check, never as up to date.
+  - **`unverified`:** the check failed and the last verified check is 7 days old or more, or the clock is behind what this device saw (before the last verified check, or more than a day before the newest signed `issuedAt`). The banner says "Can't check for updates", never that an update exists. Checks repeat every 15 minutes, and at once after `checkForUpdate` (Try again). The first one that verifies clears it.
+  - **`null`:** sync may start. Either the check verified, or it failed within the 7 days.
+- While it's set, it holds like RU1: every command that would sign answers `update-required`, nothing syncs, and the sync node **isn't started at all** (nothing dialled, gossiped or relayed). `mvs-core` starts it only when the hold clears.
+- A revocation gates at once, whatever the grace: `updateRequired` as above, and the node never starts.
+- **What counts as verified (G1):** a manifest validly signed for this channel whose `issuedAt` isn't below the highest one seen. An older one refreshes nothing.
+- **Expired manifests (E1, E2):** an expired one counts only up to its own expiry, so the grace runs out 7 days after it. Its revocations are kept. It never installs anything; for `checkForUpdate` and downloads it's still `check-clock`.
+- **Where it's kept (G4):** this device's own update state folder (`launch.json`: `lastVerifiedAt`, `highestIssuedAt`), never in a record or a sync payload. A first run, or a lost file, counts as verified at that moment: a reinstall resets the grace, which is accepted.
+- **A packaged build** (`MVS_APP_VERSION` set) that can't check, because it has no or a bad `--update-root`, is `unverified` for the whole run. This is decided at build time, not by a flag (SL).
+- After a failed background check (not only while required), the next one comes in 15 minutes rather than an hour.
 
 **Rules the core keeps:**
 - The first check runs once the UI is up (the first `markHealthy`, so the

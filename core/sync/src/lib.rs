@@ -30,6 +30,7 @@ mod announce;
 mod keyfile;
 mod limits;
 mod presence;
+mod relay_uptime;
 mod punch;
 mod backup;
 mod notice;
@@ -49,7 +50,9 @@ pub mod netstats;
 pub(crate) mod testutil;
 
 pub use access::{binding_message, Binder, Handle, ReadGate, ServerSecret};
-pub use node::{Access, Node, NodeConfig, NodeEvent, PortMapState, PresenceState, Reachability, Via, VoiceCall, VoicePath};
+pub use node::{Access, Node, NodeConfig, NodeEvent, MAX_UNKNOWN_KINDS_PER_SERVER, PortMapState, PresenceState, Reachability, Via, VoiceCall, VoicePath};
+/// Relay health (#663, #667): what [`Node::relay_presence`] returns.
+pub use relay_uptime::{RelayPresence, RelayStat};
 pub use voice_media::{VoiceFrame, MAX_OPUS as MAX_VOICE_OPUS};
 pub use records::{ChannelId, Record, RecordId, Scope, ServerId, Stub};
 pub use backup::MAX_BACKUP;

@@ -292,6 +292,32 @@ Kept simple and private: nothing here publishes who connects.
   are not written to disk. With NPM, the `access_log off;` line above does
   the same.
 
+### Known behaviour: downtime when the PC or Docker is off
+
+The live relays run on the owner's PC under Docker Desktop. **Downtime is
+expected** whenever that PC is off or asleep, or Docker Desktop stops (or
+crashes), and that is accepted: the network may be tested without a relay
+in those hours. This is a deliberate choice (owner, 2026-12-03): no
+auto-start, no watchdog, no outside probe, and no move to another host for
+now. Do not change Docker Desktop's settings to work around it.
+
+- `restart: unless-stopped` brings the relays back as soon as Docker Desktop
+  runs again; until then there is no relay at all.
+- Heavy Docker jobs on the same PC (Rust builds, e2e) share Docker Desktop's
+  WSL VM with the live relays. Run one at a time, so memory pressure does not
+  take Docker Desktop, and the relays, down with it.
+- **Every live test round records the relays' uptime and any recent downtime
+  first**, so a result is never compared across a restart unknowingly:
+
+  ```
+  docker inspect -f "{{.Name}} {{.State.StartedAt}} restarts={{.RestartCount}}" infra-relay-1 infra2-relay-1
+  docker logs -t infra-relay-1 | Select-String "stats uptime_secs" | Select-Object -Last 5
+  ```
+
+  A gap of more than one `STATS_INTERVAL_SECS` between stats lines, or an
+  `uptime_secs` that drops, marks downtime. Record the times and the uptime
+  only, never addresses or peer IDs.
+
 ### What reaches the disk
 
 No connection logs. At `RUST_LOG=info` the relay writes its startup lines

@@ -208,8 +208,10 @@ fn a_kicked_member_reacts_no_more_and_keeps_what_messages_keep() {
     assert_eq!(reactions(&r.owner, &r.channel, 0), [("👍".into(), 2, false)]);
 }
 
+/// #700 §3.2: reactions-v1 no longer blocks; `getUpdateNeeded` still names
+/// who's behind, for the owner's information.
 #[test]
-fn the_gate_waits_for_every_member_to_read_reactions() {
+fn reactions_dont_wait_for_members_on_older_versions() {
     let r = room();
     let key = server_key(&r.server);
     // A member on an older version (a fixed key) joins, with a profile
@@ -232,8 +234,8 @@ fn the_gate_waits_for_every_member_to_read_reactions() {
     r.world.network.publish(&profile(r#""server-lifecycle-v1""#, 2));
     r.guest.core.sync_now().unwrap();
     let before = signed(&r.world, &r.server);
-    assert_eq!(r.guest.core.react(&r.message.id, "👍", true).unwrap_err().code, ErrorCode::UpdateNeeded);
-    assert_eq!(signed(&r.world, &r.server), before, "nothing signed past the gate");
+    r.guest.core.react(&r.message.id, "👍", true).unwrap();
+    assert_eq!(signed(&r.world, &r.server), before + 1, "signed with an older member present");
     let old_id = hex::encode(old.verifying_key().to_bytes());
     assert_eq!(r.guest.core.get_update_needed(&r.server.id, Some("reactions-v1")).unwrap(), [old_id]);
     assert!(r.guest.core.get_update_needed(&r.server.id, None).unwrap().is_empty(), "lifecycle is open");
@@ -242,10 +244,10 @@ fn the_gate_waits_for_every_member_to_read_reactions() {
         ErrorCode::BadRequest,
         "only cap names it knows"
     );
-    // It updates: the gate opens.
+    // It updates: off the list.
     r.world.network.publish(&profile(r#""server-lifecycle-v1","reactions-v1""#, 3));
     r.guest.core.sync_now().unwrap();
-    r.guest.core.react(&r.message.id, "👍", true).unwrap();
+    assert!(r.guest.core.get_update_needed(&r.server.id, Some("reactions-v1")).unwrap().is_empty());
 }
 
 #[test]

@@ -31,7 +31,10 @@ struct Kept {
     previous: BTreeMap<ServerId, Vec<PreviousSecret>>,
     /// Invites to serve, by handle: the server, the publication, announce.
     invites: BTreeMap<[u8; 32], (ServerId, Vec<u8>, bool)>,
-    presence_scope: Option<BTreeSet<PublicKey>>,
+    presence_scope: Option<BTreeMap<ServerId, BTreeSet<PublicKey>>>,
+    /// `clear_relay_presence` was called while held: the node deletes the
+    /// log on disk too, so it is replayed before any newer scope.
+    clear_presence: bool,
     relay_only: Option<bool>,
     member_relay: Option<(bool, u32, bool)>,
     port_map: Option<bool>,
@@ -82,6 +85,9 @@ impl HeldNetwork {
         }
         for (handle, (server, publication, announce)) in &kept.invites {
             net.serve_invite(*server, *handle, publication, *announce);
+        }
+        if kept.clear_presence {
+            net.clear_relay_presence();
         }
         if let Some(scope) = &kept.presence_scope {
             net.set_relay_presence_scope(scope);
@@ -194,8 +200,14 @@ impl Network for HeldNetwork {
     fn relay_presence(&self) -> Option<RelayPresence> {
         self.with(|n| n.relay_presence(), |_| None)
     }
-    fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
-        self.with(|n| n.set_relay_presence_scope(members), |k| k.presence_scope = Some(members.clone()))
+    fn set_relay_presence_scope(&self, scope: &BTreeMap<ServerId, BTreeSet<PublicKey>>) {
+        self.with(|n| n.set_relay_presence_scope(scope), |k| k.presence_scope = Some(scope.clone()))
+    }
+    fn clear_relay_presence(&self) {
+        self.with(|n| n.clear_relay_presence(), |k| {
+            k.presence_scope = None;
+            k.clear_presence = true;
+        })
     }
     fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
         self.with(|n| n.set_previous_secrets(server, previous), |k| {
@@ -316,6 +328,12 @@ mod tests {
         fn put_backup(&self, _tag: [u8; 32], _blob: &[u8]) {
             self.push("put_backup".into());
         }
+        fn set_relay_presence_scope(&self, scope: &BTreeMap<ServerId, BTreeSet<PublicKey>>) {
+            self.push(format!("scope {}", scope.len()));
+        }
+        fn clear_relay_presence(&self) {
+            self.push("clear-presence".into());
+        }
     }
 
     fn server(n: u8) -> ServerId {
@@ -378,4 +396,21 @@ mod tests {
         assert!(spy.log().is_empty());
     }
 
+    #[test]
+    fn a_presence_clear_while_held_reaches_the_node_before_a_newer_scope() {
+        // Sign-out while held: the node must still delete its log on disk.
+        let held = HeldNetwork::new();
+        held.set_relay_presence_scope(&BTreeMap::from([(server(1), BTreeSet::new())]));
+        held.clear_relay_presence();
+        let spy = Arc::new(Spy::default());
+        held.attach(spy.clone());
+        assert_eq!(spy.log(), ["clear-presence"], "the cleared scope is not replayed");
+
+        let held = HeldNetwork::new();
+        held.clear_relay_presence();
+        held.set_relay_presence_scope(&BTreeMap::from([(server(1), BTreeSet::new())]));
+        let spy = Arc::new(Spy::default());
+        held.attach(spy.clone());
+        assert_eq!(spy.log(), ["clear-presence", "scope 1"]);
+    }
 }

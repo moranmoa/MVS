@@ -151,7 +151,13 @@ impl ChannelLog<'_> {
 
 pub struct Store {
     conn: Connection,
+    /// GAP-27: removed data may still be in the WAL (a reader kept the
+    /// checkpoint from truncating it); [`Store::retry_wipe`] tries again.
+    wipe_pending: bool,
 }
+
+/// How long a writer waits for a lock (rusqlite's default).
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Read access to one server's stored control log, for an [`Authorizer`]
 /// deciding about a channel record of that server.
@@ -211,7 +217,7 @@ impl Store {
     /// writer writes). Only the read methods work on it.
     pub fn open_read_only(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-        Ok(Self { conn: Connection::open_with_flags(path, flags)? })
+        Ok(Self { conn: Connection::open_with_flags(path, flags)?, wipe_pending: false })
     }
 
     pub fn in_memory() -> rusqlite::Result<Self> {
@@ -275,7 +281,52 @@ impl Store {
         if !has_stub {
             conn.execute_batch("ALTER TABLE records ADD COLUMN stub INTEGER NOT NULL DEFAULT 0")?;
         }
-        Ok(Self { conn })
+        Ok(Self { conn, wipe_pending: false })
+    }
+
+    /// GAP-27: removes everything `server` left in this store: every record
+    /// of its logs (stubs, its genesis and close too), their deps and heads,
+    /// and its remembered member addresses. secure_delete zeroes the freed
+    /// pages; the WAL copies go with a truncating checkpoint, now or, if a
+    /// reader holds the WAL, at a later [`Store::retry_wipe`]. Returns the
+    /// number of records removed. Server-list backups aren't per server:
+    /// the next one written replaces mine.
+    pub fn purge_server(&mut self, server: &ServerId) -> rusqlite::Result<usize> {
+        // A server's logs are `<server>/…`: the range ['<server>/', '<server>0').
+        let (from, to) = (format!("{server}/"), format!("{server}0"));
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM deps WHERE child IN (SELECT id FROM records WHERE log >= ?1 AND log < ?2)",
+            params![from, to],
+        )?;
+        let removed = tx.execute("DELETE FROM records WHERE log >= ?1 AND log < ?2", params![from, to])?;
+        tx.execute("DELETE FROM heads WHERE log >= ?1 AND log < ?2", params![from, to])?;
+        tx.execute("DELETE FROM peer_addrs WHERE server = ?1", [server.as_bytes().as_slice()])?;
+        tx.commit()?;
+        self.wipe_wal();
+        Ok(removed)
+    }
+
+    /// Truncates the WAL, so removed data leaves it now. Never waits: a
+    /// reader (the answering connection) that holds the WAL makes it busy,
+    /// and then [`Store::wipe_pending`] stays set for a retry. True if done.
+    fn wipe_wal(&mut self) -> bool {
+        let _ = self.conn.busy_timeout(std::time::Duration::ZERO);
+        let busy = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0));
+        let _ = self.conn.busy_timeout(BUSY_TIMEOUT);
+        self.wipe_pending = !matches!(busy, Ok(0));
+        !self.wipe_pending
+    }
+
+    /// Whether removed data may still be in the WAL.
+    pub fn wipe_pending(&self) -> bool {
+        self.wipe_pending
+    }
+
+    /// Tries the truncating checkpoint again if one was left busy (the node
+    /// calls this every round). True if nothing is left pending.
+    pub fn retry_wipe(&mut self) -> bool {
+        !self.wipe_pending || self.wipe_wal()
     }
 
     /// G-91: keeps a checked backup blob (`backup::check`) under `tag` if its
@@ -458,7 +509,7 @@ impl Store {
         Ok(self.log_of_id(id)?.is_some())
     }
 
-    fn log_of_id(&self, id: &RecordId) -> rusqlite::Result<Option<String>> {
+    pub(crate) fn log_of_id(&self, id: &RecordId) -> rusqlite::Result<Option<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT log FROM records WHERE id = ?1")?;
         stmt.query_row([&id.as_bytes()[..]], |r| r.get(0)).optional()
     }
@@ -593,9 +644,9 @@ impl Store {
         tx.commit()?;
         // B6-p: the old page images (with the body) leave the WAL now, not
         // at some later checkpoint; secure_delete zeroed them in the db.
-        // A reader holding the WAL can keep it from truncating: best effort,
-        // and the next prune tries again.
-        let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        // A reader holding the WAL keeps it from truncating: then it stays
+        // pending and is retried (GAP-27, SL on #715).
+        self.wipe_wal();
         Ok(true)
     }
 
@@ -644,6 +695,41 @@ impl Store {
         max_records: usize,
         max_bytes: usize,
     ) -> rusqlite::Result<(Vec<Stored>, bool)> {
+        self.missing(log, None, have, max_records, max_bytes)
+    }
+
+    /// T17 (S3, the frozen prefix): [`Store::missing_since`], limited to
+    /// `root`'s causal past plus `root` itself (`root` and every record it
+    /// reaches through its deps). Nothing if `root` isn't held in `log`. A
+    /// record concurrent with `root`, or after it, is never in the page,
+    /// whatever the requester's `have` says.
+    pub fn missing_in_past(
+        &self,
+        log: &str,
+        root: &RecordId,
+        have: &[RecordId],
+        max_records: usize,
+        max_bytes: usize,
+    ) -> rusqlite::Result<(Vec<Stored>, bool)> {
+        let held = self
+            .conn
+            .prepare_cached("SELECT 1 FROM records WHERE id = ?1 AND log = ?2")?
+            .query_row(params![&root.as_bytes()[..], log], |_| Ok(()))
+            .optional()?;
+        if held.is_none() {
+            return Ok((Vec::new(), false));
+        }
+        self.missing(log, Some(root), have, max_records, max_bytes)
+    }
+
+    fn missing(
+        &self,
+        log: &str,
+        root: Option<&RecordId>,
+        have: &[RecordId],
+        max_records: usize,
+        max_bytes: usize,
+    ) -> rusqlite::Result<(Vec<Stored>, bool)> {
         // `temp.have` belongs to this connection only, and each connection is
         // used by one thread at a time, so reusing it between calls is safe;
         // it is emptied first in case an earlier call failed half way.
@@ -656,17 +742,40 @@ impl Store {
                 insert.execute([&id.as_bytes()[..]])?;
             }
         }
-        let mut stmt = self.conn.prepare_cached(
-            "WITH RECURSIVE known(id) AS (
-                 SELECT r.id FROM records r JOIN temp.have h ON h.id = r.id
-                 UNION
-                 SELECT d.parent FROM deps d JOIN known k ON d.child = k.id
-             )
-             SELECT id, data, stub FROM records
-             WHERE log = ?1 AND id NOT IN known
-             ORDER BY seq",
-        )?;
-        let mut rows = stmt.query([log])?;
+        let mut stmt;
+        let mut rows = match root {
+            None => {
+                stmt = self.conn.prepare_cached(
+                    "WITH RECURSIVE known(id) AS (
+                         SELECT r.id FROM records r JOIN temp.have h ON h.id = r.id
+                         UNION
+                         SELECT d.parent FROM deps d JOIN known k ON d.child = k.id
+                     )
+                     SELECT id, data, stub FROM records
+                     WHERE log = ?1 AND id NOT IN known
+                     ORDER BY seq",
+                )?;
+                stmt.query([log])?
+            }
+            Some(root) => {
+                stmt = self.conn.prepare_cached(
+                    "WITH RECURSIVE known(id) AS (
+                         SELECT r.id FROM records r JOIN temp.have h ON h.id = r.id
+                         UNION
+                         SELECT d.parent FROM deps d JOIN known k ON d.child = k.id
+                     ),
+                     past(id) AS (
+                         SELECT ?2
+                         UNION
+                         SELECT d.parent FROM deps d JOIN past p ON d.child = p.id
+                     )
+                     SELECT id, data, stub FROM records
+                     WHERE log = ?1 AND id IN past AND id NOT IN known
+                     ORDER BY seq",
+                )?;
+                stmt.query(params![log, &root.as_bytes()[..]])?
+            }
+        };
         let mut out = Vec::new();
         let mut bytes = 0;
         let mut more = false;
@@ -810,6 +919,64 @@ mod tests {
     use crate::testutil::{channel, control_by, genesis, message, message_chain, message_with_auth, naming, post, server};
     use crate::AcceptAll;
 
+    /// GAP-27: purging a server removes its records, deps, heads and
+    /// remembered members, and nothing of another server; its text is in
+    /// neither store.db nor store.db-wal, once a reader that held the WAL
+    /// lets go (the wipe stays pending until then).
+    #[test]
+    fn a_purged_server_leaves_nothing_in_the_db_or_the_wal() {
+        use crate::testutil::{genesis_of, post_saying};
+        let dir = std::env::temp_dir().join(format!("sync-purge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let mut store = Store::open(&path).unwrap();
+        let marker = b"GAP27-MARKER-the-left-servers-text";
+        let g = genesis();
+        store.append(&g, &AcceptAll).unwrap();
+        let said = post_saying(1, &[g.id()], marker);
+        store.append(&said, &AcceptAll).unwrap();
+        let chain = message_chain(3, 0);
+        store.append_all(&chain, &AcceptAll).unwrap();
+        store.remember_peer(&server(), b"peer-a", &[7; 32], &["/ip4/192.168.1.2/tcp/4001".into()], 1).unwrap();
+        // Another server, kept.
+        let other = genesis_of(5, b"kept");
+        store.append(&other, &AcceptAll).unwrap();
+        store.remember_peer(&other.server(), b"peer-b", &[8; 32], &["/ip4/192.168.1.3/tcp/4001".into()], 1).unwrap();
+
+        let contains = |bytes: &[u8]| bytes.windows(marker.len()).any(|w| w == marker);
+        let on_disk = |file: &str| contains(&std::fs::read(dir.join(file)).unwrap_or_default());
+        assert!(on_disk("store.db") || on_disk("store.db-wal"), "the marker was written");
+
+        // A reader in the middle of a read holds the WAL.
+        let reader = Store::open_read_only(&path).unwrap();
+        reader.conn.execute_batch("BEGIN; SELECT COUNT(*) FROM records;").unwrap();
+        assert_eq!(store.purge_server(&server()).unwrap(), 5);
+        assert!(store.wipe_pending(), "the reader keeps the WAL from truncating");
+        reader.conn.execute_batch("COMMIT").unwrap();
+        assert!(store.retry_wipe());
+        assert!(!store.wipe_pending());
+
+        let control = log_name(server(), Scope::Control);
+        assert_eq!(store.count(&control).unwrap(), 0);
+        assert_eq!(store.count(&chan()).unwrap(), 0);
+        assert!(store.heads(&control).unwrap().is_empty() && store.heads(&chan()).unwrap().is_empty());
+        assert!(!store.has(&g.id()).unwrap() && !store.has(&said.id()).unwrap());
+        let deps: i64 = store.conn.query_row("SELECT COUNT(*) FROM deps", [], |r| r.get(0)).unwrap();
+        assert_eq!(deps, 0, "the chain's deps went with it");
+        let peers = store.remembered_peers(1, REMEMBERED_TTL).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].0, other.server());
+        assert!(store.has(&other.id()).unwrap(), "another server's records stay");
+
+        for file in ["store.db", "store.db-wal"] {
+            assert!(!on_disk(file), "{file} still holds the marker");
+        }
+        drop(reader);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Relay-down resilience: a member's row replaces its last, keeps at
     /// most 8 addresses, the table keeps the 256 most recently seen, and rows
     /// go when forgotten, purged or past 30 days.
@@ -866,6 +1033,39 @@ mod tests {
         store.append(&message(0, &[], 0), &AcceptAll).unwrap();
         assert_eq!(store.count(&log_name(server(), Scope::Control)).unwrap(), 2);
         assert_eq!(store.count(&chan()).unwrap(), 1);
+    }
+
+    /// T17 (S3): the frozen prefix is exactly the rotation record's causal
+    /// past plus the record: never a record concurrent with it or after it,
+    /// never another log's, whatever the requester says it has.
+    #[test]
+    fn the_frozen_prefix_is_the_rotations_causal_past_only() {
+        let mut store = Store::in_memory().unwrap();
+        let control = log_name(server(), Scope::Control);
+        let g = genesis();
+        let p1 = post(1, &[g.id()]);
+        let rotation = post(2, &[p1.id()]);
+        let concurrent = post(3, &[p1.id()]);
+        let after = post(4, &[rotation.id(), concurrent.id()]);
+        for record in [&g, &p1, &rotation, &concurrent, &after] {
+            assert_eq!(store.append(record, &AcceptAll).unwrap(), Append::Added);
+        }
+        store.append(&message(0, &[], 0), &AcceptAll).unwrap();
+        let ids = |page: (Vec<Stored>, bool)| page.0.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        let past = |have: &[RecordId]| ids(store.missing_in_past(&control, &rotation.id(), have, 100, 1 << 20).unwrap());
+        assert_eq!(past(&[]), [g.id(), p1.id(), rotation.id()]);
+        assert_eq!(past(&[g.id()]), [p1.id(), rotation.id()]);
+        // Claiming a later record (or the concurrent one) gets nothing new.
+        assert_eq!(past(&[after.id()]), Vec::<RecordId>::new());
+        assert_eq!(past(&[concurrent.id()]), [rotation.id()]);
+        // Paged like `missing_since`.
+        let (page, more) = store.missing_in_past(&control, &rotation.id(), &[], 2, 1 << 20).unwrap();
+        assert_eq!((page.len(), more), (2, true));
+        // A root not held in the log answers nothing (not the whole log).
+        assert!(store.missing_in_past(&control, &RecordId::from_bytes([5; 32]), &[], 100, 1 << 20).unwrap().0.is_empty());
+        assert!(store.missing_in_past(&chan(), &rotation.id(), &[], 100, 1 << 20).unwrap().0.is_empty());
+        // The full log still answers everything.
+        assert_eq!(store.missing_since(&control, &[], 100, 1 << 20).unwrap().0.len(), 5);
     }
 
     #[test]

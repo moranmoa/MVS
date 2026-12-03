@@ -34,6 +34,29 @@ use crate::voice::{self, VoiceNet};
 use updater::client::UpdateEvent;
 
 const DEFAULT_STORAGE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Latency (TL plan, 2026-12-03): a sync round phase that holds the core
+/// lock longer than this is logged (debug, `mvs::lock`).
+const SYNC_LOCK_SLOW_MS: u64 = 500;
+/// Latency: a step inside `run` (the member relay check) logged when it
+/// holds the lock longer than this.
+const SLOW_LOCK_STEP_MS: u64 = 250;
+
+/// Logs, on drop, a sync round phase that held the core lock for longer
+/// than [`SYNC_LOCK_SLOW_MS`]. Durations only.
+struct LockHold {
+    phase: &'static str,
+    since: std::time::Instant,
+}
+
+impl Drop for LockHold {
+    fn drop(&mut self) {
+        let held_ms = self.since.elapsed().as_millis() as u64;
+        if held_ms > SYNC_LOCK_SLOW_MS {
+            tracing::debug!(target: "mvs::lock", phase = self.phase, held_ms, "sync round held the core lock");
+        }
+    }
+}
 const KV_STORAGE_LIMIT: &str = "storage-limit";
 const KV_UPDATE_CHANNEL: &str = "update-channel";
 /// GAP-6r: `[1]` while relay-only is on. Per device, not per identity: it's
@@ -972,7 +995,12 @@ impl Core {
             let mut inner = self.lock();
             let result = f(&mut inner, &self.ports, &mut events);
             // Member relays: anything the command changed is announced.
+            let started = std::time::Instant::now();
             inner.check_member_relay(&self.ports, &mut events);
+            let relay_ms = started.elapsed().as_millis() as u64;
+            if relay_ms > SLOW_LOCK_STEP_MS {
+                tracing::debug!(target: "mvs::lock", relay_ms, "member relay check held the core lock");
+            }
             // G-81: my call changed: the frame gate and the node follow, the
             // gate first (SL on #554).
             if events.iter().any(|e| matches!(e, Event::CallState(_))) {
@@ -1561,9 +1589,16 @@ impl Core {
                 }
                 let fetched = self.open_and_fetch(server, &secret);
                 tracing::info!(target: "mvs::join", records = fetched.len(), "join: fetched the server's control log");
+                // Latency (TL plan): how long the join waits for the core lock,
+                // and how long its core work takes. Durations only.
+                let asked = std::time::Instant::now();
                 let status = self.run(|inner, ports, events| {
+                    let waited = asked.elapsed().as_millis() as u64;
+                    tracing::debug!(target: "mvs::join", lock_wait_ms = waited, "join: core lock taken");
                     inner.join(ports, server, invite, &secret, link, fetched, events)
                 })?;
+                let took = asked.elapsed().as_millis() as u64;
+                tracing::debug!(target: "mvs::join", run_ms = took, "join: core work done");
                 if matches!(status, JoinStatus::Removed { .. }) {
                     // Final for me: don't stay subscribed to the server.
                     self.close_candidate(server)?;
@@ -3044,9 +3079,11 @@ impl Core {
         self.backup_round();
         let servers = {
             let mut inner = self.lock();
+            let held = std::time::Instant::now();
             if inner.me.is_none() {
                 return Ok(());
             }
+            let _hold = LockHold { phase: "open", since: held };
             // A closed server is no longer synced.
             let mut servers = inner.db.servers()?;
             servers.retain(|s| inner.db.closed_at(*s).ok().flatten().is_none());
@@ -3069,6 +3106,7 @@ impl Core {
         let fetched: Vec<(ServerId, Vec<Record>)> =
             servers.into_iter().map(|s| (s, self.ports.network.fetch(s))).collect();
         self.run(|inner, ports, events| {
+            let _hold = LockHold { phase: "store", since: std::time::Instant::now() };
             let Some(me) = inner.me.as_ref() else { return Ok(()) };
             let me = me.key();
             // Closed servers past their 30 days: purged but for their
@@ -3092,10 +3130,18 @@ impl Core {
                 };
                 let topics_before = inner.view(server)?.state.topics.clone();
                 let mut changed = false;
+                let mut joins = 0usize;
                 for record in records {
                     if record.server() == server {
-                        changed |= inner.store(server, record)?;
+                        let join = record.kind() == Kind::Join && record.author() != me;
+                        let stored = inner.store(server, record)?;
+                        joins += usize::from(join && stored);
+                        changed |= stored;
                     }
+                }
+                if joins > 0 {
+                    // Latency (TL plan): when another member's join is stored here.
+                    tracing::debug!(target: "mvs::keys", joins, "a member's join stored");
                 }
                 // Server lifecycle: the owner deleted it; it leaves this device.
                 if inner.view(server)?.state.closed.is_some() {
@@ -5762,9 +5808,12 @@ impl Inner {
         for record in &signed {
             log.add(record.clone());
         }
+        let started = std::time::Instant::now();
         for record in &signed {
             ports.network.publish(record);
         }
+        let publish_ms = started.elapsed().as_millis() as u64;
+        tracing::debug!(target: "mvs::keys", parts = signed.len(), readers = members.len(), publish_ms, "re-key published");
         chat::sync_cipher(cipher, server, log);
         self.keyed_for.insert((server, channel), members.clone());
         Ok(())
@@ -5812,6 +5861,15 @@ impl Inner {
                 // leaves things as they were: the next round tries again.
                 let stale = self.keyed_for.get(&(server, channel)) != Some(members);
                 let no_key = probe == Err(CipherError::NoKey);
+                // Latency (TL plan): why this channel is or isn't re-keyed.
+                let reason = match (may_rotate, no_key, probe.is_ok() && stale, members.len() > 1) {
+                    (false, _, _, _) => "not a rotator",
+                    (_, _, _, false) => "only me",
+                    (_, true, _, _) => "no key yet",
+                    (_, _, true, _) => "readers changed",
+                    _ => "up to date",
+                };
+                tracing::debug!(target: "mvs::keys", reason, readers = members.len(), "re-key check");
                 if may_rotate && (no_key || (probe.is_ok() && stale)) && members.len() > 1 {
                     joined.push(channel);
                 } else if !may_rotate && no_key {
@@ -5839,9 +5897,12 @@ impl Inner {
         let now = ports.clock.now_ms();
         let bucket = self.join_buckets.entry(server).or_insert_with(|| JoinBucket::new(now));
         if !bucket.take(now) {
+            let due_in_ms = bucket.due().saturating_sub(now);
+            tracing::debug!(target: "mvs::keys", channels = joined.len(), due_in_ms, "join re-key waits for a token");
             self.join_waiting.insert(server);
             return Ok(());
         }
+        tracing::debug!(target: "mvs::keys", channels = joined.len(), "join re-key: a token, re-keying now");
         for channel in joined {
             // Fail closed, as for a kick: a failed rotation is never announced
             // as one, and the UI learns the channel waits.
@@ -6703,9 +6764,12 @@ impl Inner {
                 self.store(server, claim)?;
             }
         }
+        let started = std::time::Instant::now();
         for record in &mine {
             ports.network.publish(record);
         }
+        let publish_ms = started.elapsed().as_millis() as u64;
+        tracing::debug!(target: "mvs::join", records = mine.len(), publish_ms, "join: records published");
         self.save_secret(server, secret)?;
         self.db.add_server(server, ports.clock.now_ms())?;
         events.push(Event::ServerAdded(self.summary(server)?));

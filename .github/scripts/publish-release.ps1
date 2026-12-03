@@ -2,7 +2,16 @@
 # steps 3-6 of docs/release/RELEASING.md. Run locally, never in CI: it is the
 # only place the update root key is used.
 #
-#   .\.github\scripts\publish-release.ps1 -Tag v0.3.1 [-Channels alpha,beta] [-Key <path>] [-RequireFrom 0.3.1] [-WhatIf]
+#   .\.github\scripts\publish-release.ps1 -Tag v0.3.1 [-Channels alpha,beta] [-Key <path>] [-RequireFrom 0.3.1 | -NotRequired] [-WhatIf]
+#
+# Every release is REQUIRED by default (docs/design/always-required-update.md
+# §1): it revokes every published version below its own, as if
+# -RequireFrom <its version> were given. -NotRequired is only for publishing
+# the version that is already live again; for a new version it stops. The
+# script also stops when a platform that has an artifact in the live manifest
+# has none in this release, since its users would be revoked with nothing
+# to update to. Re-signing the live release (the re-sign duty,
+# docs/release/RELEASING.md) is a plain re-run with the same -Tag.
 #
 # Channels: both by default, signed in one key-drive session. The app's
 # "stable" setting reads the **alpha** manifest (core/api/src/update.rs:
@@ -39,8 +48,12 @@ param(
   [int]$RestampAfterHours = 48,
   # A REQUIRED release (docs/design/required-update.md): revoke every
   # published version below this one, on each channel (manifest-body.mjs
-  # --require-from). The summary lists what is revoked before you sign.
+  # --require-from). The default is this release's own version. The summary
+  # lists what is revoked before you sign.
   [ValidatePattern('^\d+\.\d+\.\d+$')][string]$RequireFrom,
+  # Not required: only when this version is already the live one on every
+  # channel (a re-publish). Never for a new version.
+  [switch]$NotRequired,
   [switch]$WhatIf,
   [string]$Repo = 'moranmoa/MVS'
 )
@@ -70,6 +83,28 @@ function Run([string]$what, [scriptblock]$cmd) {
   if ($LASTEXITCODE -ne 0) { Fail "$what (exit code $LASTEXITCODE)" }
 }
 $Channels = @($Channels | Select-Object -Unique)
+if ($NotRequired -and $RequireFrom) { Fail 'give -RequireFrom or -NotRequired, not both' }
+# Required by default (always-required-update.md §1).
+if (-not $NotRequired -and -not $RequireFrom) { $RequireFrom = $version }
+
+# The manifest installed apps read now on update-<channel>, or $null when
+# that channel was never published. Only for the checks below (platforms,
+# -NotRequired), never trusted: what is signed comes from this release.
+function Get-LiveBody([string]$Channel, [string]$Into) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try { $out = (gh api "repos/$Repo/releases/tags/update-$Channel" 2>&1 | Out-String) } finally { $ErrorActionPreference = $prev }
+  if ($LASTEXITCODE -ne 0) {
+    if ($out -match 'HTTP 404') { return $null }
+    Fail "can't read update-$Channel on $Repo (network?): the platform check needs it"
+  }
+  New-Item -ItemType Directory -Force $Into | Out-Null
+  Run "downloading the live $Channel manifest" { gh release download "update-$Channel" --repo $Repo --pattern manifest.json --dir $Into --clobber }
+  $file = Join-Path $Into 'manifest.json'
+  if (-not (Test-Path $file)) { return $null }
+  try { return ((Get-Content -Raw -Encoding UTF8 $file | ConvertFrom-Json).signed | ConvertFrom-Json) }
+  catch { Fail "the live $Channel manifest isn't readable: $_" }
+}
 
 # --- 0. Preconditions -------------------------------------------------------
 Step 'Checks before starting'
@@ -150,6 +185,24 @@ foreach ($Channel in $Channels) {
   }
   Ok "the $Channel body's artifacts match SHA256SUMS and the files"
 
+  # Never strand a platform (always-required-update.md §1): this release
+  # revokes the live one, so every platform the live one serves needs an
+  # artifact here. A hard stop, also for -NotRequired.
+  $live = Get-LiveBody $Channel (Join-Path $work "live-$Channel")
+  if ($live) {
+    $have = @($platforms | ForEach-Object { $_.Name })
+    $stranded = @($live.artifacts.PSObject.Properties | ForEach-Object { $_.Name } | Where-Object { $have -notcontains $_ })
+    if ($stranded.Count) {
+      Fail "the live $Channel manifest ($($live.version)) serves $($stranded -join ', '), but $Tag has no artifact for it: those users would be required to update with nothing to update to"
+    }
+    Ok "every platform the live $Channel manifest ($($live.version)) serves has an artifact"
+  } else {
+    Ok "nothing live on update-$Channel yet (first publish): no platform to keep"
+  }
+  if ($NotRequired -and (-not $live -or $live.version -ne $version)) {
+    Fail "-NotRequired is only for re-publishing the live version; the live $Channel version is $(if ($live) { $live.version } else { 'none' }), not $version. Every new release is required (always-required-update.md §1)"
+  }
+
   $restamped = $false
   if ($RequireFrom) {
     Run "making the $Channel body a required release (below $RequireFrom)" { node (Join-Path $src '.github/scripts/manifest-body.mjs') --restamp $bodyFile --days 14 --require-from $RequireFrom }
@@ -193,6 +246,8 @@ foreach ($pl in $plans) {
   foreach ($p in $pl.Payloads) { Write-Host ("    {0,-16} {1}  {2} bytes  {3}" -f $p.Platform, $p.Sha256, $p.Size, $p.Name) }
   if ($pl.Body.revoked -and @($pl.Body.revoked).Count) { Write-Host "    revokes $(@($pl.Body.revoked) -join ', ')" -ForegroundColor Yellow }
 }
+if ($NotRequired) { Write-Host '  NOT required: a re-publish of the live version (-NotRequired)' -ForegroundColor Yellow }
+else { Write-Host "  required  every version below $RequireFrom must update (the default)" }
 if (-not ($Channels -contains 'alpha')) { Write-Host '  note: not publishing to alpha, so users on "stable" will not get this update' -ForegroundColor Yellow }
 $body = $plans[0].Body
 # The notes once: English (from 0.4.1 every locale carries the same text),

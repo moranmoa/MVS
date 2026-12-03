@@ -391,10 +391,32 @@ so a decoder bug is reachable by anyone in a shared server (Security Lead,
 A4). Follow [ELECTRON-UPGRADE.md](ELECTRON-UPGRADE.md) as usual.
 
 A manifest expires (at most 30 days, 14 by default). Clients refuse it after
-that, which stops an attacker freezing users on an old release. Before it
-runs out, re-sign the same release without a new build: download
-the channel's `manifest-body-<channel>.json`, `--restamp` it, sign it offline (step 4), then
-`gh release upload v0.1.0 manifest.json --clobber`.
+that, which stops an attacker freezing users on an old release.
+
+### The re-sign duty (every 10 days at most)
+
+Every app now checks for updates before it syncs (`docs/design/always-required-update.md` §2), so an expired manifest no longer just means "no updates":
+- An expired manifest still counts for the launch check, but only until 7 days after it expired (SL E1).
+- After that, every app that can't see a fresh manifest stops syncing ("Can't check for updates").
+- So the 14-day window is soft for 7 days, then hard.
+
+**The duty:** re-sign the live release **at least every 10 days**. That leaves 4 days of slack before expiry and 11 before anyone is cut off.
+
+**Every live channel, always (SL on #712):**
+- Both `update-alpha` (the app's "stable") and `update-beta` must always hold a signed, unexpired `manifest.json`.
+- A channel with no manifest ("not found") refreshes nothing, so every app on it goes to "Can't check for updates" 7 days after its last verified check.
+- So re-sign **both** channels, which is the script's default (`-Channels alpha,beta`). Never leave one out for long.
+- Before switching anyone to a new channel, publish a manifest there first.
+
+1. Re-run the publish script for the tag that is live, with nothing else: `.\.github\scripts\publish-release.ps1 -Tag vN`.
+   - It restamps the body for 14 days and keeps the release required (the same `revoked` list).
+   - It signs offline as usual and uploads the new `manifest.json` to each `update-<channel>`. There's no new build.
+   - A re-sign is the one case where `-NotRequired` is accepted, but don't use it: a body without the revocations would let a fresh install of an old version through.
+2. Check the summary: the new `expires` date, the same version and the same `revoked` list.
+
+**Reminders:** devops' CI check warns when the live manifest is under 5 days from expiry, and again at expiry (§1, SL E3). It's only a reminder: nothing ever signs automatically, and the key stays offline.
+
+**If it ran out anyway:** re-sign as above as soon as you can. Apps that stopped syncing pick up the fresh manifest at their next check (every 15 minutes, or on Try again) and sync again. Nothing else is needed.
 
 To pull a bad version, put it in the next body's `revoked` list (edit
 `manifest-body-beta.json` before signing). A manifest cannot revoke its own
@@ -409,10 +431,14 @@ The design is in `docs/design/required-update.md`. Use a required release when o
   - A client whose running version is revoked (from version N on, the first release with this feature) goes **local read-only plus update**. It shows a banner that can't be closed, starts the download at once, and checks again every 15 minutes.
   - Until it updates, the core **signs nothing and syncs nothing** (RU1). Only update checks and downloads reach the network.
   - Versions older than N update through the normal banner, and nothing forces them.
+- **Every release is required** (owner, 2026-12-03; `docs/design/always-required-update.md` §1). `publish-release.ps1` acts as if `-RequireFrom <its own version>` were given:
+  - It runs `manifest-body.mjs --require-from N` on each channel's body, filling `revoked` with every published (non-draft) version below N. The summary lists what is revoked before you sign: check that list.
+  - `-RequireFrom M` (M below N) revokes less.
+  - `-NotRequired` is refused for a new version. It's accepted only when the version is already the live one on the channel (a re-publish).
 - **To publish one:**
   1. Build and sign as usual (steps 1–4).
-  2. Publish it as required with **`.\.github\scripts\publish-release.ps1 -Tag vN -RequireFrom N`**. It runs `manifest-body.mjs --require-from N` on each channel's body, filling `revoked` with every published (non-draft) version below N, and the summary lists what is revoked before you sign. Check that list.
-  3. The release's own version is never revoked, and it must have an artifact for every platform. A revoked client with no artifact for its platform is stranded on "not available yet".
+  2. Run **`.\.github\scripts\publish-release.ps1 -Tag vN`**.
+  3. The release's own version is never revoked. The script **stops** if a platform that has an artifact in the live manifest has none in this release: a revoked client with no artifact for its platform would be stranded on "not available yet".
 - **If a required release is bad,** don't try to "un-require" it:
   - `revoked` only ever grows on clients (a later manifest can't take a revocation back), and a replayed older manifest can't either.
   - **The fix is a newer good release:** publish N+2 at once, as a normal (or required) release. Every client updates to it, and the required state clears after one restart, because N+2 isn't revoked.

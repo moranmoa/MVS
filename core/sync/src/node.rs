@@ -126,6 +126,9 @@ const UNBOUND_REPROBE: Duration = Duration::from_secs(600);
 /// Most entries `empty_from` and `probed` each keep (security lead): peer IDs
 /// are free, so churned peers can't grow them; the oldest goes first.
 const MAX_T23_ENTRIES: usize = 10_000;
+/// T17 marker: (server, kind) pairs reported per run, in all (spam can't
+/// grow the set or the events past this).
+pub const MAX_UNKNOWN_KINDS: usize = 64;
 /// How a control log's name ends (`log_name`): queued first.
 const CONTROL_SUFFIX: &str = "/control";
 /// Per-peer pull buckets remembered (also after disconnecting).
@@ -354,6 +357,14 @@ pub enum NodeEvent {
     /// Device link (new device): the signed-in device's Hello or its sealed
     /// transfer, already answered. See `device_link`.
     DeviceLink(crate::device_link::Inbound),
+    /// T17 marker (TL+SL on the update-needed fix): a validly signed record of
+    /// a kind this build doesn't know (`Record::peek_unknown`), for a server
+    /// opened with its secret, written by an author the read gate accepts as
+    /// a member, and sent by a peer bound for that server. Never stored,
+    /// forwarded or acked. At most once per (server, kind) per run, and at
+    /// most [`MAX_UNKNOWN_KINDS`] in all. The author is for the api's own
+    /// membership re-check, in memory only.
+    UnknownRecord(records::UnknownRecord),
 }
 
 /// Presence on one server (M2). `online` holds bound identities (anyone
@@ -418,6 +429,8 @@ enum Command {
     InboundPulls { reply: oneshot::Sender<usize> },
     #[cfg(any(test, feature = "test-util"))]
     Dial { addr: Multiaddr },
+    #[cfg(any(test, feature = "test-util"))]
+    TestRaw { log: String, bytes: Vec<u8>, push: bool },
     #[cfg(any(test, feature = "test-util"))]
     Listen { addr: Multiaddr },
     #[cfg(any(test, feature = "test-util"))]
@@ -518,6 +531,9 @@ impl WireEntry {
 enum Incoming {
     Full(Record),
     Stub(Stub),
+    /// T17 marker: a validly signed record of an unknown kind for this log
+    /// (only reported, never stored).
+    Unknown(records::UnknownRecord),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -877,6 +893,9 @@ impl Node {
             direct: HashMap::new(),
             parked: HashMap::new(),
             secrets: HashMap::new(),
+            unknown_kinds: HashSet::new(),
+            #[cfg(any(test, feature = "test-util"))]
+            test_raw: Vec::new(),
             sealing: Sealing::default(),
             stub_gate: access.stub_gate.clone().unwrap_or_else(|| Arc::new(NoStubs)),
             access,
@@ -1117,6 +1136,16 @@ impl Node {
     #[cfg(any(test, feature = "test-util"))]
     pub fn test_dial(&self, addr: Multiaddr) {
         self.send(Command::Dial { addr }).unwrap();
+    }
+
+    /// Tests only (T17 marker): sends `bytes` as if they were a record of the
+    /// open log `log`, unchecked, as a newer version would: added to every
+    /// pull answer for that log from now on, and with `push` also gossiped
+    /// once (sealed like the log's records).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_raw(&self, log: &str, bytes: Vec<u8>, push: bool) -> Result<()> {
+        self.send(Command::TestRaw { log: log.into(), bytes, push })
     }
 
     /// Tests: close every connection to `peer` (as a relay circuit reset does).
@@ -1774,6 +1803,11 @@ struct Task {
     parked: HashMap<PeerId, HashSet<ConnectionId>>,
     /// Servers opened with their secret.
     secrets: HashMap<ServerId, ServerSecret>,
+    /// T17 marker: (server, kind) pairs already reported this run.
+    unknown_kinds: HashSet<(ServerId, u16)>,
+    /// Tests only: raw bytes added to every pull answer for a log.
+    #[cfg(any(test, feature = "test-util"))]
+    test_raw: Vec<(String, Vec<u8>)>,
     sealing: Sealing,
     access: Access,
     /// Our signed bindings, per server.
@@ -2245,6 +2279,8 @@ impl Task {
             Command::Dial { addr } => {
                 let _ = self.swarm.dial(addr);
             }
+            #[cfg(any(test, feature = "test-util"))]
+            Command::TestRaw { log, bytes, push } => self.test_raw(log, bytes, push),
             Command::LinkOpen { rv, e_new_pub, reply } => {
                 let _ = reply.send(self.link_open(rv, e_new_pub));
             }
@@ -2337,6 +2373,19 @@ impl Task {
             }
             Command::Shutdown { .. } | Command::PortMapClose { .. } => unreachable!(),
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn test_raw(&mut self, log: String, bytes: Vec<u8>, push: bool) {
+        if push {
+            let data = match self.sealing.get(&log) {
+                Some(s) => access::seal(&s.key, &s.handle, &bytes),
+                None => bytes.clone(),
+            };
+            let topic = topic(&self.sealing.wire(&log));
+            let _ = self.swarm.behaviour_mut().gossipsub.publish(topic, data);
+        }
+        self.test_raw.push((log, bytes));
     }
 
     fn open_sealed(&mut self, server: ServerId, scope: Scope) {
@@ -4310,6 +4359,8 @@ impl Task {
             }),
             _ => None,
         };
+        #[cfg(any(test, feature = "test-util"))]
+        let raw: Vec<Vec<u8>> = self.test_raw.iter().filter(|(l, _)| *l == log).map(|(_, b)| b.clone()).collect();
         let store = self.reader.clone();
         let answers = self.answers.clone();
         tokio::task::spawn_blocking(move || {
@@ -4321,6 +4372,8 @@ impl Task {
                 Some(gate) if !gate.allows(&store) => (empty_response(), Vec::new()),
                 _ => answer_with_ids(&store, &log, &request.have, max_bytes),
             };
+            #[cfg(any(test, feature = "test-util"))]
+            response.records.extend(raw.into_iter().map(|b| WireEntry::Full(ByteBuf::from(b))));
             member_extras(&mut response, ours, &acks, &mine, allow_lan && !relay_only, offer.as_ref(), &store);
             let _ = answers.send((peer, channel, response, max_bytes, ids, log));
         });
@@ -4377,6 +4430,30 @@ impl Task {
         let _ = self.swarm.behaviour_mut().sync.send_response(channel, response);
     }
 
+    /// T17 marker (TL+SL conditions): reports a record of an unknown kind
+    /// that `peer` sent, only if the server was opened with its secret,
+    /// `peer` is bound for it, and the read gate accepts the author as a
+    /// member (a stranger's or a forged one never counts: `peek_unknown`
+    /// already checked the signature). Once per (server, kind) per run, at
+    /// most [`MAX_UNKNOWN_KINDS`]. The log line has the kind and a count only.
+    fn note_unknown(&mut self, peer: PeerId, unknown: records::UnknownRecord) {
+        let server = unknown.server;
+        if self.sealing.get(&log_name(server, Scope::Control)).is_none() || !self.bound.contains_key(&(peer, server)) {
+            return;
+        }
+        let key = (server, unknown.code);
+        if self.unknown_kinds.contains(&key) || self.unknown_kinds.len() >= MAX_UNKNOWN_KINDS {
+            return;
+        }
+        let Some(gate) = self.access.read_gate.as_ref() else { return };
+        if !gate.may_read(&unknown.author, &self.store.control_log(server)) {
+            return;
+        }
+        self.unknown_kinds.insert(key);
+        debug!(code = unknown.code, kinds = self.unknown_kinds.len(), "a member's record of an unknown kind");
+        self.emit(NodeEvent::UnknownRecord(unknown));
+    }
+
     /// Checks a pushed message. Accept forwards it to our mesh peers; Reject
     /// stops it here (and counts against the sender once peer scoring is on);
     /// Ignore neither forwards nor blames (a duplicate, or not judgeable yet).
@@ -4387,6 +4464,10 @@ impl Task {
         let record = match check_pushed(&self.logs, &self.sealing, message) {
             Ok(record) => record,
             Err(Refuse::Ignore) => return MessageAcceptance::Ignore,
+            Err(Refuse::Unknown(unknown)) => {
+                self.note_unknown(from, unknown);
+                return MessageAcceptance::Ignore;
+            }
             Err(Refuse::Reject) => {
                 warn!(%from, "rejected pushed record");
                 return MessageAcceptance::Reject;
@@ -4598,6 +4679,7 @@ impl Task {
                     self.store_run(&log, std::mem::take(&mut run), &mut added);
                     self.store_stub(stub, &mut added);
                 }
+                Incoming::Unknown(unknown) => self.note_unknown(peer, unknown),
             }
         }
         self.store_run(&log, run, &mut added);
@@ -6568,6 +6650,9 @@ fn global_v6(ip: std::net::Ipv6Addr) -> bool {
 enum Refuse {
     Ignore,
     Reject,
+    /// T17 marker: a validly signed record of an unknown kind for the topic's
+    /// log. Neither forwarded nor blamed (a newer member wrote it).
+    Unknown(records::UnknownRecord),
 }
 
 /// The record in a pushed message, if it may be ingested: the topic is a
@@ -6593,7 +6678,15 @@ fn check_pushed(open: &HashSet<String>, sealing: &Sealing, message: &gossipsub::
     if !open.contains(topic_log) {
         return Err(Refuse::Ignore);
     }
-    let record = Record::decode(&data).map_err(|_| Refuse::Reject)?;
+    let record = match Record::decode(&data) {
+        Ok(record) => record,
+        Err(_) => {
+            return Err(match Record::peek_unknown(&data) {
+                Some(unknown) if log_name(unknown.server, unknown.scope) == topic_log => Refuse::Unknown(unknown),
+                _ => Refuse::Reject,
+            })
+        }
+    };
     // Filed under the log it signed, never the topic it came on.
     if log_of(&record) != topic_log {
         return Err(Refuse::Reject);
@@ -6608,7 +6701,13 @@ fn decode_page(log: &str, page: &[WireEntry]) -> Vec<Incoming> {
     let records: Vec<Incoming> = page
         .iter()
         .filter_map(|entry| match entry {
-            WireEntry::Full(bytes) => Record::decode(bytes).ok().filter(|r| log_of(r) == log).map(Incoming::Full),
+            WireEntry::Full(bytes) => match Record::decode(bytes) {
+                Ok(record) => (log_of(&record) == log).then_some(Incoming::Full(record)),
+                // T17 marker: reported (if it passes the checks), never stored.
+                Err(_) => Record::peek_unknown(bytes)
+                    .filter(|u| log_name(u.server, u.scope) == log)
+                    .map(Incoming::Unknown),
+            },
             WireEntry::Stub(bytes) => {
                 Stub::decode(bytes).ok().filter(|s| log_name(s.server(), s.scope()) == log).map(Incoming::Stub)
             }
@@ -7612,6 +7711,76 @@ mod tests {
         while counts(node).await != want {
             assert!(Instant::now() < deadline, "expected {want:?}, have {:?}", counts(node).await);
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// T17 marker (TL+SL conditions): a record of an unknown kind is reported
+    /// once per (server, kind), by push and by pull, only when a bound peer
+    /// sends it and the read gate accepts its author. A forged signature, a
+    /// stranger's record and an unbound sender raise nothing. Nothing of it
+    /// is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_members_unknown_kind_is_reported_once_by_push_and_by_pull() {
+        use crate::testutil::{genesis, newer_record, test_key};
+        let secret = ServerSecret::from_bytes([40; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        // The receiver counts only test key 1 as a member.
+        let members: Arc<dyn ReadGate> = Arc::new(OnlyReader(test_key(1).identity()));
+        let (receiver, mut events) =
+            test_node_events("t17u-receiver", None, None, Access { binder: key(0), read_gate: Some(members), stub_gate: None })
+                .await;
+        let port = port_of(&receiver).await;
+        receiver.open_server(server(), secret.clone()).unwrap();
+        receiver.append(genesis()).await.unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<records::UnknownRecord>::new()));
+        let sink = seen.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if let NodeEvent::UnknownRecord(unknown) = event {
+                    sink.lock().unwrap().push(unknown);
+                }
+            }
+        });
+        let peer = |name: &'static str, binder| {
+            let secret = secret.clone();
+            async move {
+                let access = Access { binder, read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+                let node = test_node(name, None, Some(port), access).await;
+                node.open_server(server(), secret).unwrap();
+                node
+            }
+        };
+        let control = log_name(server(), Scope::Control);
+        let sender = peer("t17u-sender", key(1)).await;
+        eventually(&sender, (1, 0), 30).await;
+        // An unbound peer (no binder) sending a member's valid record.
+        let unbound = peer("t17u-unbound", None).await;
+        unbound.test_raw(&control, newer_record(1, Scope::Control, 0x7ffd, false), true).unwrap();
+        // A bound peer sending a forged one and a stranger's (key 5).
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7fff, true), true).unwrap();
+        sender.test_raw(&control, newer_record(5, Scope::Control, 0x7fff, false), true).unwrap();
+        tokio::time::sleep(ANTI_ENTROPY * 2 + Duration::from_secs(2)).await;
+        assert_eq!(seen.lock().unwrap().len(), 0, "a forged, stranger's or unbound record was reported");
+
+        // A member's, by push (then again on every pull answer): once.
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7fff, false), true).unwrap();
+        // Another kind, by pull only.
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7ffe, false), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while seen.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "reported: {:?}", seen.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(ANTI_ENTROPY * 2).await;
+        let mut got: Vec<(ServerId, PublicKey, u16)> =
+            seen.lock().unwrap().iter().map(|u| (u.server, u.author, u.code)).collect();
+        got.sort_by_key(|g| g.2);
+        let member = test_key(1).identity();
+        assert_eq!(got, [(server(), member, 0x7ffe), (server(), member, 0x7fff)], "once per kind");
+        // Never stored.
+        assert_eq!(receiver.state(&control).await.unwrap().count, 1);
+        for node in [receiver, sender, unbound] {
+            node.shutdown().await.unwrap();
         }
     }
 

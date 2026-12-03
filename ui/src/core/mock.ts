@@ -76,6 +76,8 @@ export interface MockOptions {
   updateRolledBack?: boolean;
   /** G-52: shortly after start, a server I'm in is removed for its new 18+ limit (screenshots). */
   ageRemoved?: boolean;
+  /** Relay health (#663): the staff chip's value for servers I own (screenshots); none by default. */
+  relayHealth?: RelayHealth;
   /** #577: a required update is pending from the start, in this banner state (screenshots). */
   updateRequired?: 'downloading' | 'ready' | 'offline' | 'check-clock' | 'not-available' | 'failed';
   /** 0.7.0: while downloading, main's step (update.gate.downloadPercent; screenshots). */
@@ -1381,12 +1383,21 @@ export class MockCore implements CoreApi {
     return { count: s.members.filter((m) => m.id !== this.identity?.id).filter((_, i) => i % 3 === 0).length };
   }
 
-  /** Relay health (#663): a demo snapshot for the owner (4 relays, fair); null below admin. */
+  /** Relay health (#663): the last tick's snapshot for staff (the relayHealth option, else none); null below admin. */
   async relayHealth(serverId: Id): Promise<RelayHealth | null> {
     const s = this.servers.get(serverId);
     if (!s) throw err({ code: 'not-found' });
     if (s.summary.ownerId !== this.identity?.id) return null;
-    return { countBucket: 4, colour: 'fair', measuring: false };
+    if (this.relayHealthBy.has(serverId)) return this.relayHealthBy.get(serverId) ?? null;
+    return this.options.relayHealth ?? null;
+  }
+
+  private relayHealthBy = new Map<Id, RelayHealth | null>();
+
+  /** Tests: a tick's snapshot for one server; with emit, its 'relayHealth.changed' too. */
+  simulateRelayHealth(serverId: Id, health: unknown, emit = true): void {
+    this.relayHealthBy.set(serverId, health as RelayHealth | null);
+    if (emit) this.emit('relayHealth.changed', { serverId, health: health as RelayHealth | null });
   }
 
   async leaveServer(serverId: Id): Promise<void> {

@@ -2,6 +2,16 @@ import { createContext, useContext, useEffect } from 'react';
 import type { CoreApi, CoreEventName, CoreEvents } from './api';
 import { createIpcCore, hasDesktopBridge } from './ipc';
 import { MockCore, type MockOptions } from './mock';
+import type { RelayHealth } from './types';
+
+/** The demo's relay-health chip (screenshots): an exact value, else none. */
+function relayHealthParam(params: URLSearchParams): RelayHealth | undefined {
+  const colour = (['good', 'fair', 'low'] as const).find((c) => c === params.get('relayHealth'));
+  if (!colour) return undefined;
+  const n = Number.parseInt(params.get('relays') ?? '6', 10);
+  const countBucket = n >= 6 ? '6+' : ([0, 1, 2, 3, 4, 5] as const).find((b) => b === n) ?? 0;
+  return { countBucket, colour, measuring: params.has('measuring') };
+}
 
 export type { CoreApi } from './api';
 export * from './types';
@@ -64,6 +74,8 @@ export function createCore(search = typeof location !== 'undefined' ? location.s
     launchOutcome: params.get('launchOutcome') === 'unverified' ? 'unverified' : undefined,
     unverified: params.has('unverified'),
     unverifiedRetry: (['fail', 'ok', 'hang'] as const).find((x) => x === params.get('unverifiedRetry')),
+    // Relay health: ?relayHealth=good|fair|low&relays=0..6&measuring=1 (6 is "6+").
+    relayHealth: relayHealthParam(params),
     requiredInCallMs: params.has('requiredInCall') ? Number(params.get('requiredInCall')) || 0 : undefined,
     coreDown: (params.get('coreDown') as MockOptions['coreDown']) ?? undefined,
     callError: (params.get('callError') as MockOptions['callError']) ?? undefined,

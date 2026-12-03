@@ -49,3 +49,7 @@ updates:
       # (closed #43). Raise together with the node-version.
       - dependency-name: "@types/node"
         versions: [">=23"]
+      # react-intl 7's typescript peer range stops below 7, so npm ci fails
+      # with ERESOLVE (closed #40). Revisit when react-intl accepts TS 7.
+      - dependency-name: typescript
+        versions: [">=7"]

@@ -17,7 +17,7 @@ The core starts with sync held while the check runs (at most 15 s, `LAUNCH_CHECK
 ```
 
 - `update.checking`: "בודקים אם יש עדכון ל-MVS…" / "Checking for updates…".
-- **Look:** neutral, not the warning colours: `--bg-secondary` with `--text-muted`, one line, no buttons. The icon is a small spinner; with reduced motion it's a static circle.
+- **Look:** neutral, not the warning colours: `--bg-sidebar` with `--text-muted`, one line, no buttons. The icon is a small spinner; with reduced motion it's a static circle.
 - `role="status"`, announced once when it appears. Focus doesn't move.
 - **While checking,** the app shows its content as usual. The composer **can be typed in**, but sending and every other action that signs or connects is disabled (the update-required §3 list), with the reason `update.checking.disabled`: "אפשר לעשות את זה אחרי בדיקת העדכונים." / "You can do this once the update check is done." A draft typed now stays and can be sent once the check ends.
 - **The outcome:**

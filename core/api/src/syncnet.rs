@@ -681,6 +681,19 @@ impl Network for SyncNetwork {
         records
     }
 
+    /// G-53r: a rejoin must not judge from this device's own copy alone (a
+    /// kick it holds, an undo it missed): the node asks peers for the whole
+    /// control log and waits, up to [`FIRST_FETCH_WAIT`], until a peer that
+    /// holds the server answered. Then the merged log is read.
+    fn fetch_fresh(&self, server: ServerId) -> (Vec<Record>, bool) {
+        self.fetched.lock().expect("not poisoned").insert(server);
+        let fresh = self
+            .runtime
+            .block_on(async { tokio::time::timeout(FIRST_FETCH_WAIT, self.node.fresh_pull(server)).await });
+        let confirmed = matches!(fresh, Ok(Ok(())));
+        (self.fetch(server), confirmed)
+    }
+
     fn unlock(&self, key: &records::SigningKey) {
         self.binder.unlock(key);
     }
@@ -847,6 +860,8 @@ impl Network for SyncNetwork {
     /// outbox, which closes a left server only once a member has it.
     fn close_server(&self, server: ServerId) {
         self.opened.lock().expect("not poisoned").remove(&server);
+        // G-53r: opened again later, it is new to this process again.
+        self.fetched.lock().expect("not poisoned").remove(&server);
         if let Err(e) = self.node.close_server(server) {
             eprintln!("mvs-core: sync can't close a server: {e}");
         }

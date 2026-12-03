@@ -104,6 +104,14 @@ pub trait Network: Send + Sync {
     /// Every record of `server` that reachable peers hold. Empty when nobody
     /// is online.
     fn fetch(&self, server: ServerId) -> Vec<Record>;
+    /// G-53r: a join's fetch. Like [`Network::fetch`], but first asks peers
+    /// for a fresh copy of the control log (bounded wait). The flag: a peer
+    /// that holds the server answered, so the log isn't only this device's
+    /// own (perhaps stale) copy. A join says `Removed` only on a confirmed
+    /// log. The default (an in-memory network): always fresh.
+    fn fetch_fresh(&self, server: ServerId) -> (Vec<Record>, bool) {
+        (self.fetch(server), true)
+    }
     /// Diagnostics (the join log): peers connected now, and how many of them
     /// directly. None for a network that doesn't know.
     fn link_counts(&self) -> Option<(usize, usize)> {

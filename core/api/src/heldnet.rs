@@ -173,6 +173,9 @@ impl Network for HeldNetwork {
     fn fetch(&self, server: ServerId) -> Vec<Record> {
         self.with(|n| n.fetch(server), |_| Vec::new())
     }
+    fn fetch_fresh(&self, server: ServerId) -> (Vec<Record>, bool) {
+        self.with(|n| n.fetch_fresh(server), |_| (Vec::new(), false))
+    }
     fn link_counts(&self) -> Option<(usize, usize)> {
         self.with(|n| n.link_counts(), |_| None)
     }

@@ -4,7 +4,7 @@ import { useAppStore } from '../../app/App';
 import { useStore } from '../../app/store';
 import { UPDATE_REASON_ID, useReadOnlyProps, useUpdateRequired } from './UpdateRequired';
 import { isCoreError, useCore, type Id, type Member, type Message, type ServerSummary } from '../../core';
-import { Avatar, Code, Dialog, Name, RICH } from '../../components/common';
+import { Avatar, Code, Dialog, Name, richTags } from '../../components/common';
 import { BackIcon, CloseIcon, EditIcon, HashIcon, RefreshIcon, ReplyIcon, SendIcon, SmileIcon, UsersIcon, WifiOffIcon } from '../../components/icons';
 import { EmojiPicker } from '../../components/EmojiPicker';
 import { TopicDialog } from './TopicDialog';
@@ -510,7 +510,7 @@ function Composer({
           </span>
           {editing && (
             <span className="muted small">
-              <FormattedMessage id="chat.editHint" values={RICH} />
+              <FormattedMessage id="chat.editHint" values={richTags()} />
             </span>
           )}
           <span className="spacer" />

@@ -43,11 +43,32 @@ if (JOIN_LOG) createInterface({ input: child.stderr }).on('line', (l) => console
 else child.stderr.on('data', () => {});
 const waiting = new Map();
 let next = 1;
+// #288: a held send ends with a message.updated that replaces its pending-… ID (or fails it).
+// That update can come in the same stdout chunk as the sendMessage reply, so
+// readline hands it over before sendTimed has registered the ID: every
+// outcome is kept in `settled` too (with its arrival time) for sendTimed to find.
+const held = new Map();
+const settled = new Map();
 createInterface({ input: child.stdout }).on('line', (line) => {
   let m;
   try {
     m = JSON.parse(line);
   } catch {
+    return;
+  }
+  if (m.event === 'message.updated') {
+    const p = m.payload ?? {};
+    const id = p.replaces ?? (p.sendState === 'failed' ? p.id : null);
+    if (id) {
+      const done = { outcome: p.replaces ? 'sent' : 'failed', at: Date.now() };
+      if (held.has(id)) {
+        held.get(id)(done);
+        held.delete(id);
+      } else {
+        settled.set(id, done);
+        if (settled.size > 100) settled.delete(settled.keys().next().value);
+      }
+    }
     return;
   }
   if (m.id === undefined || !waiting.has(m.id)) return;
@@ -69,6 +90,29 @@ async function until(fn, timeout) {
     await sleep(200);
   }
   return null;
+}
+/**
+ * Sends, and when the core holds the message for its channel key (#288: a
+ * member's first send right after joining returns as `pending-…`), waits for
+ * the real send. Returns { keyWait: ms, or null when not held; at: when it
+ * really went out }, so delivery times leave the key wait out.
+ */
+async function sendTimed(channelId, body) {
+  const start = Date.now();
+  const m = await call('sendMessage', { channelId, body });
+  if (!String(m?.id ?? '').startsWith('pending-')) return { keyWait: null, at: Date.now() };
+  const early = settled.get(m.id);
+  settled.delete(m.id);
+  const { outcome, at } =
+    early ??
+    (await new Promise((resolve) => {
+      held.set(m.id, resolve);
+      setTimeout(() => {
+        if (held.delete(m.id)) resolve({ outcome: 'timeout', at: Date.now() });
+      }, 150_000);
+    }));
+  if (outcome !== 'sent') throw new Error(`held send ${outcome} after ${at - start} ms`);
+  return { keyWait: at - start, at };
 }
 const general = async (serverId) => (await call('listChannels', { serverId }))[0].id;
 const bodies = async (channelId) => {
@@ -95,12 +139,14 @@ try {
       const got = await until(async () => (await bodies(chan)).includes(text), 60_000);
       const bToA = got ? Date.now() - at : null;
       const reply = `reply ${r} ${Date.now()}`;
-      const sentAt = Date.now();
-      await call('sendMessage', { channelId: chan, body: reply });
-      put(`reply-${r}`, { at: sentAt, text: reply });
-      const { aToB } = await take(`got-${r}`);
-      rows.push({ round: r, bToA, aToB });
-      console.log(`round ${r}: B->A ${bToA ?? 'MISSING'} ms, A->B ${aToB ?? 'MISSING'} ms`);
+      const sent = await sendTimed(chan, reply);
+      put(`reply-${r}`, { at: sent.at, text: reply });
+      const { aToB, keyWait } = await take(`got-${r}`);
+      rows.push({ round: r, bKeyWait: keyWait ?? null, bToA, aToB, aKeyWait: sent.keyWait });
+      // Both directions count from the real send; B's first-send key wait (#288) is reported apart.
+      const kw = keyWait == null ? 'not held' : `${keyWait} ms`;
+      const aHeld = sent.keyWait == null ? '' : ` (A's reply held ${sent.keyWait} ms)`;
+      console.log(`round ${r}: B key wait ${kw}, B->A ${bToA ?? 'MISSING'} ms, A->B ${aToB ?? 'MISSING'} ms${aHeld}`);
     } else {
       const { link } = await take(`invite-${r}`);
       console.log(`round ${r}: join start ${new Date().toISOString()}`);
@@ -120,9 +166,10 @@ try {
       // The joiner may be refused (not-allowed) until its join is accepted: wait, and say how long.
       const t1 = Date.now();
       let refusals = 0;
+      let sent;
       for (;;) {
         try {
-          await call('sendMessage', { channelId: chan, body: text });
+          sent = await sendTimed(chan, text);
           break;
         } catch (e) {
           if (!/not-allowed/.test(e.message) || Date.now() - t1 > 60_000) throw e;
@@ -134,14 +181,13 @@ try {
       console.log(
         refusals
           ? `round ${r}: FAIL first send refused ${refusals}x (not-allowed); it worked ${((Date.now() - t1) / 1000).toFixed(1)} s after joining`
-          : `round ${r}: first send OK (${Date.now() - t1} ms)`,
+          : `round ${r}: first send OK (${Date.now() - t1} ms${sent.keyWait == null ? ', not held' : `, of which ${sent.keyWait} ms held for the channel key`})`,
       );
-      const at = Date.now();
-      put(`sent-${r}`, { at, text });
+      put(`sent-${r}`, { at: sent.at, text });
       const reply = await take(`reply-${r}`);
       const got = await until(async () => (await bodies(chan)).includes(reply.text), 60_000);
-      put(`got-${r}`, { aToB: got ? Date.now() - reply.at : null });
-      rows.push({ round: r, join });
+      put(`got-${r}`, { aToB: got ? Date.now() - reply.at : null, keyWait: sent.keyWait });
+      rows.push({ round: r, join, keyWait: sent.keyWait });
     }
   }
 } catch (e) {

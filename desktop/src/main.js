@@ -17,6 +17,7 @@ const { app, BrowserWindow, Menu, Notification, clipboard, crashReporter, dialog
 const sec = require('./security');
 const { toRequest } = require('./commands');
 const signout = require('./signout');
+const externalLink = require('./externalLink');
 const { Sidecar } = require('./sidecar');
 const deeplink = require('./deeplink');
 const { relaysFor, bootstrapFor, logHost, stunFor, stunHost, abuseAddressFor, abuseHost, withAbuseAddress, voiceP2pFor, voiceP2pArgs } = require('./config');
@@ -357,6 +358,9 @@ function startCore() {
         return;
       }
       if (name === 'update.required') requiredGate.set(payload);
+      // 0.7.0: the banner's progress (update.gate.downloadPercent); staged clears it.
+      if (name === 'update.progress') requiredGate.progress(payload);
+      if (name === 'update.ready') requiredGate.progress(null);
       callGate.onEvent(name, payload);
       syncCall();
       if (appLock.forwards(name)) toPages(name, payload);
@@ -523,6 +527,13 @@ function serveCoreIpc() {
     if (!lockOpen()) return { result: 'locked' };
     return appLock.clear(input);
   });
+  // The app's language, for main's own dialogs (the link prompt): 'he' or 'en' only.
+  ipcMain.handle('ui:language', (event, lang) => {
+    if (!fromUs(event)) return false;
+    const l = externalLink.uiLanguage(lang);
+    if (l) uiLanguage = l;
+    return l !== null;
+  });
   ipcMain.handle('badge:set', (event, count) => {
     if (!fromUs(event) || !lockOpen()) return false;
     return unread.set(count);
@@ -559,18 +570,15 @@ function serveUi() {
   });
 }
 
-/** Asks before handing a link to the OS browser. */
+/** The app's language as the renderer last reported it (ui:language); null until then. */
+let uiLanguage = null;
+
+/** Asks before handing a link to the OS browser, in the app's language. */
 async function openExternal(win, url) {
   if (!sec.isExternalWebUrl(url)) return;
-  const { response } = await dialog.showMessageBox(win, {
-    type: 'question',
-    buttons: ['Open', 'Cancel'],
-    defaultId: 1,
-    cancelId: 1,
-    message: 'Open this link in your browser?',
-    // The parsed form shows punycode, so look-alike hosts are visible.
-    detail: new URL(url).href,
-  });
+  const lang = externalLink.languageFor(uiLanguage, app.getLocale());
+  // The parsed form shows punycode, so look-alike hosts are visible.
+  const { response } = await dialog.showMessageBox(win, externalLink.confirmOptions(lang, new URL(url).href));
   if (response === 0) await shell.openExternal(url);
 }
 

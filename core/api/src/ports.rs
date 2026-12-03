@@ -219,9 +219,24 @@ pub trait Network: Send + Sync {
     /// on disk. Called at sign-out, after the identity is dropped.
     fn clear_relay_presence(&self) {}
 
+    /// T17 (S3/S4, the sync side is dev-sync's): the secrets `server`'s
+    /// rotations replaced, each with the rotation record `R` that replaced it
+    /// and the time (core clock, ms) until it is kept, oldest first; expired ones are already left out. Called every
+    /// round after [`Self::open_server`]. With them, sync reads (never
+    /// writes: S4) each old secret's frozen prefix, the rotation record's
+    /// causal past plus the record, control log only (S3), so a member who
+    /// was offline during a rotation still finds the record sealed to them.
+    /// Empty: nothing to keep.
+    fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
+        let _ = (server, previous);
+    }
+
     /// GAP-4: sync `server` members-only, with its secret, and these
     /// channels (the ones authority knows). Called at load and whenever
-    /// the channels change; opening again is harmless.
+    /// the channels change; opening again is harmless. T17: called again
+    /// with a new secret after a rotation; the network must then move the
+    /// server to it (topics, handles, the LAN beacon key: S5), never keep
+    /// serving on the old one (S4).
     fn open_server(
         &self,
         server: ServerId,
@@ -427,6 +442,8 @@ pub struct LoopbackNetwork {
     relay_scope_set: Mutex<bool>,
     /// Relay health: how often `clear_relay_presence` was called (tests).
     relay_cleared: std::sync::atomic::AtomicUsize,
+    /// T17: what `set_previous_secrets` last got, per server (tests).
+    previous: Mutex<HashMap<ServerId, Vec<[u8; 32]>>>,
 }
 
 impl LoopbackNetwork {
@@ -458,6 +475,12 @@ impl LoopbackNetwork {
     /// Tests: what `relay_presence` answers from now on.
     pub fn set_relay_presence(&self, presence: Option<RelayPresence>) {
         *self.relay_presence.lock().expect("not poisoned") = presence;
+    }
+
+    /// Tests: the previous secrets the last core to open `server` handed
+    /// over (T17 S3/S4).
+    pub fn previous_secrets(&self, server: ServerId) -> Vec<[u8; 32]> {
+        self.previous.lock().expect("not poisoned").get(&server).cloned().unwrap_or_default()
     }
 
     /// Tests: bytes a peer sent, as sync's ingest sees them. A record
@@ -497,6 +520,11 @@ impl Network for LoopbackNetwork {
     fn clear_relay_presence(&self) {
         self.relay_cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.relay_presence.lock().expect("not poisoned") = None;
+    }
+
+    fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
+        let kept = previous.iter().map(|p| *p.secret).collect();
+        self.previous.lock().expect("not poisoned").insert(server, kept);
     }
 
     fn publish(&self, record: &Record) {
@@ -832,6 +860,17 @@ pub struct Opened {
     /// False: sealed under a rotation authority doesn't accept; show it as
     /// untrusted, never as a normal message.
     pub accepted: bool,
+}
+
+/// T17 (S3/S4): a secret a rotation replaced, kept for reading its frozen
+/// prefix: `R`'s causal past plus `R`, control log only, read-only. Never
+/// logged.
+pub struct PreviousSecret {
+    pub secret: Zeroizing<[u8; 32]>,
+    /// The rotation's last part record (its causal past holds every part).
+    pub replaced_by: records::RecordId,
+    /// Kept until then (core clock, ms).
+    pub until_ms: u64,
 }
 
 /// T17: a sealed secret rotation: the part bodies, in order, and the new

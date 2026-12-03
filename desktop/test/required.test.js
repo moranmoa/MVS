@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { COMMANDS } = require('../src/commands');
-const { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, createRequiredGate, createCheckThrottle } = require('../src/required');
+const { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, cleanPercent, createRequiredGate, createCheckThrottle } = require('../src/required');
 
 test('every command in commands.js is classified exactly once', () => {
   const all = Object.keys(COMMANDS);
@@ -78,7 +78,7 @@ test('required: reads and update pass; writes and the network are refused; it ne
   assert.equal(gate.allows('somethingNew'), false, 'unknown: refused');
   assert.equal(gate.set(null), false);
   assert.equal(gate.state.active, true, 'a null payload never clears it');
-  assert.deepEqual(states.at(-1), { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false });
+  assert.deepEqual(states.at(-1), { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null });
 });
 
 test('in a call: a required update ends it at once, no grace (TL, PO)', () => {
@@ -129,9 +129,9 @@ test('Retry (update:check): main runs the check at most every 30 s; only a code 
 
 test('the state for a page that asks: phase and version, never cleared', () => {
   const { gate } = harness();
-  assert.deepEqual(gate.state, { required: false, version: null, active: false, phase: 'none', endedCall: false });
+  assert.deepEqual(gate.state, { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null });
   gate.set({ version: '0.6.0' });
-  assert.deepEqual(gate.state, { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false });
+  assert.deepEqual(gate.state, { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null });
 });
 
 test('not in a call: nothing is ended, and the banner gets no "call ended"', () => {
@@ -154,4 +154,43 @@ test('a new call under a required update is ended at once too, and the page hear
   // No call: callChanged() says nothing new.
   gate.callChanged();
   assert.equal(states.length, before + 1);
+});
+
+test('downloadPercent (0.7.0): 25 % steps from update.progress, null when staged or stopped', () => {
+  const { gate, states } = harness();
+  gate.set({ version: '0.7.0' });
+  const before = states.length;
+  for (const p of [0, 25, 50, 75, 100]) assert.equal(gate.progress({ version: '0.7.0', percent: p }), true);
+  assert.deepEqual(
+    states.slice(before).map((s) => s.downloadPercent),
+    [0, 25, 50, 75, 100],
+    'one update.gate per step',
+  );
+  // A repeat changes nothing; the page hears nothing new.
+  assert.equal(gate.progress({ version: '0.7.0', percent: 100 }), false);
+  assert.equal(states.length, before + 5);
+  // Staged (main passes null on update.ready), or the download stopped.
+  assert.equal(gate.progress(null), true);
+  assert.equal(gate.state.downloadPercent, null);
+  gate.progress({ version: '0.7.0', percent: 50 });
+  assert.equal(gate.progress({ version: '0.7.0', percent: null }), true);
+  assert.equal(gate.state.downloadPercent, null);
+  // The rest of the state is untouched.
+  assert.equal(gate.state.phase, 'gated');
+  assert.equal(gate.state.version, '0.7.0');
+});
+
+test('cleanPercent: only 25 % steps or null; anything else is ignored', () => {
+  for (const p of [0, 25, 50, 75, 100]) assert.equal(cleanPercent({ percent: p }), p);
+  assert.equal(cleanPercent({ percent: null }), null);
+  assert.equal(cleanPercent(null), null);
+  for (const bad of [{ percent: 10 }, { percent: -25 }, { percent: 125 }, { percent: 25.5 }, { percent: '25' }, { percent: true }, {}, 'x', 7, undefined]) {
+    assert.equal(cleanPercent(bad), undefined, JSON.stringify(bad));
+  }
+  const { gate, states } = harness();
+  const before = states.length;
+  assert.equal(gate.progress({ percent: 33 }), false);
+  assert.equal(gate.progress('100'), false);
+  assert.equal(states.length, before);
+  assert.equal(gate.state.downloadPercent, null);
 });

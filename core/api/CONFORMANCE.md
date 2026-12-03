@@ -680,24 +680,30 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - a moderator rotates only for their own kick, so moderators don't all rotate at once.
     - A rotation seals a fresh secret for the current members only (S2).
   - `lv:1` joins the posted caps: this core decodes every kind up to code 26 (`SecretRotation` 25, `ServerAgeLimit` 26; Tech Lead on #609). `LEVEL_MAX_KIND` and a test hold the level to what the core decodes.
-  - Not yet, still to come in T17:
-    - the old secret's read-only frozen prefix (S3/S4, dev-sync);
-    - re-issued invites with the owner notice, the backup and the LAN beacon key following the rotation (S5);
-    - with no owner online, an admin rotating for a leave after 24 h plus 0–6 h of jitter (Security Lead Q1 on #609, step 2c).
+  - Step 2c (draft):
+    - **Invites (S5, Q3):** a move to a new secret drops every short link held for the server (they sealed the old secret) and gives each of my live invites a new one. The full link already carries the new secret. The owner and admins get `notice: invites-reissued` (new `NoticeKind`; the UI string is the PO's and UX's) to re-share links; other members don't. Another member's invites are re-published only by that member's own core when it moves to the new secret: while they are offline, their short links stay dead, though the full link (which carries the new secret) works for anyone who can see it.
+    - **Backup (S5):** it follows by itself. Its fingerprint covers the secret, so the next round writes the new one.
+    - **Sync (S3/S4, beacon):** `open_server` is called again with the new secret, and `Network::set_previous_secrets` gets every replaced secret still within its 7 days (`PreviousSecret`: the secret, the rotation record `R` that replaced it, until when), each round. Sync freezes each old secret at `R`'s causal past plus `R` (dev-sync). The sync side (dev-sync) moves topics, handles and the LAN beacon key to the new secret and reads the old ones' frozen prefixes, read-only.
+    - **An admin, with the owner away (Security Lead Q1 on #609):** rotates for a leave once it is `ADMIN_LEAVE_ROTATE_MS` (24 h) old, plus a jitter of up to `ADMIN_LEAVE_JITTER_MS` (6 h) from its key and the server. The age counts from when this core first saw the Leave (kept in its database), never the leaver's own `ts`, which a modified client could date years ahead (Tech Lead on #630).
+    - Still the sync side: S3/S4 in sync (dev-sync). Writing stays off until it lands.
 - Relay health (#638, UX spec `docs/ux/specs/relay-health.md`, #663):
   - `relayHealth(serverId)` returns `{ countBucket: 0–5 | '6+', colour: 'good' | 'fair' | 'low', measuring }` or `null`.
     - It's `null` for anyone below admin (SL condition 1, enforced here), with no relay data (no R1, or an older sync), or before the first tick.
     - It's always the last tick's snapshot, never a fresh computation, so reopening a server can't bypass the tick (SL).
-  - **The count:** this server's current members (not me) whose relay offer sync holds now, capped at 6+.
+  - **The count:** this server's current members (not me) whose relay offer sync saw in this or the previous 10-minute bucket, capped at 6+.
   - **The states:**
-    - good: at least 6 of them at ≥95% (137 of the last 144 ten-minute buckets);
+    - good: at least 6 of them that are current now and were present in ≥95% of the buckets this computer observed the server in during the last 24 h (PO on #686: off, asleep or offline time counts for nothing; integers: present × 100 ≥ 95 × observed);
     - low: 0–2;
     - fair: otherwise.
-    - measuring: sync's data covers under 24 h. It blocks only good, so good shows as fair.
+    - measuring: fewer than 36 observed buckets (6 h) in the last 24 h. It blocks only good, so good shows as fair.
   - **The fixed tick (SL):** one read of `Network::relay_presence` per wall-clock 10-minute tick (the sync side is dev-sync's; no queries, RR3), and `relayHealth.changed { serverId, health }` to the owner and admins on that tick. Low shows on the next tick too.
   - **A visibility change** between ticks, such as a role change, sends only the last snapshot, or `health: null` to someone who lost the role. Nothing fresher.
   - No per-relay data ever leaves the core.
-  - **Collection scope (SL on #667):** each tick, the core sets `Network::set_relay_presence_scope` to the members (not kicked, not me) of the servers where I'm staff. Sync collects and keeps presence data only for them, drops it for anyone who leaves the scope, and an empty scope means nothing at all. It also deletes its log on sign-out. A closed server's snapshot is dropped.
+  - **Collection scope (SL on #667 and #686):** each tick, the core sets `Network::set_relay_presence_scope` to a map from each server where I'm staff to its members (not kicked, not me). `relay_presence` then answers per server: `ServerPresence { observedBuckets, relays: [{ member, current, presentObserved }] }`.
+    - Sync collects and keeps data only for the map. A relay's bits stay while it's a member of any server in the map, but they count against each server's own observed buckets.
+    - A server missing from the map drops its observed bits at once, and an empty map means nothing at all. A server where I just lost staff isn't read that tick.
+    - "Never set since start" isn't "empty": sync keeps its persisted log until the first call.
+    - A server that closes sends one `relayHealth.changed { health: null }` if its chip may be showing.
     - The scope is set before the read in the same tick (TL on #684): sync answers nothing until its scope is first set, so the first tick after a start isn't blank.
     - `Network::clear_relay_presence` deletes sync's presence log, memory and disk, at sign-out and when an identity is restored on this device (SL conditions on #684).
 - `syncNow()`: test-only until `sync` drives updates. It shouldn't ship in
@@ -735,7 +741,8 @@ plus a relaunch through the launcher.
 
 | Event | Payload | When |
 | --- | --- | --- |
-| `update.ready` (exists: `UpdateInfo`) | `{ "version": "1.3.0", "waitingForCall": false }` | after a stage, and again when a call ends |
+| `update.ready` (exists: `UpdateInfo`) | `{ "version": "1.3.0", "waitingForCall": false, "notes": "plain text" \| null }` | after a stage, and again when a call ends. `notes` (0.7.0, the required-update banner's "What's new"): the staged version's signed notes in the profile's language, chosen as for `update.installed`. The UI shows it as **text only** |
+| `update.progress` (new, 0.7.0) | `{ "version": "1.3.0", "percent": 0 \| 25 \| 50 \| 75 \| 100 \| null }` | while a payload downloads: `0` first, then each 25 % step reached, at most 5 per download; `null` when that download stopped with an error. Main turns it into `update.gate.downloadPercent` (desktop); the UI reads the gate, not this event |
 | `update.installed` (new) | `{ "version": "1.3.0", "notes": "plain text" \| null }` | once, after `markHealthy` commits a new version; `notes` comes from `ManifestBody::notes_for(<UI language>)`. The UI shows it as **text only** |
 | `update.rolledBack` (new) | `{ "failed": "1.3.0", "running": "1.2.0" }` | once, on the first healthy start after the launcher rolled back |
 | `update.required` (new) | `{ "version": "1.3.0" \| null }` | when a required update turns on (an accepted manifest revoked the running version), or when the version on offer changes; `null`: none yet |

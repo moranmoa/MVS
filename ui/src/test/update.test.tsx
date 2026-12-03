@@ -72,7 +72,7 @@ describe('restart to update', () => {
       throw { code: 'not-allowed' };
     };
     await shell(core);
-    emit(core, 'update.ready', { version: '1.3.0', waitingForCall: false });
+    emit(core, 'update.ready', { version: '1.3.0', waitingForCall: false, notes: null });
     fireEvent.click(await screen.findByRole('button', { name: /Update ready – restart/ }));
     expect(await screen.findByText('Update ready – installs when the call ends')).toBeTruthy();
   });
@@ -83,7 +83,7 @@ describe('restart to update', () => {
       throw { code: 'nothing-staged' };
     };
     await shell(core);
-    emit(core, 'update.ready', { version: '1.3.0', waitingForCall: false });
+    emit(core, 'update.ready', { version: '1.3.0', waitingForCall: false, notes: null });
     fireEvent.click(await screen.findByRole('button', { name: /Update ready – restart/ }));
     await waitFor(() => expect(screen.queryByText(/Update ready/)).toBeNull());
   });

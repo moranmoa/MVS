@@ -482,6 +482,9 @@ pub struct StorageUsage {
 pub struct UpdateInfo {
     pub version: String,
     pub waiting_for_call: bool,
+    /// The signed release notes in the profile's language, plain text (the
+    /// UI shows them as text only); null when the release has none.
+    pub notes: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,6 +572,11 @@ pub enum NoticeKind {
     /// minors there may read what's sent. `getUpdateNeeded(serverId,
     /// 'adult-keys-v1')` lists them. Sent once until that list is empty.
     AdultKeysOutdated,
+    /// T17 (Q3, to the owner and admins): the server's sync secret rotated
+    /// (a kick or a leave), so every invite link from before stopped
+    /// working. The links in the server's settings are the new ones; share
+    /// them again. Sent once per rotation.
+    InvitesReissued,
 }
 
 /// `CoreEvents` in api.ts, as `{ "event": name, "payload": ... }`.
@@ -632,6 +640,11 @@ pub enum Event {
     MessageAdded(Message),
     #[serde(rename = "update.ready")]
     UpdateReady(UpdateInfo),
+    /// The payload download, in 25 % steps (0 first, up to 100); null when
+    /// that download stopped with an error. Main turns it into
+    /// `update.gate.downloadPercent`.
+    #[serde(rename = "update.progress")]
+    UpdateProgress { version: String, percent: Option<u8> },
     /// A required update turned on (or the version on offer changed).
     #[serde(rename = "update.required")]
     UpdateRequired(UpdateRequired),

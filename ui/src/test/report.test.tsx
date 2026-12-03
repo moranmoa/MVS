@@ -10,20 +10,9 @@ import { cleanReportEvidence, cleanReportSummary } from '../core/sanitize';
 import type { ReportSummary } from '../core';
 import { cleanNotifyPrefs, defaultNotifyPrefs, withLevel, withReports } from '../app/notify';
 import { REPORT_NOTIFY_GAP_MS } from '../screens/shell/reportsState';
+import { appReady } from './appReady';
 
 const en: Settings = { locale: 'en', theme: 'light', uiScale: 1, fontSize: 15 };
-
-/**
- * The app is up and Shell's effects have run. The composer can be in the DOM
- * before them, and Shell subscribes to report.received and notify.click in
- * effects: an event a test emitted in that gap had no listener and was
- * dropped, so the expected notification never came (the CI flake under load;
- * the same race as #596).
- */
-async function appReady() {
-  await screen.findByRole('textbox', { name: /^Message / });
-  await act(async () => {});
-}
 
 // `prepare` runs before the app starts (the sanitizer wraps the core then).
 async function setup(prepare?: (core: MockCore) => unknown) {

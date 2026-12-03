@@ -17,6 +17,8 @@ export interface DesktopBridge {
   onEvent(callback: (event: string, payload: unknown) => void): () => void;
   /** G-62: the unread total for the taskbar / dock (desktop only). */
   setUnreadCount?(count: number): Promise<boolean>;
+  /** The app's language, for main's own dialogs (the link prompt; desktop only). */
+  setUiLanguage?(lang: string): Promise<boolean>;
   /** G-74: push-to-talk settings (desktop only). */
   setPushToTalk?(settings: PushToTalkSettings): Promise<PushToTalkResult>;
   /** G-78: the app lock (desktop only). Main owns it; see docs/design/app-lock.md. */
@@ -244,6 +246,16 @@ export async function setUnreadCount(count: number, bridge: DesktopBridge | unde
   }
 }
 
+/** Tells the desktop shell the app's language (its link prompt follows it); false outside it. */
+export async function setUiLanguage(lang: string, bridge: DesktopBridge | undefined = typeof window === 'undefined' ? undefined : window.mvs): Promise<boolean> {
+  if (typeof bridge?.setUiLanguage !== 'function') return false;
+  try {
+    return (await bridge.setUiLanguage(lang)) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Errors the shell adds to the core's own codes: `timeout` (the core did not
  * answer in time; show "busy"), `core-unavailable`, `core-restarted`,
@@ -254,7 +266,7 @@ export async function setUnreadCount(count: number, bridge: DesktopBridge | unde
  * late listeners. Not update.required: main's update.gate already carries
  * that state (re-sent on every load, and asked with mvs.updateGate()).
  */
-const NO_GATE = { required: false, version: null, active: false, phase: 'none', endedCall: false };
+const NO_GATE = { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null };
 
 const STATE_EVENTS = new Set(['core.status', 'memberRelay.changed', 'update.ready']);
 

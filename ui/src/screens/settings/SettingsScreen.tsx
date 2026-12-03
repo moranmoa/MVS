@@ -4,7 +4,7 @@ import { useAppStore } from '../../app/App';
 import { FONT_MAX, FONT_MIN, SCALE_MAX, SCALE_MIN, useSettings, type Theme } from '../../app/settings';
 import { useStore } from '../../app/store';
 import { useCore, type AppInfo, type StorageUsage } from '../../core';
-import { Avatar, Code, Dialog, Name, RICH } from '../../components/common';
+import { Avatar, Code, Dialog, Name, richTags } from '../../components/common';
 import { CheckIcon, ShieldIcon } from '../../components/icons';
 import { LanguagePicker } from '../../components/LanguagePicker';
 import { textDir, useUiDir } from '../../app/textDir';
@@ -245,7 +245,7 @@ function AppearanceSection() {
         />
       </label>
       <p className="muted small">
-        <FormattedMessage id="settings.zoomHint" values={RICH} />
+        <FormattedMessage id="settings.zoomHint" values={richTags()} />
       </p>
       <div>
         <button type="button" className="secondary small" onClick={() => update({ uiScale: 1, fontSize: 15 })}>
@@ -478,6 +478,37 @@ function StorageSection() {
   );
 }
 
+/** relay-in-app §3: the port map's state in words. Never an address, and no port here (the Privacy line has it). */
+const PORT_MAP_DIAG = {
+  off: 'diag.portMap.off',
+  asking: 'diag.portMap.asking',
+  on: 'diag.portMap.on',
+  refused: 'diag.portMap.refused',
+  'not-possible': 'diag.portMap.notPossible',
+  unavailable: 'diag.portMap.unavailable',
+} as const;
+
+/** One line, "Port mapping: {state}"; nothing when the core has no port map (an older core, or not desktop). */
+function PortMapDiagnostics() {
+  const store = useAppStore();
+  const kind = useStore(store, (s) => s.memberRelay?.portMap?.state.kind);
+  if (!kind) return null;
+  return (
+    <p className="diag-portmap">
+      <FormattedMessage
+        id="diag.portMap"
+        values={{
+          state: (
+            <bdi key="state">
+              <FormattedMessage id={PORT_MAP_DIAG[kind]} />
+            </bdi>
+          ),
+        }}
+      />
+    </p>
+  );
+}
+
 function DiagnosticsSection() {
   const core = useCore();
   const [done, setDone] = useState(false);
@@ -497,6 +528,7 @@ function DiagnosticsSection() {
       <p>
         <FormattedMessage id="settings.diag.body" />
       </p>
+      <PortMapDiagnostics />
       <div className="actions">
         <button type="button" className="primary" onClick={exportFile}>
           <FormattedMessage id="settings.diag.export" />

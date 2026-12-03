@@ -478,6 +478,8 @@ export class Store {
     const was = this.state.gate;
     if (was?.required && !g.required) return;
     this.set({ gate: g });
+    // launch-update-check §2: a check worked and nothing is required: say so once.
+    if (was?.active && was.reason === 'unverified' && !g.required && !(g.active && g.reason === 'unverified')) this.showFlash('update.unverified.cleared');
   }
 
   /** #577: the banner's Retry (and its quiet re-check every 15 minutes). */

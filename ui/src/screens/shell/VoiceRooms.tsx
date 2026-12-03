@@ -14,7 +14,7 @@ import { isCoreError, useCore, type Id, type Member, type ServerSummary, type Vo
 import { VOICE_ROOM_LIMIT_MAX, VOICE_ROOM_NAME_MAX, VOICE_ROOMS_MAX } from '../../core/sanitize';
 import { CallError, codeOf, FAILURE_TEXT, ipNoticeSeen, rememberIpNotice, VOLUME_TICKS, VolumeTicks, type CallEngine } from './CallBar';
 import { useVoiceP2p } from '../../voice/useVoiceP2p';
-import { useUpdateRequired } from './UpdateRequired';
+import { gateReasonId, useGateMode, useUpdateRequired } from './UpdateRequired';
 
 const NO_MEMBERS: Member[] = [];
 const NO_ROOMS: VoiceRoom[] = [];
@@ -38,6 +38,7 @@ export function VoiceRooms({ server, myId, engine }: { server: ServerSummary; my
   // Relay-only turns calls off, except with G-81 B on: then calls go through our relay (the v3 notice says so).
   // #577: a required update: no calls either (main refuses joinCall).
   const updateRequired = useUpdateRequired();
+  const gateMode = useGateMode();
   const callsBlocked = (relayOnly && !p2p) || updateRequired;
   const callError = useStore(store, (s) => s.callError);
   const callRoomId = useStore(store, (s) => s.call?.channelId ?? null);
@@ -106,7 +107,7 @@ export function VoiceRooms({ server, myId, engine }: { server: ServerSummary; my
   }, [rooms, callRoomId, intl]);
 
   const capped = rooms.length >= VOICE_ROOMS_MAX;
-  const rootBlocked = updateRequired ? 'update.required.disabled' : callsBlocked ? 'call.error.relayOnly' : capped ? 'voiceRooms.capReached' : null;
+  const rootBlocked = updateRequired ? gateReasonId(gateMode) : callsBlocked ? 'call.error.relayOnly' : capped ? 'voiceRooms.capReached' : null;
 
   const start = (action: Pending, from: HTMLElement | null) => {
     returnTo.current = from;

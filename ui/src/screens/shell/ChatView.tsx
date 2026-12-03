@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FormattedMessage, useIntl } from 'react-intl';
 import { useAppStore } from '../../app/App';
 import { useStore } from '../../app/store';
-import { UPDATE_REASON_ID, useReadOnlyProps, useUpdateRequired } from './UpdateRequired';
+import { UPDATE_REASON_ID, gateReasonId, useGateMode, useReadOnlyProps } from './UpdateRequired';
 import { isCoreError, useCore, type Id, type Member, type Message, type ServerSummary } from '../../core';
 import { Avatar, Code, Dialog, Name, richTags } from '../../components/common';
 import { BackIcon, CloseIcon, EditIcon, HashIcon, RefreshIcon, ReplyIcon, SendIcon, SmileIcon, UsersIcon, WifiOffIcon } from '../../components/icons';
@@ -19,6 +19,7 @@ const utf8 = new TextEncoder();
 import { MemberNames, MessageList } from './MessageList';
 import { displayName } from './MemberList';
 import { ReportDialog, type ReportRequest } from './ReportDialog';
+import { RelayHealthChip } from './RelayHealth';
 
 const NO_MEMBERS: Member[] = [];
 
@@ -59,7 +60,7 @@ export function ChatView({
   const isOwner = server.ownerId === myId;
   // #589: an update ready to install (the rail pill's state), for the update-needed line.
   const staged = useStore(store, (s) => s.update);
-  const updateRequired = useUpdateRequired();
+  const gateMode = useGateMode();
 
   // G-21: where the new messages started when I opened the channel. Kept until
   // I leave it, even after it's all read, so the divider stays put.
@@ -182,6 +183,7 @@ export function ChatView({
             )
           ))}
         <span className="spacer" />
+        <RelayHealthChip serverId={server.id} />
         <button
           type="button"
           className={`icon-button members-button ${membersOpen ? 'pressed' : ''}`}
@@ -264,7 +266,9 @@ export function ChatView({
           }}
           onEditLast={editLast}
           onTyping={onTyping}
-          readOnly={updateRequired}
+          // launch-update-check §1: while checking the draft stays typeable; only sending waits.
+          readOnly={gateMode === 'required' || gateMode === 'unverified'}
+          holdSend={gateMode === 'checking'}
           onSubmit={async (body) => {
             if (editing) {
               if (body !== editing.body) await core.editMessage(editing.id, body);
@@ -357,6 +361,7 @@ function Composer({
   onTyping,
   onSubmit,
   readOnly = false,
+  holdSend = false,
 }: {
   members: Member[];
   myId: string;
@@ -371,9 +376,12 @@ function Composer({
   onSubmit: (body: string) => Promise<void>;
   /** #577: a required update: the draft stays (selectable, copyable), nothing sends. */
   readOnly?: boolean;
+  /** 0.7.0: the launch update check is running: typing works, sending waits. */
+  holdSend?: boolean;
 }) {
   const intl = useIntl();
   const readOnlyProps = useReadOnlyProps();
+  const reasonId = gateReasonId(useGateMode());
   const [text, setText] = useState('');
   // Empty: the interface direction (cursor and placeholder on the right in Hebrew).
   const textProps = useUserTextProps(text);
@@ -481,7 +489,7 @@ function Composer({
 
   const submit = async () => {
     const body = toTokens(text.trim(), mentionMap.current);
-    if (!body || tooLong || readOnly) return;
+    if (!body || tooLong || readOnly || holdSend) return;
     setFailed(null);
     onTyping(false);
     if (!editing) setText('');
@@ -559,7 +567,7 @@ function Composer({
           title={intl.formatMessage({ id: 'emoji.insert' })}
           aria-haspopup="dialog"
           aria-expanded={emojiOpen}
-          {...readOnlyProps}
+          {...(readOnly ? readOnlyProps : {})}
           onClick={() => {
             const el = ref.current;
             caret.current = el ? [el.selectionStart ?? text.length, el.selectionEnd ?? text.length] : null;
@@ -576,7 +584,7 @@ function Composer({
           readOnly={readOnly}
           rows={1}
           value={text}
-          placeholder={intl.formatMessage(readOnly ? { id: 'update.required.disabled' } : { id: 'chat.composer' }, { channel: channelName })}
+          placeholder={intl.formatMessage(readOnly ? { id: reasonId } : { id: 'chat.composer' }, { channel: channelName })}
           aria-label={intl.formatMessage({ id: 'chat.composer' }, { channel: channelName })}
           aria-controls="mention-suggestions"
           aria-autocomplete="list"
@@ -636,7 +644,14 @@ function Composer({
           }}
         />
         <EmojiPicker mode="composer" open={emojiOpen} anchor={emojiButton} onClose={() => setEmojiOpen(false)} onPick={insertEmoji} />
-        <button type="submit" className="icon-button send" aria-label={intl.formatMessage({ id: 'chat.send' })} disabled={!text.trim() || tooLong || readOnly}>
+        <button
+          type="submit"
+          className="icon-button send"
+          aria-label={intl.formatMessage({ id: 'chat.send' })}
+          disabled={!text.trim() || tooLong || readOnly || holdSend}
+          title={holdSend ? intl.formatMessage({ id: reasonId }) : undefined}
+          aria-describedby={holdSend ? UPDATE_REASON_ID : undefined}
+        >
           <SendIcon />
         </button>
       </form>

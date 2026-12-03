@@ -7,7 +7,7 @@
 // through the relay (run.sh). The relay address is never printed here.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -18,12 +18,23 @@ const ROUNDS = Number(process.env.ROUNDS ?? 10);
 const cfg = JSON.parse(readFileSync('/cfg/mvs-config.json', 'utf8'));
 const RV = '/rendezvous';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const put = (name, data = {}) => writeFileSync(join(RV, `${ROLE}.${name}.json`), JSON.stringify(data));
+// Written whole (tmp + rename), since RV can be a folder two machines sync.
+const put = (name, data = {}) => {
+  const f = join(RV, `${ROLE}.${name}.json`);
+  writeFileSync(`${f}.tmp`, JSON.stringify(data));
+  renameSync(`${f}.tmp`, f);
+};
 async function take(name, timeout = 300_000) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
     const f = join(RV, `${OTHER}.${name}.json`);
-    if (existsSync(f)) return JSON.parse(readFileSync(f, 'utf8'));
+    if (existsSync(f)) {
+      try {
+        return JSON.parse(readFileSync(f, 'utf8'));
+      } catch {
+        // half-synced: read it again
+      }
+    }
     await sleep(100);
   }
   throw new Error(`timed out waiting for ${OTHER}'s ${name}`);
@@ -37,7 +48,7 @@ for (const b of (cfg.bootstrap ?? []).slice(0, 4)) args.push('--bootstrap', b);
 const JOIN_LOG = process.env.JOIN_LOG === '1';
 const child = spawn('/core/mvs-core', args, {
   stdio: ['pipe', 'pipe', 'pipe'],
-  env: { ...process.env, ...(JOIN_LOG ? { RUST_LOG: 'off,mvs::join=info,sync=debug' } : {}) },
+  env: { ...process.env, ...(JOIN_LOG ? { RUST_LOG: 'off,mvs::join=debug,mvs::keys=debug,mvs::lock=debug,sync=debug' } : {}) },
 });
 if (JOIN_LOG) createInterface({ input: child.stderr }).on('line', (l) => console.log(`core: ${l}`));
 else child.stderr.on('data', () => {});
@@ -119,6 +130,23 @@ const bodies = async (channelId) => {
   const n = await call('getMessageCount', { channelId });
   return n ? (await call('getMessages', { channelId, start: 0, end: n })).messages.map((m) => m.body) : [];
 };
+/**
+ * Starts watching the channel for a message starting with `prefix` before
+ * the other side's rendezvous file can arrive, and stamps its arrival on the
+ * local clock. Across two machines the file comes through a synced folder,
+ * often after the message itself, so waiting for the file first would time
+ * the folder sync, not delivery. `.done` resolves { at, body }, or null on
+ * timeout or stop().
+ */
+function watch(channelId, prefix, timeout) {
+  let stopped = false;
+  const done = until(async () => {
+    if (stopped) return { at: null, body: null };
+    const body = (await bodies(channelId)).find((b) => b.startsWith(prefix));
+    return body ? { at: Date.now(), body } : null;
+  }, timeout).then((v) => (v?.at == null ? null : v));
+  return { done, stop: () => (stopped = true) };
+}
 
 const rows = [];
 try {
@@ -135,9 +163,15 @@ try {
       const s = await call('createServer', { input: { name: `live smoke ${r}`, ageRestriction: 'none' } });
       const chan = await general(s.id);
       put(`invite-${r}`, { link: s.inviteLink });
-      const { at, text } = await take(`sent-${r}`);
-      const got = await until(async () => (await bodies(chan)).includes(text), 60_000);
-      const bToA = got ? Date.now() - at : null;
+      // B's join (up to 120 s), refusals (60 s) and key wait (150 s) come first.
+      const arrival = watch(chan, `hello ${r} `, 400_000);
+      const { at, text } = await take(`sent-${r}`, 400_000).catch((e) => {
+        arrival.stop();
+        throw e;
+      });
+      if (text === '(no join)') arrival.stop();
+      const got = await arrival.done;
+      const bToA = got && got.body === text ? got.at - at : null;
       const reply = `reply ${r} ${Date.now()}`;
       const sent = await sendTimed(chan, reply);
       put(`reply-${r}`, { at: sent.at, text: reply });
@@ -183,10 +217,14 @@ try {
           ? `round ${r}: FAIL first send refused ${refusals}x (not-allowed); it worked ${((Date.now() - t1) / 1000).toFixed(1)} s after joining`
           : `round ${r}: first send OK (${Date.now() - t1} ms${sent.keyWait == null ? ', not held' : `, of which ${sent.keyWait} ms held for the channel key`})`,
       );
+      const arrival = watch(chan, `reply ${r} `, 300_000);
       put(`sent-${r}`, { at: sent.at, text });
-      const reply = await take(`reply-${r}`);
-      const got = await until(async () => (await bodies(chan)).includes(reply.text), 60_000);
-      put(`got-${r}`, { aToB: got ? Date.now() - reply.at : null, keyWait: sent.keyWait });
+      const reply = await take(`reply-${r}`).catch((e) => {
+        arrival.stop();
+        throw e;
+      });
+      const got = await arrival.done;
+      put(`got-${r}`, { aToB: got && got.body === reply.text ? got.at - reply.at : null, keyWait: sent.keyWait });
       rows.push({ round: r, join, keyWait: sent.keyWait });
     }
   }

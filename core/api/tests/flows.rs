@@ -66,6 +66,7 @@ fn names(events: &[Event]) -> Vec<&'static str> {
             Event::UpdateReady(_) => "update.ready",
             Event::UpdateProgress { .. } => "update.progress",
             Event::UpdateRequired(_) => "update.required",
+            Event::UpdateHold { .. } => "update.hold",
             Event::UpdateInstalled { .. } => "update.installed",
             Event::UpdateRolledBack { .. } => "update.rolledBack",
             Event::Notice { .. } => "notice",
@@ -611,8 +612,9 @@ fn dispatcher_errors() {
     assert_eq!(
         info["ok"],
         // `updateRequired` is always present: `null` unless a required
-        // update is pending (the contract #586 reads).
-        serde_json::json!({ "version": "0.1.0-alpha", "updateChannel": "stable", "relayOnly": false, "updateRequired": null })
+        // update is pending (the contract #586 reads); `updateHold` too,
+        // `null` unless the launch gate holds.
+        serde_json::json!({ "version": "0.1.0-alpha", "updateChannel": "stable", "relayOnly": false, "updateRequired": null, "updateHold": null, "updateLastVerifiedAt": null })
     );
     // A bad argument is a bad request, not a change.
     assert_eq!(error(r#"{"cmd":"setRelayOnly","args":{"on":"yes"}}"#), "bad-request");
@@ -860,6 +862,18 @@ fn notices(peer: &Peer) -> Vec<NoticeKind> {
         .collect()
 }
 
+/// The notices as a set (TL N1 on #717): their order within one command
+/// or round is not part of the contract.
+fn notice_set(peer: &Peer) -> Vec<String> {
+    notice_set_of(&notices(peer))
+}
+
+fn notice_set_of(kinds: &[NoticeKind]) -> Vec<String> {
+    let mut set: Vec<String> = kinds.iter().map(|k| format!("{k:?}")).collect();
+    set.sort();
+    set
+}
+
 /// M2: a kick re-keys the channel, so the kicked member can't read what
 /// comes next and the others can still write. A kick nobody re-keyed for
 /// is re-keyed by the next moderator who reads it; a plain member is told
@@ -910,7 +924,8 @@ fn a_kick_re_keys_the_channel() {
     let carol_id = carol.core.get_identity().unwrap().unwrap().id;
     owner.events.take();
     owner.core.kick_member(&server.id, &carol_id).unwrap();
-    assert_eq!(notices(&owner), [NoticeKind::EncryptionRenewed]);
+    // T17-W1: the kick also rotates the sync secret, so new invite links.
+    assert_eq!(notice_set(&owner), notice_set_of(&[NoticeKind::EncryptionRenewed, NoticeKind::InvitesReissued]));
     let after = owner.core.send_message(&channel, "after", None).unwrap();
 
     guest.core.sync_now().unwrap();
@@ -950,7 +965,8 @@ fn a_kick_re_keys_the_channel() {
     // The owner reads the kick and re-keys; then the guest can write again.
     owner.events.take();
     owner.core.sync_now().unwrap();
-    assert_eq!(notices(&owner), [NoticeKind::EncryptionRenewed]);
+    // T17-W1: as a rotator the owner also rotates the sync secret for it.
+    assert_eq!(notice_set(&owner), notice_set_of(&[NoticeKind::InvitesReissued, NoticeKind::EncryptionRenewed]));
     guest.core.sync_now().unwrap();
     guest.core.send_message(&channel, "back", None).unwrap();
     owner.core.sync_now().unwrap();
@@ -1980,6 +1996,79 @@ fn join_re_keys_spend_a_token_bucket() {
     assert!(!bodies.iter().any(|b| b == "before anyone joined"), "{bodies:?}");
 }
 
+/// Latency (TL plan): a fresh server always has a token for its first
+/// joiner, whatever the owner did before anyone joined (more channels,
+/// messages, a rename, many rounds). The owner's first round after the join
+/// re-keys at once, and the joiner's send held for that key goes out in its
+/// own first round after it: one round each, nothing waits on a timer.
+#[test]
+fn a_fresh_servers_first_joiner_is_keyed_in_one_round_each() {
+    let world = World::new();
+    let (owner, server, channel) = keyed_server(&world, "Fresh");
+    // Server setup: nothing here may spend a join token.
+    owner.core.create_channel(&server.id, "second", false).unwrap();
+    owner.core.create_channel(&server.id, "third", false).unwrap();
+    owner.core.rename_server(&server.id, "Fresh!").unwrap();
+    for i in 0..5 {
+        owner.core.send_message(&channel, &format!("setup {i}"), None).unwrap();
+        owner.core.sync_now().unwrap();
+        advance(&world, 1_000);
+    }
+    assert!(owner.core.next_rekey_in().is_none());
+    advance(&world, 61_000);
+
+    // The joiner writes right after its join: held, as no key reached it yet.
+    let before = rotations(&world, &server);
+    let peer = joiner(&world, &server, "First");
+    peer.core.sync_now().unwrap();
+    let held = peer.core.send_message(&channel, "first words", None).unwrap();
+    assert_eq!(held.send_state, Some(SendState::Pending));
+    assert!(held.id.starts_with(KEY_PENDING_PREFIX));
+
+    // One owner round: re-keyed now, for a token, with nothing left waiting.
+    owner.core.sync_now().unwrap();
+    assert!(rotations(&world, &server) > before, "the first joiner waited for a token");
+    assert!(owner.core.next_rekey_in().is_none());
+
+    // One joiner round: the held message goes out, replacing its pending ID.
+    peer.events.take();
+    peer.core.sync_now().unwrap();
+    let sent: Vec<Message> = peer
+        .events
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::MessageUpdated(m) if m.replaces.as_deref() == Some(held.id.as_str()) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 1, "the held send didn't go out in the joiner's first round after the key");
+    owner.core.sync_now().unwrap();
+    let bodies: Vec<String> =
+        owner.core.get_messages(&channel, 0, 20).unwrap().messages.into_iter().map(|m| m.body).collect();
+    assert!(bodies.iter().any(|b| b == "first words"), "{bodies:?}");
+}
+
+/// Latency (TL plan): a join that went through asks for a sync round at
+/// once, so the join re-key is fetched without waiting for the next tick.
+#[test]
+fn a_join_asks_for_a_sync_round_at_once() {
+    let world = World::new();
+    let (_owner, server, _channel) = keyed_server(&world, "Wake");
+    let peer = {
+        use api::crypto::GroupKeysCipher;
+        world.peer_with(Arc::new(MemoryStore::new()), None, Arc::new(GroupKeysCipher::locked()))
+    };
+    sign_up(&peer, "Joiner");
+    let before = world.network.wakes();
+    peer.core.join_server(&server.invite_link).unwrap();
+    assert_eq!(world.network.wakes(), before + 1);
+    // A link that doesn't join anything asks for nothing.
+    let before = world.network.wakes();
+    peer.core.join_server("mvs://join/nonsense").unwrap();
+    assert_eq!(world.network.wakes(), before);
+}
+
 /// QA's lost-message P1: a member who just joined never saw a message that
 /// another member sent between the join and the join re-key reaching the
 /// sender. The sender already saw the joiner in the control log, but its
@@ -2985,6 +3074,62 @@ impl Network for ClosingNet {
     fn close_server(&self, server: ServerId) {
         self.closed.lock().unwrap().push(server);
     }
+}
+
+/// GAP-27: every way out of a server ends in the network's `close_server`
+/// (the store.db purge): my leave (once delivered), the owner's close (for
+/// the owner, and for a member who reads it), and an age removal.
+#[test]
+fn a_leave_a_close_and_an_age_removal_each_close_the_server_in_sync() {
+    let world = World::new();
+    let closing = |name: &str, birth_date: &str| {
+        let net = Arc::new(ClosingNet { world: world.network.clone(), closed: Default::default() });
+        let peer = world.peer_on(net.clone(), Arc::new(MemoryStore::new()), None, Arc::new(PendingGroupKeys));
+        let input = NewIdentityInput { birth_date: birth_date.into(), ..adult() };
+        let created = peer.core.create_identity(input).unwrap();
+        assert!(answer(&peer, &created.words, &[]).1.unwrap().ok);
+        let profile = ProfileInput { display_name: name.into(), bio: None, avatar_data_url: None, avatar_small: None, color: None };
+        peer.core.update_profile(profile).unwrap();
+        (peer, net)
+    };
+    let id_of = |s: &ServerSummary| ServerId::from_bytes(hex::decode(&s.id).unwrap().try_into().unwrap());
+    let (owner, owner_net) = closing("Owner", "1990-05-01");
+
+    // A leave.
+    let left = owner.core.create_server("Left", AgeRestriction::None).unwrap();
+    let (leaver, leaver_net) = closing("Leaver", "1990-05-01");
+    leaver.core.join_server(&left.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    leaver.core.sync_now().unwrap();
+    assert!(leaver_net.closed.lock().unwrap().is_empty());
+    leaver.core.leave_server(&left.id).unwrap();
+    assert_eq!(*leaver_net.closed.lock().unwrap(), [id_of(&left)], "a leave closes it");
+
+    // The owner's close, and a member reading it.
+    let closed = owner.core.create_server("Closed", AgeRestriction::None).unwrap();
+    let (member, member_net) = closing("Member", "1990-05-01");
+    member.core.join_server(&closed.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    member.core.sync_now().unwrap();
+    assert!(owner_net.closed.lock().unwrap().is_empty());
+    owner.core.close_server(&closed.id).unwrap();
+    assert_eq!(*owner_net.closed.lock().unwrap(), [id_of(&closed)], "the owner's close closes it");
+    member.core.sync_now().unwrap();
+    assert_eq!(*member_net.closed.lock().unwrap(), [id_of(&closed)], "reading the close closes it");
+
+    // An age removal: a minor in a server raised to 18+.
+    let adults = owner.core.create_server("Adults", AgeRestriction::None).unwrap();
+    let (minor, minor_net) = closing("Minor", "2009-06-01");
+    minor.core.join_server(&adults.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    minor.core.sync_now().unwrap();
+    owner.core.set_age_restriction(&adults.id, AgeRestriction::Eighteen).unwrap();
+    minor.core.sync_now().unwrap();
+    assert!(minor.core.list_servers().unwrap().is_empty());
+    // It leaves: the sync subscription stays until the leave outbox has
+    // delivered the Leave (next round), then closes.
+    minor.core.sync_now().unwrap();
+    assert_eq!(*minor_net.closed.lock().unwrap(), [id_of(&adults)], "an age removal closes it");
 }
 
 /// Tech lead (#263): a forged answer that fails the join closes the server

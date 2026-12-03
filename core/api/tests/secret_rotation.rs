@@ -1,8 +1,8 @@
 #![cfg(feature = "test-hooks")]
 //! T17: a kick rotates the server's sync secret (PO on #557). The remaining
 //! members move to the new one; the removed can't open it (S2); a rotation
-//! voided by a concurrent kick never counts (Tech Lead on #592); and no
-//! rotation is written before the release that turns writing on.
+//! voided by a concurrent kick never counts (Tech Lead on #592); and rotations
+//! are written by default from 0.7.0 (T17-W1).
 
 mod common;
 
@@ -86,8 +86,9 @@ fn a_kick_rotates_the_secret_for_the_members_who_stay() {
     assert_eq!(rotations(&world, &server).len(), 1);
 }
 
+/// T17-W1: writing is on in this release, with no test hook.
 #[test]
-fn nothing_is_written_until_the_release_turns_it_on() {
+fn a_kick_rotates_without_any_test_hook() {
     let world = World::new();
     let (owner, _, _) = person(&world, "Owner");
     let (bob, _, bob_id) = person(&world, "Bob");
@@ -96,7 +97,7 @@ fn nothing_is_written_until_the_release_turns_it_on() {
     owner.core.sync_now().unwrap();
     owner.core.kick_member(&server.id, &bob_id).unwrap();
     owner.core.sync_now().unwrap();
-    assert!(rotations(&world, &server).is_empty());
+    assert_eq!(rotations(&world, &server).len(), 1);
 }
 
 /// Tech Lead on #592: a rotation voided by a concurrent kick of its author

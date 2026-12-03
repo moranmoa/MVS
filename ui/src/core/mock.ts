@@ -76,8 +76,22 @@ export interface MockOptions {
   updateRolledBack?: boolean;
   /** G-52: shortly after start, a server I'm in is removed for its new 18+ limit (screenshots). */
   ageRemoved?: boolean;
+  /** Relay health (#663): the staff chip's value for servers I own (screenshots); none by default. */
+  relayHealth?: RelayHealth;
   /** #577: a required update is pending from the start, in this banner state (screenshots). */
   updateRequired?: 'downloading' | 'ready' | 'offline' | 'check-clock' | 'not-available' | 'failed';
+  /** 0.7.0: while downloading, main's step (update.gate.downloadPercent; screenshots). */
+  requiredPercent?: 0 | 25 | 50 | 75 | 100;
+  /** 0.7.0: the staged required update carries release notes ("What's new"; screenshots). */
+  requiredNotes?: boolean;
+  /** 0.7.0: the launch update check runs this long with sync held, then ends (launchOutcome). */
+  launchCheckMs?: number;
+  /** 0.7.0: how the launch check ends: up to date (default) or past the grace. */
+  launchOutcome?: 'ok' | 'unverified';
+  /** 0.7.0: no update check has worked for over 7 days, from the start. */
+  unverified?: boolean;
+  /** 0.7.0: "Try again" while unverified: fails (default), works, or never ends (screenshots). */
+  unverifiedRetry?: 'fail' | 'ok' | 'hang';
   /** #622: this long after joining a call, a required update ends it (as main does). */
   requiredInCallMs?: number;
   /** Act as if in a voice call: restartToUpdate is refused with not-allowed. */
@@ -241,6 +255,9 @@ interface MockRoom {
   members: VoiceRoomMember[];
 }
 
+/** 0.7.0: the demo notes of a staged required update (both directions, like real notes). */
+const REQUIRED_NOTES = 'Calls work across networks now.\nקישורי הזמנה עובדים גם בלי ממסר.\nFixes for the update banner.';
+
 export class MockCore implements CoreApi {
   private get gapMs(): number {
     return this.options.messageGapMs ?? MESSAGE_GAP_MS;
@@ -329,9 +346,20 @@ export class MockCore implements CoreApi {
         }, 600),
       );
     }
+    // 0.7.0: the launch check (sync held), or past the grace from the start.
+    if (options.unverified) this.launch = 'unverified';
+    if (options.launchCheckMs !== undefined) {
+      this.launch = 'checking';
+      this.timers.push(
+        setTimeout(() => {
+          this.launch = options.launchOutcome === 'unverified' ? 'unverified' : null;
+          void this.getUpdateGate().then((g) => this.emit('update.gate', g));
+        }, options.launchCheckMs),
+      );
+    }
     if (options.updateRequired === 'ready') {
       // #577: the required version is already downloaded and staged.
-      this.timers.push(setTimeout(() => this.emit('update.ready', { version: '0.6.0', waitingForCall: false, notes: null }), 100));
+      this.timers.push(setTimeout(() => this.emit('update.ready', { version: '0.6.0', waitingForCall: false, notes: options.requiredNotes ? REQUIRED_NOTES : null }), 100));
     }
     if (options.updateAfterMs !== undefined) {
       this.timers.push(
@@ -1357,12 +1385,21 @@ export class MockCore implements CoreApi {
     return { count: s.members.filter((m) => m.id !== this.identity?.id).filter((_, i) => i % 3 === 0).length };
   }
 
-  /** Relay health (#663): a demo snapshot for the owner (4 relays, fair); null below admin. */
+  /** Relay health (#663): the last tick's snapshot for staff (the relayHealth option, else none); null below admin. */
   async relayHealth(serverId: Id): Promise<RelayHealth | null> {
     const s = this.servers.get(serverId);
     if (!s) throw err({ code: 'not-found' });
     if (s.summary.ownerId !== this.identity?.id) return null;
-    return { countBucket: 4, colour: 'fair', measuring: false };
+    if (this.relayHealthBy.has(serverId)) return this.relayHealthBy.get(serverId) ?? null;
+    return this.options.relayHealth ?? null;
+  }
+
+  private relayHealthBy = new Map<Id, RelayHealth | null>();
+
+  /** Tests: a tick's snapshot for one server; with emit, its 'relayHealth.changed' too. */
+  simulateRelayHealth(serverId: Id, health: unknown, emit = true): void {
+    this.relayHealthBy.set(serverId, health as RelayHealth | null);
+    if (emit) this.emit('relayHealth.changed', { serverId, health: health as RelayHealth | null });
   }
 
   async leaveServer(serverId: Id): Promise<void> {
@@ -2121,13 +2158,33 @@ export class MockCore implements CoreApi {
     this.releaseChannel = channel;
   }
 
+  /** 0.7.0: main holds the app for the launch check, or past the grace; null: not held. */
+  private launch: 'checking' | 'unverified' | null = null;
+
+  /** 0.7.0 demo: the last check that worked, 9 days ago at a fixed time of day. */
+  private static readonly LAST_VERIFIED = Date.UTC(2026, 10, 24, 8, 30);
+
   async getUpdateGate(): Promise<UpdateGate> {
     const r = this.options.updateRequired ?? (this.gateEnded ? 'downloading' : undefined);
+    if (!r && this.launch) {
+      const lastVerifiedAt = this.launch === 'unverified' ? MockCore.LAST_VERIFIED : null;
+      return { required: false, version: null, active: true, phase: 'gated', endedCall: false, downloadPercent: null, reason: this.launch, lastVerifiedAt };
+    }
     if (!r) return { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null };
-    return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded, downloadPercent: null };
+    const downloadPercent = r === 'downloading' ? (this.options.requiredPercent ?? null) : null;
+    return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded, downloadPercent };
   }
 
   async checkUpdate(): Promise<string> {
+    if (this.launch === 'unverified') {
+      const how = this.options.unverifiedRetry ?? 'fail';
+      if (how === 'hang') return new Promise(() => {});
+      await this.wait(150);
+      if (how === 'fail') return 'offline';
+      this.launch = null;
+      this.emit('update.gate', await this.getUpdateGate());
+      return 'ok';
+    }
     await this.wait(150);
     const r = this.options.updateRequired;
     return r === 'offline' || r === 'check-clock' ? r : r === 'failed' ? 'invalid-update' : 'ok';

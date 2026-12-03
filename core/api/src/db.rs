@@ -1,6 +1,7 @@
 //! Local SQLite store: records, the servers I'm in, settings, and the
 //! profile (encrypted with the identity's storage key).
 
+use std::cell::Cell;
 use std::path::Path;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -78,8 +79,24 @@ fn leave_key(server: ServerId) -> String {
 }
 const NONCE_LEN: usize = 24;
 
+/// Durability classes (TL on the WAL PR). A file database runs WAL with
+/// `synchronous = NORMAL`: a commit is an append, fsynced at the next
+/// checkpoint, so a power cut may lose the last commits but never
+/// consistency. That is fine for what the network gives back (fetched
+/// records, presence, caches). What only this device has, or what a
+/// publish refers to, is written durably (`FULL`: the WAL is fsynced at the
+/// commit, and with it every earlier `NORMAL` frame) before anything depends
+/// on it:
+/// - durable: server secrets and kept previous secrets, the profile, the
+///   leave outbox, `add_server`, my own records (`put_own_record`,
+///   `put_records` for my key rotations, a durable batch);
+/// - `NORMAL`: other members' records, prunes, kv caches and markers.
 pub(crate) struct Db {
     conn: Connection,
+    /// A file, not memory: WAL and the durable switch apply.
+    file: bool,
+    /// Inside `begin`..`end`: whether that batch commits durably.
+    batch_durable: Cell<Option<bool>>,
 }
 
 fn internal(_: impl std::fmt::Debug) -> CoreError {
@@ -94,8 +111,84 @@ impl Db {
             None => Connection::open_in_memory(),
         }
         .map_err(internal)?;
+        if path.is_some() {
+            // Latency (join/key, devops A/B on test relay a): with SQLite's
+            // defaults (a rollback journal, `synchronous = FULL`) every
+            // autocommit write pays several fsyncs, all under the core lock:
+            // seconds per join or sync round on a busy disk. WAL with
+            // `NORMAL`, as sync's store already uses: one append per commit
+            // and fsyncs only at checkpoints. A power cut may lose the last
+            // commits fetched from the network, never consistency; what only
+            // this device has is written durably (see `Db`). Sign-out
+            // checkpoints the WAL (`wipe`) and deletes `-wal`/`-shm` with the
+            // file (`finish_sign_out`).
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;").map_err(internal)?;
+        }
         conn.execute_batch(SCHEMA).map_err(internal)?;
-        Ok(Db { conn })
+        Ok(Db { conn, file: path.is_some(), batch_durable: Cell::new(None) })
+    }
+
+    /// Runs `write` with the WAL fsynced at its commit(s). SQLite refuses to
+    /// change `synchronous` inside a transaction, so within a batch the
+    /// batch decides. A `NORMAL` batch is only sync's ingest of fetched
+    /// records: one of mine there (from my other device, or my own echo)
+    /// is on the network already.
+    fn durably<T>(&self, write: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+        if !self.file || self.batch_durable.get().is_some() {
+            return write();
+        }
+        self.conn.execute_batch("PRAGMA synchronous = FULL").map_err(internal)?;
+        let out = write();
+        let back = self.conn.execute_batch("PRAGMA synchronous = NORMAL").map_err(internal);
+        let out = out?;
+        back?;
+        Ok(out)
+    }
+
+    /// Starts a batch: every write until `end` commits as one transaction,
+    /// one WAL append instead of one per write. `durable` if any write in it
+    /// is durable.
+    pub fn begin(&self, durable: bool) -> Result<(), CoreError> {
+        if self.batch_durable.get().is_some() {
+            return Err(internal("nested batch"));
+        }
+        if durable && self.file {
+            self.conn.execute_batch("PRAGMA synchronous = FULL").map_err(internal)?;
+        }
+        if let Err(e) = self.conn.execute_batch("BEGIN") {
+            if durable && self.file {
+                let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL");
+            }
+            return Err(internal(e));
+        }
+        self.batch_durable.set(Some(durable));
+        Ok(())
+    }
+
+    /// Ends a batch: commits it, or rolls it back when `commit` is false
+    /// (a write in it failed).
+    pub fn end(&self, commit: bool) -> Result<(), CoreError> {
+        let Some(durable) = self.batch_durable.take() else {
+            return Err(internal("no batch"));
+        };
+        let done = self.conn.execute_batch(if commit { "COMMIT" } else { "ROLLBACK" }).map_err(internal);
+        if done.is_err() && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        if durable && self.file {
+            self.conn.execute_batch("PRAGMA synchronous = NORMAL").map_err(internal)?;
+        }
+        done
+    }
+
+    /// `f` in one transaction, or inside the open batch.
+    fn atomically(&self, f: impl FnOnce() -> Result<(), CoreError>) -> Result<(), CoreError> {
+        if self.batch_durable.get().is_some() {
+            return f();
+        }
+        let tx = self.conn.unchecked_transaction().map_err(internal)?;
+        f()?;
+        tx.commit().map_err(internal)
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, CoreError> {
@@ -132,7 +225,9 @@ impl Db {
             // Names from sqlite_master, quoted: never user input.
             self.conn.execute(&format!("DELETE FROM \"{}\"", table.replace('"', "\"\"")), []).map_err(internal)?;
         }
-        self.conn.execute_batch("VACUUM").map_err(internal)
+        // In WAL mode the deleted pages also sit in `-wal` until a
+        // checkpoint: copy them back and truncate it to nothing.
+        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);").map_err(internal)
     }
 
     /// The profile JSON, sealed with XChaCha20-Poly1305 under the storage
@@ -143,7 +238,7 @@ impl Db {
         let sealed = XChaCha20Poly1305::new(key.into())
             .encrypt(XNonce::from_slice(&nonce), Payload { msg: json, aad: PROFILE_AD })
             .map_err(internal)?;
-        self.set(PROFILE_KEY, &[nonce.as_slice(), &sealed].concat())
+        self.durably(|| self.set(PROFILE_KEY, &[nonce.as_slice(), &sealed].concat()))
     }
 
     pub fn load_profile(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
@@ -173,7 +268,7 @@ impl Db {
         let sealed = XChaCha20Poly1305::new(key.into())
             .encrypt(XNonce::from_slice(&nonce), Payload { msg: secret, aad: &aad })
             .map_err(internal)?;
-        self.set(&secret_key(server), &[nonce.as_slice(), &sealed].concat())
+        self.durably(|| self.set(&secret_key(server), &[nonce.as_slice(), &sealed].concat()))
     }
 
     pub fn load_server_secret(
@@ -226,7 +321,7 @@ impl Db {
         let sealed = XChaCha20Poly1305::new(key.into())
             .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain.as_slice(), aad: &aad })
             .map_err(internal)?;
-        self.set(&previous_secret_key(server), &[nonce.as_slice(), &sealed].concat())
+        self.durably(|| self.set(&previous_secret_key(server), &[nonce.as_slice(), &sealed].concat()))
     }
 
     /// The kept previous secrets, oldest first, each with until when
@@ -365,13 +460,21 @@ impl Db {
             .map_err(internal)
     }
 
-    /// All of `records` or none, in one transaction.
+    /// A record I signed, durably: it is published right after.
+    pub fn put_own_record(&self, record: &Record) -> Result<(), CoreError> {
+        self.durably(|| self.put_record(record))
+    }
+
+    /// My own `records` (a key rotation's parts), all or none, durably.
     pub fn put_records(&self, records: &[Record]) -> Result<(), CoreError> {
-        let tx = self.conn.unchecked_transaction().map_err(internal)?;
-        for record in records {
-            self.put_record(record)?;
-        }
-        tx.commit().map_err(internal)
+        self.durably(|| {
+            self.atomically(|| {
+                for record in records {
+                    self.put_record(record)?;
+                }
+                Ok(())
+            })
+        })
     }
 
     pub fn records(&self, server: ServerId) -> Result<Vec<Record>, CoreError> {
@@ -394,7 +497,10 @@ impl Db {
     /// `secure_delete` on, the record's bytes are overwritten, not left in
     /// free pages.
     pub fn prune_record(&self, stub: &Stub) -> Result<(), CoreError> {
-        let tx = self.conn.unchecked_transaction().map_err(internal)?;
+        self.atomically(|| self.prune_record_now(stub))
+    }
+
+    fn prune_record_now(&self, stub: &Stub) -> Result<(), CoreError> {
         self.conn
             .execute("DELETE FROM records WHERE id = ?1", [stub.id().as_bytes().as_slice()])
             .map_err(internal)?;
@@ -408,7 +514,7 @@ impl Db {
                 ],
             )
             .map_err(internal)?;
-        tx.commit().map_err(internal)
+        Ok(())
     }
 
     /// B6: the last known send state of a record written here.
@@ -464,13 +570,15 @@ impl Db {
     }
 
     pub fn add_server(&self, server: ServerId, joined_at: u64) -> Result<(), CoreError> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO servers (id, joined_at) VALUES (?1, ?2)",
-                params![server.as_bytes().as_slice(), joined_at as i64],
-            )
-            .map(drop)
-            .map_err(internal)
+        self.durably(|| {
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO servers (id, joined_at) VALUES (?1, ?2)",
+                    params![server.as_bytes().as_slice(), joined_at as i64],
+                )
+                .map(drop)
+                .map_err(internal)
+        })
     }
 
     /// Server lifecycle (#229, the security lead's rule 5): everything this
@@ -552,7 +660,7 @@ impl Db {
     /// The leave outbox (#261, both leads): my signed `Leave` for `server`,
     /// kept across the purge and restarts until a member has it.
     pub fn set_leave(&self, server: ServerId, leave: &Record) -> Result<(), CoreError> {
-        self.set(&leave_key(server), &leave.encode())
+        self.durably(|| self.set(&leave_key(server), &leave.encode()))
     }
 
     /// Every `Leave` in the outbox.
@@ -679,6 +787,106 @@ mod tests {
     use super::*;
     use authority::Action;
     use records::SigningKey;
+
+    /// Latency: a file database writes ahead (WAL, `synchronous = NORMAL`);
+    /// one in memory has nothing to sync.
+    #[test]
+    fn a_file_database_writes_ahead() {
+        let dir = std::env::temp_dir().join(format!("mvs-db-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(Some(&dir.join("core.db"))).unwrap();
+        let mode: String = db.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let sync: i64 = db.conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+        assert_eq!((mode.as_str(), sync), ("wal", 1), "WAL with NORMAL (1)");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sign-out's wipe leaves nothing readable in the file or in `-wal`
+    /// (truncated to nothing by the checkpoint).
+    #[test]
+    fn a_wipe_leaves_nothing_in_the_file_or_its_wal() {
+        let dir = std::env::temp_dir().join(format!("mvs-db-wipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.db");
+        let db = Db::open(Some(&path)).unwrap();
+        let marker = b"plaintext-that-must-go-0123456789";
+        for i in 0..50 {
+            db.set(&format!("k{i}"), marker).unwrap();
+        }
+        db.wipe().unwrap();
+        let wal = dir.join("core.db-wal");
+        assert_eq!(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0), 0, "the WAL holds pages");
+        let file = std::fs::read(&path).unwrap();
+        assert!(!file.windows(marker.len()).any(|w| w == marker), "the file holds a wiped value");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Existing users (TL on the WAL PR): a core.db written by an earlier
+    /// version, with SQLite's rollback journal, opens in WAL with its data.
+    #[test]
+    fn an_old_rollback_journal_database_opens_in_wal_with_its_data() {
+        let dir = std::env::temp_dir().join(format!("mvs-db-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+            old.execute_batch(SCHEMA).unwrap();
+            old.execute("INSERT INTO kv (key, value) VALUES ('kept', x'2a')", []).unwrap();
+            let mode: String = old.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, "delete");
+        }
+        let db = Db::open(Some(&path)).unwrap();
+        let mode: String = db.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(db.get("kept").unwrap(), Some(vec![42]));
+        db.set("new", b"x").unwrap();
+        drop(db);
+        // And again, as the next start sees it: still WAL, both values.
+        let db = Db::open(Some(&path)).unwrap();
+        let mode: String = db.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!((db.get("kept").unwrap(), db.get("new").unwrap()), (Some(vec![42]), Some(b"x".to_vec())));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Durable writes go back to `NORMAL` after their commit; a batch
+    /// commits as one or leaves nothing; batches don't nest.
+    #[test]
+    fn durable_writes_and_batches() {
+        let dir = std::env::temp_dir().join(format!("mvs-db-durable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(Some(&dir.join("core.db"))).unwrap();
+        let sync = |db: &Db| -> i64 { db.conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap() };
+        db.save_profile(&[1; 32], b"{}").unwrap();
+        db.add_server(ServerId::from_bytes([2; 32]), 7).unwrap();
+        assert_eq!(sync(&db), 1, "back to NORMAL after a durable write");
+
+        db.begin(true).unwrap();
+        assert_eq!(sync(&db), 2, "a durable batch runs FULL");
+        assert!(db.begin(false).is_err(), "batches don't nest");
+        db.set("a", b"1").unwrap();
+        db.save_server_secret(&[1; 32], ServerId::from_bytes([2; 32]), &[3; 32]).unwrap();
+        db.end(true).unwrap();
+        assert_eq!(sync(&db), 1);
+        assert_eq!(db.get("a").unwrap(), Some(b"1".to_vec()));
+
+        db.begin(false).unwrap();
+        db.set("b", b"2").unwrap();
+        db.put_records(&[]).unwrap(); // its own transaction folds into the batch
+        db.end(false).unwrap();
+        assert_eq!(db.get("b").unwrap(), None, "a failed batch leaves nothing");
+        assert!(db.end(true).is_err(), "no batch open");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// T17 (Tech Lead on #609): every replaced secret within its keep
     /// stays; past ones go at the next save; the list opens with its server

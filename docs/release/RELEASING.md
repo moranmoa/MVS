@@ -418,6 +418,15 @@ Every app now checks for updates before it syncs (`docs/design/always-required-u
 
 **If it ran out anyway:** re-sign as above as soon as you can. Apps that stopped syncing pick up the fresh manifest at their next check (every 15 minutes, or on Try again) and sync again. Nothing else is needed.
 
+Every live channel must always carry a signed, unexpired manifest (SL ops
+rule), so re-sign at least every 10 days. The daily **update manifest
+expiry** workflow (`.github/workflows/manifest-expiry.yml`) checks
+`update-alpha` and `update-beta` separately. It fails, and GitHub notifies
+the owner, once a channel has 5 days or less left, or is expired, missing,
+unsigned or for the wrong channel. It reads expiry only and does not verify
+signatures (`updater verify` does that when publishing). To check by hand:
+`node .github/scripts/check-manifest-expiry.mjs`.
+
 To pull a bad version, put it in the next body's `revoked` list (edit
 `manifest-body-beta.json` before signing). A manifest cannot revoke its own
 version.

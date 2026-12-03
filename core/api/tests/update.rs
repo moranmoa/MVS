@@ -735,3 +735,140 @@ fn a_revoked_member_is_told_to_update_through_a_rotation_and_catches_up_after() 
     drop(updated);
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---- The launch gate (docs/design/always-required-update.md §2) ------------
+
+fn hold_events(peer: &Peer) -> Vec<Option<UpdateHold>> {
+    peer.events
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::UpdateHold { reason } => Some(reason),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `wait_network_release` on another thread: Some(answer) within `ms`.
+fn released_within(core: &Core, ms: u64) -> Option<bool> {
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            let _ = tx.send(core.wait_network_release());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_millis(ms)).ok();
+        if got.is_none() {
+            // Unblock the waiter so the scope can end.
+            core.stop_updates();
+        }
+        got
+    })
+}
+
+/// The launch record, as if the last verified check was `ago` seconds back.
+fn last_verified(i: &Install, ago: u64) {
+    let json = format!(r#"{{"lastVerifiedAt":{},"highestIssuedAt":0}}"#, NOW - ago);
+    fs::create_dir_all(i.dir.join("state")).unwrap();
+    fs::write(i.dir.join("state").join("launch.json"), json).unwrap();
+}
+
+/// §2.1: until the launch check settles nothing is signed and the network
+/// isn't released; up to date, it is, and `update.hold` says so.
+#[test]
+fn the_launch_check_holds_sync_until_it_settles() {
+    let i = install("launch-ok", "1.0.0");
+    i.host.publish(release("alpha", "1.0.0", &key(1)), "alpha");
+    let core = &i.peer.core;
+    assert_eq!(core.get_app_info().unwrap().update_hold, None, "nothing held before mvs-core asks");
+    core.hold_for_launch_check();
+    assert_eq!(core.get_app_info().unwrap().update_hold, Some(UpdateHold::Checking));
+    let info = core.handle_value("getAppInfo", Value::Null).unwrap();
+    assert_eq!(info["updateHold"], json!("checking"));
+    assert_eq!(core.create_server("X", AgeRestriction::None).unwrap_err().code, ErrorCode::UpdateRequired);
+    std::thread::scope(|s| {
+        let looping = s.spawn(|| core.run_update_loop());
+        assert_eq!(released_within(core, 30_000), Some(true));
+        assert_eq!(core.get_app_info().unwrap().update_hold, None);
+        assert_eq!(hold_events(&i.peer), [None]);
+        core.stop_updates();
+        looping.join().unwrap();
+    });
+}
+
+/// §2.2: a failed check within 7 days of the last verified one still
+/// releases sync; past them it is `unverified` until a check verifies
+/// (Try again), and then it releases.
+#[test]
+fn a_failed_check_releases_within_the_grace_only() {
+    // Nothing published: the check verifies nothing.
+    let within = install("launch-within", "1.0.0");
+    last_verified(&within, 6 * 86_400);
+    within.peer.core.hold_for_launch_check();
+    std::thread::scope(|s| {
+        let looping = s.spawn(|| within.peer.core.run_update_loop());
+        assert_eq!(released_within(&within.peer.core, 30_000), Some(true));
+        within.peer.core.stop_updates();
+        looping.join().unwrap();
+    });
+
+    let past = install("launch-past", "1.0.0");
+    last_verified(&past, 8 * 86_400);
+    let core = &past.peer.core;
+    core.hold_for_launch_check();
+    std::thread::scope(|s| {
+        let looping = s.spawn(|| core.run_update_loop());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while core.get_app_info().unwrap().update_hold != Some(UpdateHold::Unverified) {
+            assert!(std::time::Instant::now() < deadline, "unverified");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(hold_events(&past.peer), [Some(UpdateHold::Unverified)]);
+        assert_eq!(core.create_server("X", AgeRestriction::None).unwrap_err().code, ErrorCode::UpdateRequired);
+        // The update host is back: Try again verifies and releases.
+        past.host.publish(release("alpha", "1.0.0", &key(1)), "alpha");
+        call(&past.peer, "checkForUpdate").unwrap();
+        assert_eq!(released_within(core, 30_000), Some(true));
+        assert_eq!(core.get_app_info().unwrap().update_hold, None);
+        assert_eq!(hold_events(&past.peer), [None]);
+        core.stop_updates();
+        looping.join().unwrap();
+    });
+}
+
+/// SL G3: a revocation gates at once whatever the grace, and the network is
+/// never released (RU1, the node never starts).
+#[test]
+fn a_revoked_version_is_never_released() {
+    let i = install("launch-required", "1.0.0");
+    last_verified(&i, 0);
+    i.host.publish(required_release("alpha", &["1.0.0"]), "alpha");
+    let core = &i.peer.core;
+    core.hold_for_launch_check();
+    std::thread::scope(|s| {
+        let looping = s.spawn(|| core.run_update_loop());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while core.get_app_info().unwrap().update_required.is_none() {
+            assert!(std::time::Instant::now() < deadline, "required");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(released_within(core, 300), None, "never released");
+        looping.join().unwrap();
+    });
+}
+
+/// A packaged build without updates: `unverified` for the whole run.
+#[test]
+fn a_build_that_cannot_check_is_held_for_good() {
+    let peer = World::new().peer();
+    peer.core.hold_unverified();
+    assert_eq!(peer.core.get_app_info().unwrap().update_hold, Some(UpdateHold::Unverified));
+    assert_eq!(released_within(&peer.core, 300), None);
+}
+
+#[test]
+fn update_hold_matches_conformance() {
+    let e = Event::UpdateHold { reason: Some(UpdateHold::Unverified) };
+    assert_eq!(serde_json::to_value(e).unwrap(), json!({ "event": "update.hold", "payload": { "reason": "unverified" } }));
+    let e = Event::UpdateHold { reason: None };
+    assert_eq!(serde_json::to_value(e).unwrap(), json!({ "event": "update.hold", "payload": { "reason": null } }));
+}

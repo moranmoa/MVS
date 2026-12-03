@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::launch::{Grace, LaunchRecord};
 use crate::launcher::{record_snapshot, LAUNCH_ATTEMPTS};
 use crate::layout::{read_state_file, save_state, write_atomic, UpdateDirs, UpdateLock, APP_EXE};
 use crate::flags::{newest_flags, VerifiedFlags};
@@ -23,7 +24,7 @@ use crate::root::{embedded_root, parse_root_fetch};
 use crate::source::{SourceError, UpdateSource};
 use crate::unpack::unpack_zip;
 use crate::{
-    store_artifact, Baseline, ClientPolicy, Decision, Error, Freshness, InstallState, SignedManifest, VerifiedManifest,
+    store_artifact, Baseline, ClientPolicy, Decision, Error, Freshness, FreshnessProof, InstallState, SignedManifest, VerifiedManifest,
     TrustRoot, TrustRootFile, Version,
 };
 
@@ -297,9 +298,14 @@ impl<S: UpdateSource> Updater<S> {
         let Some(bytes) = fetched else {
             return Ok((None, self.result(CheckStatus::UpToDate, &policy, now)));
         };
-        let manifest = SignedManifest::from_json(&bytes)
-            .and_then(|m| m.verify(&chain.root, now))
-            .map_err(from_verify)?;
+        let signed = SignedManifest::from_json(&bytes).map_err(from_verify)?;
+        // The launch gate first (always-required-update.md §2.2, §2.4): a
+        // validly signed body counts even when expired (E1), and its
+        // revocations are kept whatever `accept` says next (E2).
+        if let Ok(proof) = signed.verify_freshness(&chain.root, now) {
+            self.note_verified(&proof, &mut policy, now)?;
+        }
+        let manifest = signed.verify(&chain.root, now).map_err(from_verify)?;
         let decision = policy.accept(&manifest, self.cfg.installed).map_err(from_verify)?;
         write_atomic(&self.cfg.dirs.policy_file(), policy.to_json().as_bytes()).map_err(io_err)?;
         let status = match decision {
@@ -308,6 +314,49 @@ impl<S: UpdateSource> Updater<S> {
             Decision::Install(v) => CheckStatus::Available(v),
         };
         Ok((Some(manifest), self.result(status, &policy, now)))
+    }
+
+    /// The launch record, or a first-run one (written) when there is none
+    /// or it can't be read. Call with the state lock held.
+    fn load_launch(&self, now: u64) -> Result<LaunchRecord, UpdateError> {
+        let saved = read_state_file(&self.cfg.dirs.launch_file())
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<LaunchRecord>(&b).ok());
+        match saved {
+            Some(r) => Ok(r),
+            None => {
+                let r = LaunchRecord::first_run(now);
+                self.save_launch(&r)?;
+                Ok(r)
+            }
+        }
+    }
+
+    fn save_launch(&self, r: &LaunchRecord) -> Result<(), UpdateError> {
+        let json = serde_json::to_vec(r).expect("the launch record serialises");
+        write_atomic(&self.cfg.dirs.launch_file(), &json).map_err(io_err)
+    }
+
+    /// G1/E1 on the launch record and E2 on the policy, both written. Call
+    /// with the state lock held.
+    fn note_verified(&self, proof: &FreshnessProof, policy: &mut ClientPolicy, now: u64) -> Result<(), UpdateError> {
+        let mut record = self.load_launch(now)?;
+        if !record.note(proof, &self.cfg.channel, now) {
+            return Ok(());
+        }
+        self.save_launch(&record)?;
+        if policy.note_revoked(&proof.channel, &proof.revoked) {
+            write_atomic(&self.cfg.dirs.policy_file(), policy.to_json().as_bytes()).map_err(io_err)?;
+        }
+        Ok(())
+    }
+
+    /// Where this launch stands against the grace (design §2.2). Writes a
+    /// first-run record when there is none, so a restart doesn't move it.
+    pub fn launch_grace(&self, now: u64) -> Result<Grace, UpdateError> {
+        let _lock = self.lock()?;
+        Ok(self.load_launch(now)?.grace(now))
     }
 
     fn result(&self, status: CheckStatus, policy: &ClientPolicy, now: u64) -> CheckResult {
@@ -934,6 +983,47 @@ mod tests {
         let up = w.updater("1.0.0", w.release(zip, unpacked));
         assert_eq!(up.check(NOW + 2 * 86_400).unwrap_err().code(), "check-clock");
         assert_eq!(up.check(NOW - 3 * 86_400).unwrap_err().code(), "check-clock");
+    }
+
+    #[test]
+    fn launch_grace_follows_verified_checks_and_expired_manifests() {
+        use crate::launch::{Grace, GRACE_SECS};
+        let w = World::new("launch");
+        let day = 86_400;
+        // First run: no record, counts as verified now, written.
+        let off = w.updater("1.0.0", Mock { offline: true, ..Mock::default() });
+        assert_eq!(off.launch_grace(NOW - 10 * day), Ok(Grace::Within));
+        assert!(w.dirs.launch_file().exists());
+        // Failed checks refresh nothing: the grace runs out.
+        assert_eq!(off.check(NOW - 3 * day).unwrap_err().code(), "offline");
+        assert_eq!(off.launch_grace(NOW - 10 * day + GRACE_SECS), Ok(Grace::Past));
+        // A verified check (the manifest expires at NOW + 1 day) refreshes it.
+        let (zip, unpacked) = payload();
+        let up = w.updater("1.0.0", w.release_revoking(&w.key, zip, unpacked, &["1.0.0"]));
+        up.check(NOW).unwrap();
+        assert_eq!(up.launch_grace(NOW), Ok(Grace::Within));
+        // E1: the same body fetched after it expired is a check-clock error
+        // for installing, but counts for the launch gate up to its expiry.
+        let late = NOW + 3 * day;
+        assert_eq!(up.check(late).unwrap_err().code(), "check-clock");
+        assert_eq!(up.launch_grace(late), Ok(Grace::Within));
+        assert_eq!(up.launch_grace(NOW + day + GRACE_SECS), Ok(Grace::Past));
+        // G2: a clock wound back before the last verified check.
+        assert_eq!(up.launch_grace(NOW - 3 * day), Ok(Grace::ClockBehind));
+        // E2: the revocation stays whatever happens.
+        assert_eq!(up.required(), Some(Some(v("1.1.0"))));
+    }
+
+    #[test]
+    fn an_expired_manifest_still_revokes() {
+        // E2 on its own: the first manifest this client ever sees is already
+        // expired; it installs nothing but its revocation holds.
+        let w = World::new("expired-revokes");
+        let (zip, unpacked) = payload();
+        let up = w.updater("1.0.0", w.release_revoking(&w.key, zip, unpacked, &["1.0.0"]));
+        assert_eq!(up.download(NOW + 2 * 86_400).unwrap_err().code(), "check-clock");
+        assert!(!w.dirs.version_dir(v("1.1.0")).exists());
+        assert!(up.required().is_some());
     }
 
     #[test]

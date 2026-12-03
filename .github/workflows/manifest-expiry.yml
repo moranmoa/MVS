@@ -1,0 +1,41 @@
+name: update manifest expiry
+
+# SL ops rule: every live update channel always carries a signed, unexpired
+# manifest (clients refuse an expired one). The owner re-signs at least every
+# 10 days (14-day validity), so a channel with 5 days or less left fails this
+# daily check, and the failed scheduled run notifies the owner.
+# Alpha and beta are checked separately. See docs/release/RELEASING.md.
+
+on:
+  schedule:
+    - cron: "17 6 * * *" # daily, 06:17 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/scripts/check-manifest-expiry*.mjs
+      - .github/workflows/manifest-expiry.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifest-expiry-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: manifest expiry
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: unit tests
+        run: node --test .github/scripts/check-manifest-expiry.test.mjs
+      # On a PR this only proves the script runs: a live channel's state is
+      # not the PR's fault, so it can't fail the PR.
+      - name: check alpha and beta
+        run: node .github/scripts/check-manifest-expiry.mjs --channels "alpha beta" --warn-days 5
+        continue-on-error: ${{ github.event_name == 'pull_request' }}

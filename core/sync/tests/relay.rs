@@ -296,6 +296,155 @@ async fn an_offline_peer_is_not_asked_for_circuits_again_and_again() {
     a.shutdown().await.unwrap();
 }
 
+/// Relay circuit denials (devops, 2026-12-03): the relay's DHT table keeps a
+/// gone peer for good, and every client kept asking for a circuit to it about
+/// every 5 min for as long as it ran. Now a peer that fails 4 dials in a row
+/// is parked for 30 min. Meanwhile two live peers that meet only through
+/// circuits still find each other and sync (a parked peer never holds up
+/// the dial to a live one). 90 s: without the park, a 5th request to the
+/// gone peer comes at about 75 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gone_peer_is_parked_and_never_holds_up_two_live_peers() {
+    let relay_key = identity::Keypair::generate_ed25519();
+    let port = free_port();
+    let relay: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::from(relay_key.public())).parse().unwrap();
+    let circuits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _relay = start_relay_counting(relay_key, port, circuits.clone(), true);
+
+    // C reserves, so the relay's table has its circuit address; then it goes.
+    let (c, mut c_reserved) = node_lan("park-gone", &relay, false).await;
+    reserved_within(&mut c_reserved, Duration::from_secs(20)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await; // identify reaches the relay
+    let gone = c.peer_id();
+    c.shutdown().await.unwrap();
+
+    // Two live peers behind NAT (circuits only).
+    let started = Instant::now();
+    let (a, mut a_reserved) = node_lan("park-a", &relay, false).await;
+    let (b, mut b_reserved) = node_lan("park-b", &relay, false).await;
+    reserved_within(&mut a_reserved, Duration::from_secs(20)).await;
+    reserved_within(&mut b_reserved, Duration::from_secs(20)).await;
+    // A dial that fails before a peer's own reservation is up never counts
+    // toward the park (the relay may be down; SL on #718), and the first
+    // reservation clears the count. So only requests from here on count
+    // (CI, run 47061754881: one peer dialled the gone peer just before its
+    // reservation came, 9 in all).
+    let before = circuits.lock().unwrap().iter().filter(|(dst, _)| *dst == gone).count();
+    for record in messages(5) {
+        a.append(record).await.unwrap();
+    }
+    let (server, channel) = test_server();
+    let log = log_name(server, Scope::Channel(channel));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.state(&log).await.unwrap().count < 5 {
+        assert!(Instant::now() < deadline, "the live peers never synced");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("live peers synced {:?} after start", started.elapsed());
+
+    tokio::time::sleep(Duration::from_secs(90).saturating_sub(started.elapsed())).await;
+    let all = circuits.lock().unwrap().clone();
+    let to_gone = all.iter().filter(|(dst, _)| *dst == gone).count();
+    let live_denied = all.iter().filter(|(dst, ok)| *dst != gone && !ok).count();
+    eprintln!("in 90 s: {to_gone} circuit requests to the gone peer (both live peers together), {before} before both reserved");
+    // Each live peer: at most 4 once its reservation is up, then it parks the gone one.
+    assert!(to_gone - before <= 8, "{} circuit requests to a gone peer in 90 s after both reserved", to_gone - before);
+    assert_eq!(live_denied, 0, "a circuit between the live peers was denied");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// TL/SL on #718: a relay restart (or our own connection dropping) fails
+/// every dial for a while; none of that may park anyone. Two live peers
+/// sync, the relay goes for longer than the four dials that would park,
+/// comes back on the same address, and the peers sync again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_restart_parks_nobody() {
+    let relay_key = identity::Keypair::generate_ed25519();
+    let port = free_port();
+    let relay: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::from(relay_key.public())).parse().unwrap();
+    let circuits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let first = start_relay_counting(relay_key.clone(), port, circuits.clone(), true);
+    let (a, mut a_reserved) = node_lan("restart-a", &relay, false).await;
+    let (b, mut b_reserved) = node_lan("restart-b", &relay, false).await;
+    reserved_within(&mut a_reserved, Duration::from_secs(20)).await;
+    reserved_within(&mut b_reserved, Duration::from_secs(20)).await;
+    let chain = messages(6);
+    for record in &chain[..3] {
+        a.append(record.clone()).await.unwrap();
+    }
+    let (server, channel) = test_server();
+    let log = log_name(server, Scope::Channel(channel));
+    let synced = |want: u64, secs: u64| {
+        let b = &b;
+        let log = log.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while b.state(&log).await.unwrap().count < want {
+                assert!(Instant::now() < deadline, "the live peers didn't sync {want} in {secs} s");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    synced(3, 30).await;
+
+    // The relay goes for 45 s: past 5 + 10 + 20 s of failed dials.
+    first.abort();
+    let _ = first.await;
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    let _second = start_relay_counting(relay_key, port, circuits.clone(), true);
+    reserved_within(&mut a_reserved, Duration::from_secs(60)).await;
+    reserved_within(&mut b_reserved, Duration::from_secs(60)).await;
+    let back = Instant::now();
+    for record in &chain[3..] {
+        a.append(record.clone()).await.unwrap();
+    }
+    // Parked, they would wait 30 min; they meet again within a few rounds.
+    synced(6, 30).await;
+    eprintln!("synced again {:?} after both reserved", back.elapsed());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+/// SL on #718: a known member is never parked (DHT poisoning must not keep
+/// one away for 30 min): when a bound member goes, the live members keep
+/// the plain backoff (5, 10, 20, 40, 80 s …), so in 120 s each asks the
+/// relay for it about five times, not the four a parked peer gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gone_member_is_never_parked() {
+    let relay_key = identity::Keypair::generate_ed25519();
+    let port = free_port();
+    let relay: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::from(relay_key.public())).parse().unwrap();
+    let circuits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _relay = start_relay_counting(relay_key, port, circuits.clone(), true);
+    let a = bound_node("member-park-a", &relay, 1, false, Arc::new(AcceptAll)).await;
+    let b = bound_node("member-park-b", &relay, 2, false, Arc::new(AcceptAll)).await;
+    let c = bound_node("member-park-c", &relay, 3, false, Arc::new(AcceptAll)).await;
+    let gone = c.peer_id();
+    // All three bound to one another: C is a known member of A and B.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let a_sees = a.peers().await.unwrap().contains(&gone);
+        let b_sees = b.peers().await.unwrap().contains(&gone);
+        if a_sees && b_sees {
+            break;
+        }
+        assert!(Instant::now() < deadline, "C never met A and B");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await; // a pull round binds them
+    let before = circuits.lock().unwrap().iter().filter(|(dst, _)| *dst == gone).count();
+    c.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let to_gone = circuits.lock().unwrap().iter().filter(|(dst, _)| *dst == gone).count() - before;
+    eprintln!("in 120 s: {to_gone} circuit requests to the gone member (both live members together)");
+    // Parked, it would be at most 4 each (8); the plain backoff gives ~5 each.
+    assert!(to_gone > 8, "a known member was parked: {to_gone} circuit requests in 120 s");
+    assert!(to_gone <= 14, "{to_gone} circuit requests: the backoff isn't working");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
 /// v0.2.0's live smoke: two users behind NAT couldn't chat, and the relay
 /// denied circuits by the thousand while accepting only a few. Two peers
 /// that can only meet through relay circuits must sync, and keep using the

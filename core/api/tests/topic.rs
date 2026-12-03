@@ -166,7 +166,7 @@ fn members_wrong_text_and_dead_channels_are_refused_before_signing() {
 }
 
 #[test]
-fn the_gate_waits_for_every_member_to_read_topics() {
+fn topics_dont_wait_for_members_on_older_versions() {
     let r = room();
     let key = server_key(&r.server);
     // A member on an older version (a fixed key) joins, with a profile post
@@ -205,12 +205,11 @@ fn the_gate_waits_for_every_member_to_read_topics() {
     };
     r.world.network.publish(&profile(r#""server-lifecycle-v1","reactions-v1""#, 2));
     r.owner.core.sync_now().unwrap();
+    // #700 §3.2: channel-topic-v1 no longer blocks; getUpdateNeeded still
+    // names who's behind.
     let before = signed(&r.world, &r.server);
-    assert_eq!(
-        r.owner.core.set_channel_topic(&r.channel, "soon").unwrap_err().code,
-        ErrorCode::UpdateNeeded
-    );
-    assert_eq!(signed(&r.world, &r.server), before, "nothing signed past the gate");
+    assert_eq!(r.owner.core.set_channel_topic(&r.channel, "soon").unwrap().topic.as_deref(), Some("soon"));
+    assert_eq!(signed(&r.world, &r.server), before + 1, "signed with an older member present");
     let old_id = hex::encode(old.verifying_key().to_bytes());
     assert_eq!(
         r.owner.core.get_update_needed(&r.server.id, Some("channel-topic-v1")).unwrap(),
@@ -222,14 +221,12 @@ fn the_gate_waits_for_every_member_to_read_topics() {
         ErrorCode::BadRequest,
         "only cap names it knows"
     );
-    // Clearing a topic that isn't set signs nothing, so it isn't gated.
-    assert_eq!(r.owner.core.set_channel_topic(&r.channel, "").unwrap().topic, None);
-    // It updates: the gate opens.
+    // It updates: off the list.
     r.world
         .network
         .publish(&profile(r#""server-lifecycle-v1","reactions-v1","channel-topic-v1""#, 3));
     r.owner.core.sync_now().unwrap();
-    r.owner.core.set_channel_topic(&r.channel, "soon").unwrap();
+    assert!(r.owner.core.get_update_needed(&r.server.id, Some("channel-topic-v1")).unwrap().is_empty());
 }
 
 #[test]

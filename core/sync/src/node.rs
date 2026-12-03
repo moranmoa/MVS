@@ -3327,6 +3327,8 @@ impl Task {
             return;
         }
         let addr = Multiaddr::from(ip).with(Protocol::Tcp(port));
+        // A new address for it, sealed with our server's key: alive.
+        self.sign_of_life(&peer);
         debug!(%peer, "a co-member's LAN beacon: dialling it");
         let opts = DialOpts::peer_id(peer).addresses(vec![addr]).condition(PeerCondition::Always).build();
         if let Err(err) = self.swarm.dial(opts) {
@@ -3755,6 +3757,7 @@ impl Task {
             return;
         }
         self.last_seen.insert(server, SystemTime::now());
+        self.sign_of_life(&peer);
         if self.presence.seen(server, identity, peer, Instant::now()) {
             self.emit(NodeEvent::Presence { server, identity, online: true });
         }
@@ -3998,6 +4001,9 @@ impl Task {
                 };
                 self.relay_back();
                 if !renewal {
+                    // TL/SL on #718: our connectivity is back, so every
+                    // peer may be dialled again at once, parked or not.
+                    self.dial_backoff.lock().unwrap().reset();
                     // Reachable through the relay now: look for peers and catch
                     // up at once rather than at the next timer tick.
                     info!(relay = i, "relay reservation accepted");
@@ -4054,8 +4060,14 @@ impl Task {
                 // reservation there (the fallback tries each known member).
                 let fallback = self.fallback_dials.remove(&connection_id);
                 if !fallback && !matches!(error, libp2p::swarm::DialError::Denied { .. }) && !self.connected.contains(&peer) {
+                    // TL/SL on #718: only the relay saying it holds no
+                    // reservation for the peer, while ours is up, counts
+                    // toward the park (a relay restart or our Wi-Fi drop
+                    // fails every dial, and must park nobody); and never
+                    // for a known member (DHT poisoning must not park one).
+                    let may_park = no_reservation(&error) && self.relay_reserved() && !self.known_member(&peer);
                     let jitter = |wait| jittered(wait, OsRng.next_u32());
-                    self.dial_backoff.lock().unwrap().failed(peer, Instant::now(), jitter);
+                    self.dial_backoff.lock().unwrap().failed(peer, Instant::now(), may_park, jitter);
                 }
                 if let libp2p::swarm::DialError::Transport(failed) = &error {
                     for (addr, _) in failed {
@@ -4149,6 +4161,10 @@ impl Task {
                 message_id,
                 message,
             })) => {
+                // A sign of life of its author (signed messages only).
+                if let Some(author) = message.source {
+                    self.sign_of_life(&author);
+                }
                 let acceptance = self.on_gossip(propagation_source, &message);
                 let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
                     &message_id,
@@ -5222,6 +5238,34 @@ impl Task {
     }
 
     /// Our relay is gone: from now on the fallback clock runs.
+    /// TL on #718: a peer showed it is alive (a gossip message it signed,
+    /// a binding, a LAN beacon with a new address): dial it again at once.
+    fn sign_of_life(&mut self, peer: &PeerId) {
+        self.dial_backoff.lock().unwrap().connected(peer);
+    }
+
+    /// Whether one of our relays holds our reservation now (connected, with
+    /// its circuit listener up): only then does a relay's "no reservation"
+    /// for a peer say something about that peer.
+    fn relay_reserved(&self) -> bool {
+        self.relays.iter().any(|r| r.circuit.is_some() && self.swarm.is_connected(&r.peer))
+    }
+
+    /// SL on #718: a verified member, never parked (it keeps the 5-minute
+    /// backoff): bound to an open server now, a binding seen in the last
+    /// day, or remembered with an address for an open server.
+    fn known_member(&self, peer: &PeerId) -> bool {
+        if self.bound.keys().any(|(p, _)| p == peer) || self.known_members.contains_key(peer) {
+            return true;
+        }
+        let bytes = peer.to_bytes();
+        self.store
+            .remembered_peers(unix_now(), crate::store::REMEMBERED_TTL)
+            .unwrap_or_default()
+            .iter()
+            .any(|(server, p, _, _)| *p == bytes && self.secrets.contains_key(server))
+    }
+
     fn relay_lost(&mut self) {
         if self.relay_lost_at.is_none() {
             self.relay_lost_at = Some(Instant::now());
@@ -5461,6 +5505,15 @@ impl Task {
             warn!(%err, "forgetting remembered members failed");
         }
     }
+}
+
+/// Whether a dial failed only because a relay holds no reservation for the
+/// peer (`NoReservation`, the relay's circuit denial), on every address
+/// tried. The relay client's error is boxed through the transport stack,
+/// so it is recognised by its name.
+fn no_reservation(error: &libp2p::swarm::DialError) -> bool {
+    let libp2p::swarm::DialError::Transport(failed) = error else { return false };
+    !failed.is_empty() && failed.iter().all(|(addr, e)| has_circuit(addr) && format!("{e:?}").contains("NoReservation"))
 }
 
 /// The remote IP of a direct incoming connection; None for outgoing and

@@ -369,11 +369,14 @@ impl<K: Hash + Eq + Clone> Acks<K> {
 /// Relay circuit denials (devops, 2026-12-03): the relay's DHT table keeps
 /// a gone client for good, so every new client is handed every earlier
 /// client and dialled each one about every `max` for as long as it ran.
-/// With [`DialBackoff::park`], after `after` failed dials in a row a peer
-/// is parked for `park_for` instead. A connection either way (it dialled
-/// us, or a dial worked) clears it.
+/// With [`DialBackoff::park`], after `after` failed dials in a row that
+/// the caller says may park (TL/SL on #718: a relay's "no reservation"
+/// for an unverified peer while our own reservation is up) a peer is parked
+/// for `park_for` instead. Other failures back off as before and never
+/// park. A connection either way (it dialled us, or a dial worked) or
+/// another sign of life clears it; [`DialBackoff::reset`] clears all.
 pub(crate) struct DialBackoff<K> {
-    /// Per peer: the last wait, until when, and failed dials in a row.
+    /// Per peer: the last wait, until when, and parking failures in a row.
     peers: HashMap<K, (Duration, Instant, u32)>,
     min: Duration,
     max: Duration,
@@ -399,9 +402,9 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
     }
 
     /// A dial failed: wait `jitter(wait)` before the next one, where the
-    /// wait doubles each time; parked once it failed `park_after` times in
-    /// a row.
-    pub fn failed(&mut self, peer: K, now: Instant, jitter: impl FnOnce(Duration) -> Duration) {
+    /// wait doubles each time. A failure that `may_park` counts toward the
+    /// park: parked once `park_after` of them came in a row.
+    pub fn failed(&mut self, peer: K, now: Instant, may_park: bool, jitter: impl FnOnce(Duration) -> Duration) {
         if !self.peers.contains_key(&peer) && self.peers.len() >= self.max_peers {
             self.peers.retain(|_, (_, until, _)| *until > now);
             if self.peers.len() >= self.max_peers {
@@ -409,11 +412,18 @@ impl<K: Hash + Eq + Clone> DialBackoff<K> {
             }
         }
         let (wait, failures) = match self.peers.get(&peer) {
-            Some((last, _, failures)) => ((*last * 2).min(self.max), failures.saturating_add(1)),
-            None => (self.min, 1),
+            Some((last, _, failures)) => ((*last * 2).min(self.max), *failures),
+            None => (self.min, 0),
         };
+        let failures = if may_park { failures.saturating_add(1) } else { failures };
         let until = if failures >= self.park_after { now + self.park_for } else { now + jitter(wait) };
         self.peers.insert(peer, (wait, until, failures));
+    }
+
+    /// Our connectivity came back (TL/SL on #718): every peer may be dialled
+    /// again at once, parked or not.
+    pub fn reset(&mut self) {
+        self.peers.clear();
     }
 
     pub fn connected(&mut self, peer: &K) {
@@ -432,7 +442,7 @@ mod tests {
         let mut backoff = DialBackoff::new(min, max, 2);
         let same = |d: Duration| d;
         assert!(backoff.may_dial(&"a", now));
-        backoff.failed("a", now, same);
+        backoff.failed("a", now, false, same);
         assert!(!backoff.may_dial(&"a", now + Duration::from_secs(4)));
         assert!(backoff.may_dial(&"a", now + min));
         assert!(backoff.may_dial(&"b", now)); // per peer
@@ -440,7 +450,7 @@ mod tests {
         let mut t = now;
         let mut waits = Vec::new();
         for _ in 0..8 {
-            backoff.failed("a", t, same);
+            backoff.failed("a", t, false, same);
             let until = backoff.peers[&"a"].1;
             waits.push((until - t).as_secs());
             t = until;
@@ -450,9 +460,9 @@ mod tests {
         backoff.connected(&"a");
         assert!(backoff.may_dial(&"a", t));
         // Bounded.
-        backoff.failed("b", now, same);
-        backoff.failed("c", now, same);
-        backoff.failed("d", now, same);
+        backoff.failed("b", now, false, same);
+        backoff.failed("c", now, false, same);
+        backoff.failed("d", now, false, same);
         assert!(backoff.peers.len() <= 2);
     }
 
@@ -467,7 +477,7 @@ mod tests {
         let mut t = now;
         let mut waits = Vec::new();
         for _ in 0..5 {
-            backoff.failed("gone", t, same);
+            backoff.failed("gone", t, true, same);
             let until = backoff.peers[&"gone"].1;
             waits.push((until - t).as_secs());
             t = until;
@@ -480,8 +490,39 @@ mod tests {
         // It came back (it dialled us): dialled again at once, and counted afresh.
         backoff.connected(&"gone");
         assert!(backoff.may_dial(&"gone", t));
-        backoff.failed("gone", t, same);
+        backoff.failed("gone", t, true, same);
         assert_eq!((backoff.peers[&"gone"].1 - t).as_secs(), 5);
+    }
+
+    /// TL/SL on #718: failures that may not park (our relay down, a known
+    /// member, any other dial error) keep the plain backoff, capped at
+    /// `max`, and don't count toward a later park; a reset clears parks.
+    #[test]
+    fn only_parking_failures_park_and_a_reset_clears_every_park() {
+        let now = Instant::now();
+        let (min, max, park) = (Duration::from_secs(5), Duration::from_secs(300), Duration::from_secs(1800));
+        let mut backoff = DialBackoff::new(min, max, 8).park(4, park);
+        let same = |d: Duration| d;
+        let mut t = now;
+        for _ in 0..10 {
+            backoff.failed("member", t, false, same);
+            t = backoff.peers[&"member"].1;
+        }
+        assert_eq!(backoff.peers[&"member"].2, 0, "nothing counted");
+        backoff.failed("member", t, false, same);
+        assert_eq!((backoff.peers[&"member"].1 - t).as_secs(), 300, "the 5-minute cap, never 30 min");
+        // Mixed: only the parking ones count.
+        let mut t = now;
+        for may_park in [true, false, true, false, true] {
+            backoff.failed("gone", t, may_park, same);
+            t = backoff.peers[&"gone"].1;
+        }
+        assert_eq!(backoff.peers[&"gone"].2, 3);
+        backoff.failed("gone", t, true, same);
+        assert_eq!((backoff.peers[&"gone"].1 - t).as_secs(), 1800, "parked on the fourth");
+        // Connectivity is back: everyone may be dialled at once.
+        backoff.reset();
+        assert!(backoff.may_dial(&"gone", t) && backoff.may_dial(&"member", t));
     }
 
     #[test]

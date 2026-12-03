@@ -34,6 +34,20 @@ pub fn genesis() -> Record {
     sign(Scope::Control, 0, &[], &[], Kind::Genesis, [&NONCE[..], b"test server"].concat(), 0)
 }
 
+/// The genesis of test key `key`'s own server, named `name`.
+pub fn genesis_of(key: u8, name: &[u8]) -> Record {
+    let server = ServerId::derive(&public(&test_key(key)), &NONCE);
+    let body = [&NONCE[..], name].concat();
+    Draft { server, scope: Scope::Control, seq: 0, deps: vec![], auth_deps: vec![], ts: 0, kind: Kind::Genesis, body }
+        .sign(&test_key(key))
+        .expect("test record is valid")
+}
+
+/// A control-log post by the owner whose body is `body`.
+pub fn post_saying(seq: u64, deps: &[RecordId], body: &[u8]) -> Record {
+    sign(Scope::Control, seq, deps, &[], Kind::Post, body.to_vec(), 0)
+}
+
 /// A control-log post by the owner.
 pub fn post(seq: u64, deps: &[RecordId]) -> Record {
     sign(Scope::Control, seq, deps, &[], Kind::Post, seq.to_le_bytes().to_vec(), 0)
@@ -93,4 +107,41 @@ impl crate::StubGate for DeletedOnly {
         });
         if replaced { crate::StubVerdict::Accept } else { crate::StubVerdict::Pending }
     }
+}
+
+/// T17 marker: a record of kind `code` (one this build doesn't know) by
+/// test key `key` in `scope` of the test server, as a newer version would
+/// write it: the envelope, signed over the context, the envelope, the body's
+/// length and its hash. `forge` flips a signature bit.
+pub fn newer_record(key: u8, scope: Scope, code: u16, forge: bool) -> Vec<u8> {
+    let key = test_key(key);
+    let body = b"from the future";
+    let mut envelope = vec![records::VERSION];
+    envelope.extend_from_slice(server().as_bytes());
+    match scope {
+        Scope::Control => envelope.push(0),
+        Scope::Channel(channel) => {
+            envelope.push(1);
+            envelope.extend_from_slice(channel.as_bytes());
+        }
+    }
+    envelope.extend_from_slice(&key.verifying_key().to_bytes());
+    envelope.extend_from_slice(&9u64.to_le_bytes()); // seq
+    envelope.extend_from_slice(&0u16.to_le_bytes()); // no deps
+    envelope.extend_from_slice(&0u16.to_le_bytes()); // no auth deps
+    envelope.extend_from_slice(&1_700_000_000_000u64.to_le_bytes()); // ts
+    envelope.extend_from_slice(&code.to_le_bytes());
+    let mut message = b"mvs/record/v2\0".to_vec();
+    message.extend_from_slice(&envelope);
+    message.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    message.extend_from_slice(&records::body_hash(body));
+    let mut sig = ed25519_dalek::Signer::sign(&key, &message).to_bytes();
+    if forge {
+        sig[0] ^= 1;
+    }
+    let mut out = envelope;
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(&sig);
+    out
 }

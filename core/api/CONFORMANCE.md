@@ -690,16 +690,22 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - `relayHealth(serverId)` returns `{ countBucket: 0–5 | '6+', colour: 'good' | 'fair' | 'low', measuring }` or `null`.
     - It's `null` for anyone below admin (SL condition 1, enforced here), with no relay data (no R1, or an older sync), or before the first tick.
     - It's always the last tick's snapshot, never a fresh computation, so reopening a server can't bypass the tick (SL).
-  - **The count:** this server's current members (not me) whose relay offer sync holds now, capped at 6+.
+  - **The count:** this server's current members (not me) whose relay offer sync saw in this or the previous 10-minute bucket, capped at 6+.
   - **The states:**
-    - good: at least 6 of them at ≥95% (137 of the last 144 ten-minute buckets);
+    - good: at least 6 of them that are current now and were present in ≥95% of the buckets this computer observed the server in during the last 24 h (PO on #686: off, asleep or offline time counts for nothing; integers: present × 100 ≥ 95 × observed);
     - low: 0–2;
     - fair: otherwise.
-    - measuring: sync's data covers under 24 h. It blocks only good, so good shows as fair.
+    - measuring: fewer than 36 observed buckets (6 h) in the last 24 h. It blocks only good, so good shows as fair.
   - **The fixed tick (SL):** one read of `Network::relay_presence` per wall-clock 10-minute tick (the sync side is dev-sync's; no queries, RR3), and `relayHealth.changed { serverId, health }` to the owner and admins on that tick. Low shows on the next tick too.
   - **A visibility change** between ticks, such as a role change, sends only the last snapshot, or `health: null` to someone who lost the role. Nothing fresher.
   - No per-relay data ever leaves the core.
-  - **Collection scope (SL on #667):** each tick, the core sets `Network::set_relay_presence_scope` to the members (not kicked, not me) of the servers where I'm staff. Sync collects and keeps presence data only for them, drops it for anyone who leaves the scope, and an empty scope means nothing at all. It also deletes its log on sign-out. A closed server's snapshot is dropped.
+  - **Collection scope (SL on #667 and #686):** each tick, the core sets `Network::set_relay_presence_scope` to a map from each server where I'm staff to its members (not kicked, not me). `relay_presence` then answers per server: `ServerPresence { observedBuckets, relays: [{ member, current, presentObserved }] }`.
+    - Sync collects and keeps data only for the map. A relay's bits stay while it's a member of any server in the map, but they count against each server's own observed buckets.
+    - A server missing from the map drops its observed bits at once, and an empty map means nothing at all. A server where I just lost staff isn't read that tick.
+    - "Never set since start" isn't "empty": sync keeps its persisted log until the first call.
+    - A server that closes sends one `relayHealth.changed { health: null }` if its chip may be showing.
+    - The scope is set before the read in the same tick (TL on #684): sync answers nothing until its scope is first set, so the first tick after a start isn't blank.
+    - `Network::clear_relay_presence` deletes sync's presence log, memory and disk, at sign-out and when an identity is restored on this device (SL conditions on #684).
 - `syncNow()`: test-only until `sync` drives updates. It shouldn't ship in
   the UI.
 

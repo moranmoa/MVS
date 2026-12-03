@@ -46,6 +46,7 @@ import type {
   ReportSummary,
   ReportTarget,
   ReportTargetInput,
+  RelayHealth,
 } from './types';
 import { REPORT_REASONS } from './types';
 import {
@@ -330,11 +331,11 @@ export class MockCore implements CoreApi {
     }
     if (options.updateRequired === 'ready') {
       // #577: the required version is already downloaded and staged.
-      this.timers.push(setTimeout(() => this.emit('update.ready', { version: '0.6.0', waitingForCall: false }), 100));
+      this.timers.push(setTimeout(() => this.emit('update.ready', { version: '0.6.0', waitingForCall: false, notes: null }), 100));
     }
     if (options.updateAfterMs !== undefined) {
       this.timers.push(
-        setTimeout(() => this.emit('update.ready', { version: '0.2.0', waitingForCall: false }), options.updateAfterMs),
+        setTimeout(() => this.emit('update.ready', { version: '0.2.0', waitingForCall: false, notes: null }), options.updateAfterMs),
       );
     }
   }
@@ -1354,6 +1355,14 @@ export class MockCore implements CoreApi {
     return { count: s.members.filter((m) => m.id !== this.identity?.id).filter((_, i) => i % 3 === 0).length };
   }
 
+  /** Relay health (#663): a demo snapshot for the owner (4 relays, fair); null below admin. */
+  async relayHealth(serverId: Id): Promise<RelayHealth | null> {
+    const s = this.servers.get(serverId);
+    if (!s) throw err({ code: 'not-found' });
+    if (s.summary.ownerId !== this.identity?.id) return null;
+    return { countBucket: 4, colour: 'fair', measuring: false };
+  }
+
   async leaveServer(serverId: Id): Promise<void> {
     const s = this.servers.get(serverId);
     if (!s) throw err({ code: 'not-found' });
@@ -1701,7 +1710,7 @@ export class MockCore implements CoreApi {
       this.timers.push(
         setTimeout(() => {
           this.gateEnded = true;
-          this.emit('update.gate', { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: true });
+          this.emit('update.gate', { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: true, downloadPercent: null });
           void this.leaveCall();
         }, this.options.requiredInCallMs),
       );
@@ -2113,8 +2122,8 @@ export class MockCore implements CoreApi {
 
   async getUpdateGate(): Promise<UpdateGate> {
     const r = this.options.updateRequired ?? (this.gateEnded ? 'downloading' : undefined);
-    if (!r) return { required: false, version: null, active: false, phase: 'none', endedCall: false };
-    return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded };
+    if (!r) return { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null };
+    return { required: true, version: r === 'not-available' ? null : '0.6.0', active: true, phase: 'gated', endedCall: this.gateEnded, downloadPercent: null };
   }
 
   async checkUpdate(): Promise<string> {

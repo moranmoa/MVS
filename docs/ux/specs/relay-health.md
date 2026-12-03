@@ -9,18 +9,18 @@
 A small chip that tells staff how well this server works through its members' computers, without the MVS relay.
 
 - **The count:** this server's members who can relay right now (TL definition): a member whose relay offer this computer received through members-only sync, seen within the last 10-minute bucket (not anywhere in the 24 h history). A member offers only once R1 has proven it reachable, so members behind CGNAT never count. The count is per server: offering peers mapped to this server's members. It's capped at **6+**.
-- **Uptime** (for the 95% rule) means presence, not connection time: the share of 10-minute buckets in this computer's last 24 h in which that relay's offer was current. It's observed passively from sync answers already flowing, kept on this device only, and never synced, backed up or put in diagnostics.
-- **The presence history** holds only one bit per relay per 10-minute bucket, for the last 24 h; older bits are dropped. It's deleted when this computer leaves the server, signs out, or purges its data. It's collected only where the person can see the result: for staff, or for members once the owner picks "state only". Under the default, a member's computer keeps no presence history at all.
+- **Uptime** (for the 95% rule) means presence, not connection time, **over the time this computer actually observed** (PO, 2026-12-02). It's the relay's present buckets ÷ this computer's *observed* buckets in the last 24 h. A bucket is **observed** when this computer received at least one verified sync answer for this server in it. Buckets when this computer was off, asleep or offline count for nothing, so a relay isn't blamed for the admin's own laptop sleeping or losing its network. A relay is **present** in an observed bucket when its offer was current in it. It's observed passively from sync answers already flowing, kept on this device only, and never synced, backed up or put in diagnostics.
+- **The presence history** holds only one bit per relay per 10-minute bucket, plus **one "observed" bit per server per bucket** (it says only that this computer was syncing; nothing about any member), for the last 24 h; older bits are dropped. The 24 h retention is unchanged. **SL conditions for the observed bit:** it's a bucket index only, with no clock times; it's never synced, backed up, logged or put in diagnostics; and it's deleted together with the presence log. A relay's present buckets are counted **only within observed buckets**, so uptime can never go over 100%. It's deleted when this computer leaves the server, signs out, or purges its data. It's collected only where the person can see the result: for staff, or for members once the owner picks "state only". Under the default, a member's computer keeps no presence history at all.
 - **The state:** the core sends the colour and the measuring flag. The UI only maps them to one of four states, as below; it never computes thresholds.
 
 | State | When | Icon (shape differs per state) | Colour token |
 | --- | --- | --- | --- |
-| good | at least 6 relays at ≥95% uptime over the last 24 h | filled circle with a check | `--success` |
+| good | at least 6 relays at ≥95% uptime over the buckets this computer observed in the last 24 h | filled circle with a check | `--success` |
 | fair | anything that's neither good nor low | triangle with "!" | `--warning-text` on `--warning-bg` |
 | low | 0–2 relays; not held back by measuring | octagon with "×" | `--danger` on `--danger-soft` |
 | measuring | `measuring` is true and the colour isn't low (the core never sends good while measuring) | open circle, dashed outline | `--text-muted` |
 
-- **Measuring** means this computer's presence data covers under 24 h. That data persists across restarts (locally), so a restart doesn't start another day of measuring. **Measuring only blocks "good".** With 0–2 relays, the chip shows "low" on the next tick, without the measuring word. With 3+ relays and under 24 h of data, it shows "measuring", never "good".
+- **Measuring** means this computer observed fewer than **36 buckets (6 h) in the last 24 h**. The data persists across restarts (locally), so a restart doesn't reset it. A laptop used a few hours a day reaches a colour once it has run about 6 hours in the last day; it doesn't have to run 24/7. **Measuring only blocks "good".** With 0–2 relays, the chip shows "low" on the next tick, without the measuring word. With 3+ relays and fewer than 36 observed buckets, it shows "measuring", never "good".
 - **Where the count comes from (RR3):** the core computes it only from what it already holds: R1 confirmations and the signed relay offers it has received. Nothing new is asked of other members for this feature: no queries, pings or probes (SL).
 - **The refresh is a fixed tick (SL):** the core recomputes the count and the state on a fixed 10-minute schedule (a wall-clock-aligned tick, or a per-server random phase). `relayHealth.changed` fires only on that tick, never because something changed, so a change can't be tied to the moment a member turned relaying on or came online. When the server is opened, the chip shows the last tick's snapshot at once, so it isn't blank for up to 10 minutes; opening a server never triggers a fresh computation. A visibility change (a role change, or R1 turned off) applies at once, but it only re-shows the last snapshot or removes the chip, so no fresher data comes through it (TL). "Low" isn't held back by measuring, but it still waits for the next tick. The chip doesn't animate when they change, and there's no toast or sound.
 - **Data shape:** the UI gets only `{ countBucket, colour, measuring }` (SL), where `countBucket` is `0 | 1 | 2 | 3 | 4 | 5 | '6+'` (`null` below admin), and `colour` is `'good' | 'fair' | 'low'`, never `good` while `measuring`. The sanitizer is exact on these values. Under the default, anyone below admin gets `null` (no object at all); only if the owner picks "state only" do they get the object with `countBucket: null`. If the result is `null` (also an older core, or no R1), the chip isn't shown at all.
@@ -67,7 +67,7 @@ A small chip that tells staff how well this server works through its members' co
 | `relayHealth.labelState` | `מצב הממסרים בשרת: ⁨{state}⁩` | `Relays in this server: {state}` |
 | `relayHealth.hint` | `כמה מחברי השרת יכולים להעביר חיבורים כרגע. ככל שיש יותר, השרת עובד טוב יותר גם בלי הממסר של MVS.` | `How many members can relay connections right now. The more there are, the better the server works without the MVS relay.` |
 | `relayHealth.hintMember` | `כמה טוב השרת עובד דרך המחשבים של חברי השרת, גם בלי הממסר של MVS.` | `How well this server works through members' computers, even without the MVS relay.` |
-| `relayHealth.measuringHint` | `המחשב הזה עוד אוסף נתונים. התמונה המלאה תהיה זמינה אחרי יום.` | `This computer is still collecting data. The full picture takes a day.` |
+| `relayHealth.measuringHint` | `המחשב הזה עוד אוסף נתונים. זה לוקח בערך 6 שעות שבהן MVS פועלת.` | `This computer is still collecting data. This takes about 6 hours with MVS running.` |
 | `relayHealth.lowHint` | `אפשר לבקש מחברי השרת להפעיל ממסר בהגדרות.` | `You can ask members to turn on relaying in Settings.` |
 
 - `{count}` in `relayHealth.label` is the formatted `relayHealth.count` (or `relayHealth.countMax`), and `{state}` is one of the four state words.
@@ -97,7 +97,12 @@ A small chip that tells staff how well this server works through its members' co
 
 - Each of the four states shows its own icon shape and word, never colour alone. Both themes reach AA.
 - The thresholds match the PO tests (2/3, 5/6, 94/95%). The UI only renders the state the core sends.
-- Measuring never shows "good". With 0–2 relays it shows "low" on the next tick, without waiting for 24 h of data.
+- Measuring never shows "good". With 0–2 relays it shows "low" on the next tick, without waiting for 6 h of observed data.
+- **Observed-only uptime (tests):**
+  - A relay present in every bucket this computer observed is at 100%, even if this computer was off for 16 of the last 24 h.
+  - A relay missing from 2 of 36 observed buckets is at 94.4% and doesn't count toward "good"; missing 1 of 36 is 97.2% and counts.
+  - 35 observed buckets shows "measuring" (or "low" with 0–2 relays); 36 allows a colour.
+  - A bucket in which this computer got no verified sync answer (offline, asleep) is neither present nor absent for any relay.
 - The chip opens nothing, and there's no list, name or time anywhere.
 - A member below admin never sees a number. Under the default, the core returns `null` to them and sends them no `relayHealth.changed` with data, so they see no chip at all.
 - The count and the state change only on the 10-minute tick, and building them sends nothing new to other members.

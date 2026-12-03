@@ -33,6 +33,8 @@ const COMMANDS = Object.freeze({
   renameServer: ['serverId', 'name'],
   setAgeRestriction: ['serverId', 'ageRestriction'],
   countAgeAffected: ['serverId', 'ageRestriction'],
+  // Relay health (#663)
+  relayHealth: ['serverId'],
   // G-51 server icon and description
   setServerIcon: ['serverId', 'dataUrl'],
   setServerDescription: ['serverId', 'description'],

@@ -23,6 +23,7 @@ const READ_ONLY = Object.freeze(
     'listMembers',
     'getUpdateNeeded',
     'countAgeAffected',
+    'relayHealth',
     'listInvites',
     'cancelJoin',
     'getMessageCount',
@@ -129,22 +130,42 @@ function cleanRequired(v) {
   return { version };
 }
 
+/** The core's update.progress percent: a 25 % step, or null (stopped). Anything else: undefined (ignored). */
+function cleanPercent(payload) {
+  if (payload === null) return null;
+  if (!payload || typeof payload !== 'object') return undefined;
+  const p = payload.percent;
+  if (p === null) return null;
+  return Number.isInteger(p) && p >= 0 && p <= 100 && p % 25 === 0 ? p : undefined;
+}
+
 /**
  * The gate. A required update applies at once (TL, confirmed by the PO): the
  * core's RU1 already stops voice and sync, so a call in progress is ended
  * cleanly right away (`endCall()`: a normal leave), with no grace period.
  * `onChange(state)` gets every change of { required, version, active, phase,
- * endedCall }; `endedCall` is true when this gate ended a call (the banner
- * says so: update.required.callEnded).
+ * endedCall, downloadPercent }; `endedCall` is true when this gate ended a call
+ * (the banner says so: update.required.callEnded). `downloadPercent` (0.7.0,
+ * UX spec §2/§6): the payload download in 25 % steps from the core's
+ * update.progress, null when no download is running (none yet, failed, or
+ * staged: update.ready then says the update is ready).
  */
 function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
   let required = null; // { version } once set; never cleared in this process
   let endedCall = false;
+  let downloadPercent = null;
 
   const active = () => !!required;
   /** 'none' | 'gated'. */
   const phase = () => (required ? 'gated' : 'none');
-  const state = () => ({ required: !!required, version: required ? required.version : null, active: active(), phase: phase(), endedCall });
+  const state = () => ({
+    required: !!required,
+    version: required ? required.version : null,
+    active: active(),
+    phase: phase(),
+    endedCall,
+    downloadPercent,
+  });
   const changed = () => onChange(state());
 
   /** A call still running under a required update ends now. True if it ended one. */
@@ -172,6 +193,18 @@ function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
       }
       required = r;
       endRunningCall();
+      changed();
+      return true;
+    },
+    /**
+     * The core's update.progress ({ version, percent }), or null once the
+     * update is staged (update.ready). Only a 25 % step or null counts; a
+     * repeat changes nothing. True if the state changed.
+     */
+    progress(payload) {
+      const p = cleanPercent(payload);
+      if (p === undefined || p === downloadPercent) return false;
+      downloadPercent = p;
       changed();
       return true;
     },
@@ -216,4 +249,4 @@ function createCheckThrottle({ run, now = Date.now, every = CHECK_EVERY_MS }) {
   };
 }
 
-module.exports = { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, createRequiredGate, createCheckThrottle };
+module.exports = { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, cleanPercent, createRequiredGate, createCheckThrottle };

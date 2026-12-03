@@ -51,6 +51,17 @@ export interface ProfileInput {
 
 export type AgeRestriction = 'none' | '16+' | '18+';
 
+/**
+ * Relay health (#663): the bucketed count of member relays (`null` only in the
+ * members' "state only" view), the state, and whether this computer is still
+ * measuring (never `good` while measuring).
+ */
+export interface RelayHealth {
+  countBucket: 0 | 1 | 2 | 3 | 4 | 5 | '6+' | null;
+  colour: 'good' | 'fair' | 'low';
+  measuring: boolean;
+}
+
 export interface ServerSummary {
   id: Id;
   name: string;
@@ -288,6 +299,11 @@ export interface UpdateInfo {
   version: string;
   /** While in a voice call the update waits until the call ends. */
   waitingForCall: boolean;
+  /**
+   * 0.7.0: the staged version's signed release notes in the profile's
+   * language, plain text. Show as text only, never as HTML. Null: none.
+   */
+  notes: string | null;
 }
 
 /**
@@ -300,6 +316,12 @@ export interface UpdateGate {
   active: boolean;
   phase: 'none' | 'gated';
   endedCall: boolean;
+  /**
+   * 0.7.0 (update-required spec §2/§6): the update download in 25 % steps
+   * (0, 25, 50, 75, 100), null when none is running (not started, failed, or
+   * staged: update.ready then says it is ready).
+   */
+  downloadPercent: number | null;
 }
 
 export type UpdateChannel = 'stable' | 'beta';

@@ -478,6 +478,37 @@ function StorageSection() {
   );
 }
 
+/** relay-in-app §3: the port map's state in words. Never an address, and no port here (the Privacy line has it). */
+const PORT_MAP_DIAG = {
+  off: 'diag.portMap.off',
+  asking: 'diag.portMap.asking',
+  on: 'diag.portMap.on',
+  refused: 'diag.portMap.refused',
+  'not-possible': 'diag.portMap.notPossible',
+  unavailable: 'diag.portMap.unavailable',
+} as const;
+
+/** One line, "Port mapping: {state}"; nothing when the core has no port map (an older core, or not desktop). */
+function PortMapDiagnostics() {
+  const store = useAppStore();
+  const kind = useStore(store, (s) => s.memberRelay?.portMap?.state.kind);
+  if (!kind) return null;
+  return (
+    <p className="diag-portmap">
+      <FormattedMessage
+        id="diag.portMap"
+        values={{
+          state: (
+            <bdi key="state">
+              <FormattedMessage id={PORT_MAP_DIAG[kind]} />
+            </bdi>
+          ),
+        }}
+      />
+    </p>
+  );
+}
+
 function DiagnosticsSection() {
   const core = useCore();
   const [done, setDone] = useState(false);
@@ -497,6 +528,7 @@ function DiagnosticsSection() {
       <p>
         <FormattedMessage id="settings.diag.body" />
       </p>
+      <PortMapDiagnostics />
       <div className="actions">
         <button type="button" className="primary" onClick={exportFile}>
           <FormattedMessage id="settings.diag.export" />

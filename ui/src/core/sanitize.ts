@@ -39,6 +39,7 @@ import type {
   PortMap,
   Id,
   UpdateGate,
+  RelayHealth,
 } from './types';
 import { REPORT_REASONS } from './types';
 
@@ -752,11 +753,23 @@ export function cleanServerRestore(r: unknown): ServerRestore | null {
   return { state: st, found, waiting };
 }
 
+/** Relay health (#663): exact values only, else no chip. */
+function cleanRelayHealth(h: unknown): RelayHealth | null {
+  if (!h || typeof h !== 'object') return null;
+  const r = h as Record<string, unknown>;
+  const buckets: unknown[] = [0, 1, 2, 3, 4, 5, '6+', null];
+  const colours: unknown[] = ['good', 'fair', 'low'];
+  if (!buckets.includes(r.countBucket) || !colours.includes(r.colour) || typeof r.measuring !== 'boolean') return null;
+  if (r.measuring && r.colour === 'good') return null;
+  return { countBucket: r.countBucket as RelayHealth['countBucket'], colour: r.colour as RelayHealth['colour'], measuring: r.measuring };
+}
+
 /** A cleaner may return null to drop the event altogether. */
 const EVENT_CLEANERS: { [E in CoreEventName]?: (p: CoreEvents[E]) => CoreEvents[E] | null } = {
   'identity.changed': cleanIdentity,
   'server.added': cleanServer,
   'server.updated': cleanServer,
+  'relayHealth.changed': (p) => ({ serverId: id(p.serverId), health: cleanRelayHealth(p.health) }),
   'server.removed': (p) => ({ serverId: id(p.serverId), reason: p.reason === 'left' || p.reason === 'closed' || p.reason === 'age' ? p.reason : undefined }),
   'server.closed': (p) => ({ serverId: id(p.serverId) }),
   'channel.updated': cleanChannel,
@@ -815,7 +828,13 @@ const EVENT_CLEANERS: { [E in CoreEventName]?: (p: CoreEvents[E]) => CoreEvents[
       ...(s?.voiceP2p === true ? { voiceP2p: true } : {}),
     };
   },
-  'update.ready': (u) => ({ version: cleanName(u.version, 32), waitingForCall: u.waitingForCall === true }),
+  // 0.7.0: the notes for the required-update banner's "What's new", the same
+  // plain text rule as update.installed.
+  'update.ready': (u) => ({
+    version: cleanName(u.version, 32),
+    waitingForCall: u.waitingForCall === true,
+    notes: typeof u.notes === 'string' ? cleanText(u.notes, 2000, 30).text : null,
+  }),
   // Release notes come from the signed manifest, but they are still shown as
   // plain text only, clipped like a message.
   'update.installed': (u) => ({
@@ -834,6 +853,8 @@ export function cleanUpdateGate(g: UpdateGate | null | undefined): UpdateGate {
     active: g?.active === true,
     phase: g?.phase === 'gated' ? 'gated' : 'none',
     endedCall: g?.endedCall === true,
+    // Only main's 25 % steps; anything else reads as "not downloading".
+    downloadPercent: [0, 25, 50, 75, 100].includes(g?.downloadPercent as number) ? (g?.downloadPercent as number) : null,
   };
 }
 
@@ -861,6 +882,7 @@ export function guardCore(core: CoreApi): CoreApi {
     renameServer: wrap(core.renameServer, cleanServer),
     setAgeRestriction: wrap(core.setAgeRestriction, cleanServer),
     countAgeAffected: wrap(core.countAgeAffected, (r) => ({ count: count(r?.count) })),
+    relayHealth: wrap(core.relayHealth, cleanRelayHealth),
     setServerIcon: wrap(core.setServerIcon, cleanServer),
     setServerDescription: wrap(core.setServerDescription, cleanServer),
     getUpdateNeeded: wrap(core.getUpdateNeeded, (l) => (Array.isArray(l) ? l.filter((x): x is string => typeof x === 'string').map(id) : [])),

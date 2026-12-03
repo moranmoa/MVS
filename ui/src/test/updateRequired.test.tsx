@@ -10,6 +10,7 @@ import { App } from '../app/App';
 import type { Settings } from '../app/settings';
 import type { CoreEvents } from '../core/api';
 import { MockCore, type MockOptions } from '../core/mock';
+import { appReady } from './appReady';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
@@ -17,7 +18,7 @@ vi.mock('../voice', () => ({
 
 const en: Settings = { locale: 'en', theme: 'light', uiScale: 1, fontSize: 15 };
 const REASON = 'Update MVS to do this.';
-const REQUIRED: CoreEvents['update.gate'] = { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false };
+const REQUIRED: CoreEvents['update.gate'] = { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null };
 
 type Emit = { emit: <E extends keyof CoreEvents>(e: E, p: CoreEvents[E]) => void };
 const emit = <E extends keyof CoreEvents>(core: MockCore, e: E, p: CoreEvents[E]) => act(() => (core as unknown as Emit).emit(e, p));
@@ -27,8 +28,7 @@ async function setup(options: MockOptions = {}) {
   const check = vi.spyOn(core, 'checkUpdate');
   const restart = vi.spyOn(core, 'restartToUpdate').mockResolvedValue();
   render(<App core={core} initialSettings={en} />);
-  await screen.findByRole('textbox', { name: /^Message / });
-  await act(async () => {});
+  await appReady();
   return { core, check, restart };
 }
 
@@ -66,7 +66,7 @@ describe('the update-required banner (#577)', () => {
     for (const [state, text] of [
       ['offline', "Can't reach updates right now. Check your internet connection."],
       ['check-clock', "Your computer's clock is off, so the update can't be verified. Fix the time and try again."],
-      ['failed', "The update didn't work. Try again."],
+      ['failed', "The update didn't work. Try again, or download it manually."],
     ] as const) {
       const { check } = await setup({ updateRequired: state });
       const b = banner()!;
@@ -82,6 +82,29 @@ describe('the update-required banner (#577)', () => {
     const b = banner()!;
     await within(b).findByText("There's no new version for this computer yet. We keep checking every 15 minutes.");
     expect(within(b).getAllByRole('button').map((x) => x.textContent)).toEqual(['Quit']);
+  });
+
+  it('"Download manually" (the releases page, a new window, so desktop main asks first): offline, not available and failed only', async () => {
+    for (const [state, shown] of [
+      ['offline', true],
+      ['not-available', true],
+      ['failed', true],
+      ['check-clock', false],
+      ['downloading', false],
+      ['ready', false],
+    ] as const) {
+      await setup({ updateRequired: state });
+      const link = within(banner()!).queryByRole('link', { name: 'Download manually' }) as HTMLAnchorElement | null;
+      expect(!!link, state).toBe(shown);
+      if (link) {
+        expect(link.href).toBe('https://github.com/moranmoa/MVS/releases');
+        expect(link.target).toBe('_blank');
+        expect(link.rel).toBe('noopener noreferrer');
+        // A link, not a button: it signs nothing and isn't read-only-gated.
+        expect(link.getAttribute('aria-disabled')).toBeNull();
+      }
+      document.body.innerHTML = '';
+    }
   });
 
   it('the composer keeps its draft, read-only and selectable, and nothing sends', async () => {

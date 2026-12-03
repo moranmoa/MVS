@@ -10,6 +10,7 @@ import { MockCore } from '../core/mock';
 import { cleanServer } from '../core/sanitize';
 import type { ServerSummary } from '../core/types';
 import { normalizeDescription } from '../screens/shell/ServerMeta';
+import { appReady } from './appReady';
 
 // jsdom has no canvas to encode with: a picked file becomes a fixed small PNG.
 vi.mock('../app/image', async (orig) => ({
@@ -43,8 +44,7 @@ describe('G-51 data', () => {
 /** The demo server I own, its General page open. Spies go on `core` before this. */
 async function openGeneral(core: MockCore) {
   render(<App core={core} initialSettings={en} />);
-  await screen.findByRole('textbox', { name: /^Message / });
-  await act(async () => {});
+  await appReady();
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Server settings' }));
   });
@@ -131,8 +131,7 @@ describe('the G-51 editor', () => {
   it('the rail shows a server icon once the core has one', async () => {
     const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
     render(<App core={core} initialSettings={en} />);
-    await screen.findByRole('textbox', { name: /^Message / });
-    await act(async () => {});
+    await appReady();
     const [server] = await core.listServers();
     await act(async () => {
       await core.setServerIcon(server.id, PNG);

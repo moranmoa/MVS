@@ -482,6 +482,9 @@ pub struct StorageUsage {
 pub struct UpdateInfo {
     pub version: String,
     pub waiting_for_call: bool,
+    /// The signed release notes in the profile's language, plain text (the
+    /// UI shows them as text only); null when the release has none.
+    pub notes: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,6 +589,12 @@ pub enum Event {
     IdentityChanged(Identity),
     #[serde(rename = "server.added")]
     ServerAdded(ServerSummary),
+    /// Relay health (#663): fired on the fixed 10-minute tick to the owner
+    /// and admins, and on a visibility change (a role change, or relay data
+    /// gone): `health: null` removes the chip. Never to anyone below admin
+    /// but that `null` when they lose the role.
+    #[serde(rename = "relayHealth.changed", rename_all = "camelCase")]
+    RelayHealthChanged { server_id: Id, health: Option<crate::relay_health::RelayHealth> },
     #[serde(rename = "server.updated")]
     ServerUpdated(ServerSummary),
     /// I'm no longer in the server. `reason` (additive): `left` or
@@ -631,6 +640,11 @@ pub enum Event {
     MessageAdded(Message),
     #[serde(rename = "update.ready")]
     UpdateReady(UpdateInfo),
+    /// The payload download, in 25 % steps (0 first, up to 100); null when
+    /// that download stopped with an error. Main turns it into
+    /// `update.gate.downloadPercent`.
+    #[serde(rename = "update.progress")]
+    UpdateProgress { version: String, percent: Option<u8> },
     /// A required update turned on (or the version on offer changed).
     #[serde(rename = "update.required")]
     UpdateRequired(UpdateRequired),

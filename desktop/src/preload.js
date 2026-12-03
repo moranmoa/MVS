@@ -95,6 +95,8 @@ contextBridge.exposeInMainWorld('mvs', {
    * number 0..9999; 0 clears it. Resolves true if accepted.
    */
   setUnreadCount: (count) => ipcRenderer.invoke('badge:set', count),
+  // The app's language for main's own dialogs (the link prompt).
+  setUiLanguage: (lang) => ipcRenderer.invoke('ui:language', String(lang)),
   /**
    * G-78: the app lock. `state()` -> { enabled, locked, pending, path:
    * 'A'|'B'|null, inCall, retryAfter? } (also the `lock.state` event).
@@ -124,7 +126,8 @@ contextBridge.exposeInMainWorld('mvs', {
   platform: process.platform,
   /**
    * Required updates (#577): the gate's state { required, version, active,
-   * phase: 'none'|'call'|'gated', callEndsAt } (also the `update.gate` event).
+   * phase: 'none'|'gated', endedCall, downloadPercent: 0|25|50|75|100|null }
+   * (also the `update.gate` event; downloadPercent: the payload download, 0.7.0).
    */
   updateGate: () => ipcRenderer.invoke('update:gate'),
   /**

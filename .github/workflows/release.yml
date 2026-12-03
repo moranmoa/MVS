@@ -128,10 +128,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # No npm cache: release builds start clean.
+      # No npm cache: release builds start clean. setup-node v5 turns caching on
+      # by itself when a package.json declares `packageManager`, so say no
+      # explicitly (GAP-20: a cache written by a PR build must never reach a
+      # release binary).
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
+          package-manager-cache: false
       - name: Licence policy (lockfile, before installing anything)
         working-directory: ui
         run: |
@@ -341,6 +345,8 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
+          # No npm cache (GAP-20), as in the ui job.
+          package-manager-cache: false
       # T22: third-party notices for everything this installer ships, from the
       # lockfiles: the core's Rust crates for this platform (normal deps of the
       # binaries built above) and the ui's npm packages (bundled by Vite).

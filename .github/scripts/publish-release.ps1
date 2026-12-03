@@ -190,6 +190,16 @@ foreach ($Channel in $Channels) {
   # artifact here. A hard stop, also for -NotRequired.
   $live = Get-LiveBody $Channel (Join-Path $work "live-$Channel")
   if ($live) {
+    # Never publish over a newer live version (TL on #713): that would serve
+    # an older build, and every client already past it would see nothing
+    # (G1 anti-rollback). Re-publishing the live one itself is fine.
+    $liveV = $null
+    if (-not [version]::TryParse([string]$live.version, [ref]$liveV)) {
+      Fail "the live $Channel manifest has a version this script can't read: '$($live.version)'"
+    }
+    if ($liveV -gt [version]$version) {
+      Fail "the live $Channel version is $($live.version), newer than $Tag ($version): publish a newer tag, never an older one"
+    }
     $have = @($platforms | ForEach-Object { $_.Name })
     $stranded = @($live.artifacts.PSObject.Properties | ForEach-Object { $_.Name } | Where-Object { $have -notcontains $_ })
     if ($stranded.Count) {

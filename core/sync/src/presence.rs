@@ -60,6 +60,11 @@ impl Presence {
         m.iter().map(|(k, s)| (*k, s.peers.iter().copied().collect())).collect()
     }
 
+    /// GAP-27: `server` was closed; nobody is online in it any more.
+    pub fn forget(&mut self, server: &ServerId) {
+        self.servers.remove(server);
+    }
+
     pub fn online(&self, server: &ServerId) -> Vec<PublicKey> {
         self.servers.get(server).map(|m| m.keys().copied().collect()).unwrap_or_default()
     }

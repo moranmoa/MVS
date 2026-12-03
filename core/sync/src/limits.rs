@@ -88,6 +88,23 @@ impl Pending {
         self.ids = ids;
     }
 
+    /// GAP-27: drops every parked record of `server` (it was closed).
+    pub fn drop_server(&mut self, server: records::ServerId) {
+        let (mut count, mut bytes, mut ids) = (0, 0, HashSet::new());
+        self.by_dep.retain(|_, waiting| {
+            waiting.retain(|w| w.record.server() != server);
+            for w in waiting.iter() {
+                count += 1;
+                bytes += w.cost;
+                ids.insert(w.record.id());
+            }
+            !waiting.is_empty()
+        });
+        self.count = count;
+        self.bytes = bytes;
+        self.ids = ids;
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.count
@@ -346,6 +363,11 @@ impl<K: Hash + Eq + Clone> Acks<K> {
             queue.pop_front();
         }
         queue.push_back((id, now));
+    }
+
+    /// Keeps only the authors `keep` says yes to (GAP-27: a closed server's go).
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.by_author.retain(|author, _| keep(author));
     }
 
     /// Up to `max` unexpired ids for `author`, oldest first; they are removed.

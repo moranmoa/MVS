@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { COMMANDS } = require('../src/commands');
-const { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, cleanPercent, createRequiredGate, createCheckThrottle } = require('../src/required');
+const { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, cleanHold, cleanPercent, createRequiredGate, createCheckThrottle } = require('../src/required');
 
 test('every command in commands.js is classified exactly once', () => {
   const all = Object.keys(COMMANDS);
@@ -78,7 +78,7 @@ test('required: reads and update pass; writes and the network are refused; it ne
   assert.equal(gate.allows('somethingNew'), false, 'unknown: refused');
   assert.equal(gate.set(null), false);
   assert.equal(gate.state.active, true, 'a null payload never clears it');
-  assert.deepEqual(states.at(-1), { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null });
+  assert.deepEqual(states.at(-1), { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null, reason: 'required', lastVerifiedAt: null });
 });
 
 test('in a call: a required update ends it at once, no grace (TL, PO)', () => {
@@ -129,9 +129,9 @@ test('Retry (update:check): main runs the check at most every 30 s; only a code 
 
 test('the state for a page that asks: phase and version, never cleared', () => {
   const { gate } = harness();
-  assert.deepEqual(gate.state, { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null });
+  assert.deepEqual(gate.state, { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null, reason: null, lastVerifiedAt: null });
   gate.set({ version: '0.6.0' });
-  assert.deepEqual(gate.state, { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null });
+  assert.deepEqual(gate.state, { required: true, version: '0.6.0', active: true, phase: 'gated', endedCall: false, downloadPercent: null, reason: 'required', lastVerifiedAt: null });
 });
 
 test('not in a call: nothing is ended, and the banner gets no "call ended"', () => {
@@ -193,4 +193,78 @@ test('cleanPercent: only 25 % steps or null; anything else is ignored', () => {
   assert.equal(gate.progress('100'), false);
   assert.equal(states.length, before);
   assert.equal(gate.state.downloadPercent, null);
+});
+
+// 0.7.0 launch gate (#712, #714): the core holds sync while it checks, or when
+// no check has worked for 7 days; main maps that onto update.gate.
+test('cleanHold: getAppInfo and update.hold shapes; lastVerifiedAt only with unverified', () => {
+  assert.deepEqual(cleanHold({ updateHold: 'checking' }), { reason: 'checking', lastVerifiedAt: null });
+  assert.deepEqual(cleanHold({ updateHold: 'unverified', updateLastVerifiedAt: 1700000000000 }), { reason: 'unverified', lastVerifiedAt: 1700000000000 });
+  assert.deepEqual(cleanHold({ reason: 'unverified', lastVerifiedAt: 5 }), { reason: 'unverified', lastVerifiedAt: 5 });
+  assert.deepEqual(cleanHold({ reason: 'checking', lastVerifiedAt: 5 }), { reason: 'checking', lastVerifiedAt: null }, 'only with unverified');
+  assert.deepEqual(cleanHold({ reason: 'unverified' }), { reason: 'unverified', lastVerifiedAt: null }, '#712 without #714');
+  for (const at of [-1, 1.5, '5', NaN, Infinity, 2 ** 60, null]) {
+    assert.deepEqual(cleanHold({ reason: 'unverified', lastVerifiedAt: at }), { reason: 'unverified', lastVerifiedAt: null }, String(at));
+  }
+  assert.equal(cleanHold({ reason: null }), null);
+  assert.equal(cleanHold({ updateHold: null, updateLastVerifiedAt: 5 }), null);
+  // Unknown or missing: ignored (an older core's getAppInfo has no updateHold).
+  for (const v of [{ reason: 'required' }, { reason: 'Checking' }, { updateHold: 1 }, { version: '0.7.0' }, {}, null, undefined, 'checking', []]) {
+    assert.equal(cleanHold(v), undefined, JSON.stringify(v));
+  }
+});
+
+test('checking: active and read-only, required false, reason checking; cleared by null', () => {
+  const { gate, states } = harness();
+  assert.equal(gate.setHold({ updateHold: 'checking', updateLastVerifiedAt: 9 }), true);
+  assert.deepEqual(gate.state, { required: false, version: null, active: true, phase: 'gated', endedCall: false, downloadPercent: null, reason: 'checking', lastVerifiedAt: null });
+  assert.deepEqual(states.at(-1), gate.state, 'the page hears it (update.gate)');
+  // The TL's blocker: the first seconds of every start stay readable.
+  for (const c of ['listServers', 'getMessages', 'getAppInfo', 'exportDiagnostics', 'restartToUpdate', 'leaveCall']) assert.equal(gate.allows(c), true, c);
+  for (const c of ['sendMessage', 'joinServer', 'joinCall', 'sendSignal', 'createInvite']) assert.equal(gate.allows(c), false, c);
+  assert.equal(gate.setHold({ reason: null, lastVerifiedAt: null }), true);
+  assert.deepEqual(gate.state, { required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null, reason: null, lastVerifiedAt: null });
+  assert.equal(gate.allows('sendMessage'), true);
+});
+
+test('unverified: lastVerifiedAt for Details; Try again clears it; repeats say nothing new', () => {
+  const { gate, states } = harness();
+  gate.setHold({ updateHold: 'checking' });
+  gate.setHold({ reason: 'unverified', lastVerifiedAt: 1700000000000 });
+  assert.equal(gate.state.reason, 'unverified');
+  assert.equal(gate.state.required, false);
+  assert.equal(gate.state.active, true);
+  assert.equal(gate.state.lastVerifiedAt, 1700000000000);
+  assert.equal(gate.allows('sendMessage'), false);
+  const n = states.length;
+  assert.equal(gate.setHold({ reason: 'unverified', lastVerifiedAt: 1700000000000 }), false, 'same state: no event');
+  assert.equal(gate.setHold({ reason: 'bogus' }), false, 'ignored');
+  assert.equal(states.length, n);
+  assert.equal(gate.state.reason, 'unverified');
+  gate.setHold({ reason: null, lastVerifiedAt: null });
+  assert.equal(gate.state.active, false);
+  assert.equal(states.at(-1).reason, null);
+});
+
+test('a hold never ends a call (no sync, so no call to end); join stays refused', () => {
+  const { gate, st } = harness({ inCall: true });
+  gate.setHold({ reason: 'unverified' });
+  gate.callChanged();
+  assert.equal(st.ended, 0);
+  assert.equal(gate.state.endedCall, false);
+  assert.equal(gate.allows('joinCall'), false);
+  assert.equal(gate.allows('leaveCall'), true);
+});
+
+test('required wins over a hold, and a cleared hold never clears required', () => {
+  const { gate } = harness();
+  gate.setHold({ reason: 'unverified', lastVerifiedAt: 7 });
+  gate.set({ version: '0.7.1' });
+  assert.equal(gate.state.reason, 'required');
+  assert.equal(gate.state.required, true);
+  assert.equal(gate.state.lastVerifiedAt, null, 'no Details under required');
+  gate.setHold({ reason: null });
+  assert.equal(gate.state.active, true);
+  assert.equal(gate.state.reason, 'required');
+  assert.equal(gate.allows('sendMessage'), false);
 });

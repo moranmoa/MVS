@@ -126,8 +126,11 @@ contextBridge.exposeInMainWorld('mvs', {
   platform: process.platform,
   /**
    * Required updates (#577): the gate's state { required, version, active,
-   * phase: 'none'|'gated', endedCall, downloadPercent: 0|25|50|75|100|null }
-   * (also the `update.gate` event; downloadPercent: the payload download, 0.7.0).
+   * phase: 'none'|'gated', endedCall, downloadPercent: 0|25|50|75|100|null,
+   * reason: 'required'|'checking'|'unverified'|null, lastVerifiedAt: ms|null }
+   * (also the `update.gate` event; downloadPercent: the payload download, 0.7.0;
+   * reason: why main holds the app, with required false while the launch gate
+   * checks or can't verify; lastVerifiedAt only with 'unverified').
    */
   updateGate: () => ipcRenderer.invoke('update:gate'),
   /**

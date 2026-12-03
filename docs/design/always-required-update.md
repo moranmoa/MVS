@@ -1,6 +1,6 @@
 # Always-required updates (owner direction, 2026-12-03)
 
-- **Status:** phase 1 approved in #700: Security Lead APPROVE with binding conditions ([comment](https://github.com/moranmoa/MVS/pull/700#issuecomment-7368737237), C1 ruling [here](https://github.com/moranmoa/MVS/pull/700#issuecomment-7368825343)), and manager APPROVE. This revision folds those conditions into the text; their IDs (G1–G4, E1–E3, C1–C4, P1–P5) are kept so the implementation PRs can cite them. **§7 (phase 2: updates served by relay peers) is a new proposal that needs the Security Lead's review before any code.**
+- **Status:** phase 1 approved in #700: Security Lead APPROVE with binding conditions ([comment](https://github.com/moranmoa/MVS/pull/700#issuecomment-7368737237), C1 ruling [here](https://github.com/moranmoa/MVS/pull/700#issuecomment-7368825343)), and manager APPROVE. This revision folds those conditions into the text; their IDs (G1–G4, E1–E3, C1–C4, P1–P5) are kept so the implementation PRs can cite them. **§7 (phase 2: updates served by relay peers)** was approved in #721: Security Lead APPROVE with binding conditions R1–R10 ([comment](https://github.com/moranmoa/MVS/pull/721#issuecomment-7375290427)), and manager APPROVE. The owner decided R9 on 2026-12-03 (§7.3). 2a may start after the 0.7.0 blockers. 2b code also needs the R10 threat-model row first, and every 2b PR description lists R1–R10.
 - **Builds on:** [required-update.md](required-update.md), the mechanism that has been in releases since 0.6.0:
   - the manifest's `revoked` list;
   - `--require-from`;
@@ -179,39 +179,56 @@ The approved conditions, unchanged:
 - when a relay reservation is accepted (connect or reconnect);
 - on every update check (hourly, or every 15 min while a check is failing).
 
-A small `head` request returns only the served manifest's `issued_at` and version (a few bytes). The core fetches the body only when that's newer than `highest_issued_at`. So when a relay updates, every core connected to it learns within its next check, at most about an hour, and at once on reconnect. A required release then gates as in §2.1, and the "Update" button fetches the payload as in §7.3.
+A small `head` request returns only the served manifest's `issued_at` and version, as a fixed-size struct capped like the manifest response (P3), with no new parser beyond it. It's answered only to the R7 set (§7.3).
 
-**Serving the manifest** is on for every core (it's 64 KiB at most), as P5 says.
+**R5:** `head` is a hint only. It never gates, never refreshes `last_verified_at` and never cancels anything; only a verified body counts. A lying `head` costs at most one body fetch per peer per check, and a peer whose body turns out older than its `head` claimed is dropped until the next check.
 
-### 7.3 Phase 2b: the payload from relays (`/mvs/update/1`), proposed
+The core fetches the body only when that's newer than `highest_issued_at`. So when a relay updates, every core connected to it learns within its next check, at most about an hour, and at once on reconnect. A required release then gates as in §2.1, and the "Update" button fetches the payload as in §7.3.
 
-**This revisits P4** ("peers never serve artifacts"). The proposal: a peer may serve an artifact, under these rules.
+**Serving the manifest** is on for every core (it's 64 KiB at most), as P5 says. The manifest is public data, so any connected peer may have it; `head` and the payload go only to the R7 set.
+
+### 7.3 Phase 2b: the payload from relays (`/mvs/update/1`)
+
+**This revisits P4** ("peers never serve artifacts"). The Security Lead agreed in #721: a peer may serve an artifact, under these rules and R1–R10.
 
 **Who serves:**
 - Our relays and relay-in-app users (#561), only. They already accept bandwidth for others and keep a direct connection with the cores that use them. A member who isn't a relay doesn't serve payloads.
+- **R9, decided:** serving is on by default for the infra relays.
+  - **For relay-in-app users it's also on by default, with a 4 GiB/day default cap.** Owner, 2026-12-03: "yes, if it's verified and secure; it can be the default." The default holds only with R1–R10 met.
+  - The cap and its control are visible in the relay settings, where the user can lower the cap or turn serving off.
+  - The cap must exist and be enforced: it's the security bound.
 - A serving core serves only what it holds **verified**: the artifact it downloaded and verified for its own install (its own platform), kept under the update directory until the next version replaces it. It never serves a platform it hasn't verified, and never anything while `unverified`.
+- **R3:** before it opens an upload, the serving core re-checks the stored artifact's `sha256` against its current verified manifest, caching the result per file.
+  - If it doesn't match, it serves nothing and deletes the file.
+  - The file is opened only by the fixed name derived from that manifest's `(version, platform)`, never from anything in the request.
 - The infra relays (`infra/relay`) may hold every platform's artifact for the current release, fetched and verified by the same `store_artifact` path; devops decides.
 
 **Who fetches, and how:**
 - Only after a verified, non-expired manifest names a newer version for this platform (E2: an expired manifest never starts a download).
 - Only over a **direct** connection to the relay (the peer that holds our reservation), never over a circuit. Circuits are capped in bytes and time, and a circuit transfer would load a third party.
-- Bytes stream into `store_artifact`, which already reads at most `size + 1`, hashes on the way, and leaves nothing under the final name on failure. Nothing is executed or unpacked before the hash matches. Install then follows the existing path, including the platform's own signature checks where it has them.
-- **One source per attempt.** The manifest has no per-chunk hashes, and adding a field would break every installed reader (`deny_unknown_fields`). So a failed hash can't be pinned on a chunk: the core drops that peer for this version and tries the next. Resuming from an offset with the same peer is allowed, because the whole-file hash still decides.
-- **Order:** connected relays that advertise the version (from `head`), at most 2 tries, then the release host. If any source fails, the next one is tried. The release host is never skipped when the peers fail.
+- Bytes stream into `store_artifact`, which already reads at most `size + 1`, hashes on the way, and leaves nothing under the final name on failure. Nothing is executed or unpacked before the hash matches. **R1:** install then follows exactly the same `store_artifact` → staging → install path as a release-host download, with no source flag that changes any check. Where the platform has its own signature check (Authenticode, codesign), a peer payload passes it the same way: the same rule, never a looser one.
+- **One source per attempt.** The manifest has no per-chunk hashes, and adding a field would break every installed reader (`deny_unknown_fields`). So a failed hash can't be pinned on a chunk.
+- **R2:** a resume from an offset is allowed with the same peer only.
+  - If the final hash fails, the whole partial file is deleted, not just the tail, and that peer is dropped for this version.
+  - A peer that sends more than `size` bytes is dropped at once.
+- **Order:** connected relays that advertise the version (from `head`), at most 2 tries, then the release host. If any source fails, the next one is tried.
+- **R4:** the release host is never skipped or slowed. Peer failures don't count toward its backoff or toward the check's failure state, so a user who reaches GitHub is never worse off than without phase 2.
 
 **Caps (serving side):**
 - At most 2 uploads at once, and 1 per requesting peer.
-- Per requesting peer: at most 2 × the artifact's size per day (one retry).
-- A daily upload total, default 4 GiB, shown in the relay settings and lowered or turned off there. Past it, the core answers "busy" and the requester moves on.
-- Only to peers on a direct connection that hold or are making a reservation with this relay, or that share a server with this core. Not to any peer on the internet.
-- Requests are by `(version, platform)` from the served manifest, nothing else: no paths, no listing.
+- Per requesting peer: at most 2 × the artifact's size per day (one retry). This per-peer state is kept in memory only, keyed by peer id and cleared daily, never in store.db (R6).
+- A daily upload total, default 4 GiB (R9), shown in the relay settings and lowered or turned off there. Past it, the core answers "busy" and the requester moves on.
+- **R7:** only to peers on a direct connection that hold, or are making, a reservation with this relay, or that share an open server with this core. It's checked against current state when the request arrives, for `head` and the payload alike. Not to any peer on the internet.
+- **R8:** requests are `(version, platform)` only, and must equal the serving core's own verified manifest entry; otherwise the answer is "not held". The request is never a path, and there's no listing.
 
 **Caps (fetching side):**
 - One payload download at a time; a source that's idle for 30 s is dropped.
 - The size cap is the manifest's `size`.
-- Nothing about the peer is logged beyond a count and the outcome.
+- **R6:** neither side logs the other's peer id, IP or version: only counts and outcomes.
 
-**Privacy:** the serving relay learns that the requester runs an older version on a given platform, and when it updates. A relay already sees the requester's IP and connection times. The version is new information for it, and the same as what the release host learns today. SL: acceptable?
+**Privacy (acceptable, SL):**
+- The serving relay learns that the requester runs an older version on a given platform, and when it updates. A relay already sees the requester's IP and connection times, and the version is the same thing the release host learns today.
+- A relay's own version is visible only to its R7 set, through `head`. Always-required updates keep that window short.
 
 ### 7.4 Why bother, given the release host exists
 
@@ -234,10 +251,18 @@ A small `head` request returns only the served manifest's `issued_at` and versio
   - a server past its daily cap answers "busy" and the requester falls back to the release host;
   - an `unverified` core serves nothing;
   - nothing goes over a circuit.
+- **R10, before any 2b code:** a threat-model row in `docs/security/threat-model.md` (SL), and these tests too:
+  - a lying `head` leads to one fetch, then the peer is dropped;
+  - a requester outside the R7 set is refused, for `head` and the payload;
+  - a stored artifact that fails the R3 re-hash isn't served and is deleted;
+  - a resume whose final hash fails leaves nothing behind;
+  - peer failures don't change the release-host check state.
 
-### 7.7 Questions for the Security Lead
+### 7.7 Security Lead answers (#721, recorded)
 
-1. §7.3: may relays serve artifacts (revisiting P4), given install only after the manifest's `sha256` and `size` match through `store_artifact`?
-2. §7.2: is the `head` request (version and `issued_at` only) acceptable under P3, given that it reveals the relay's version to its clients?
-3. §7.3: is the version a relay learns about its requesters acceptable (privacy)?
-4. §7.3: who may fetch: reservation holders and co-members only, or anyone on a direct connection?
+1. Relays may serve artifacts (revisiting P4): yes, with R1–R4 and R8.
+2. The `head` request: yes, as a hint only (R5), answered only to the R7 set.
+3. What a relay learns about its requesters: acceptable, with R6.
+4. Who may fetch: reservation holders and co-members only (R7). The manifest itself may go to anyone connected.
+
+R9 was the owner's call, since it spends users' home bandwidth. Decided on 2026-12-03: on by default for relay-in-app users, with a 4 GiB/day default cap (§7.3).

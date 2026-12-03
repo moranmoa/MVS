@@ -359,7 +359,11 @@ function startCore() {
       }
       if (name === 'update.required') requiredGate.set(payload);
       // 0.7.0: the banner's progress (update.gate.downloadPercent); staged clears it.
-      if (name === 'update.progress') requiredGate.progress(payload);
+      // Pages get the percent only through update.gate, never the raw event.
+      if (name === 'update.progress') {
+        requiredGate.progress(payload);
+        return;
+      }
       if (name === 'update.ready') requiredGate.progress(null);
       callGate.onEvent(name, payload);
       syncCall();

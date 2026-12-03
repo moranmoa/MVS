@@ -148,7 +148,10 @@ function cleanPercent(payload) {
  * (the banner says so: update.required.callEnded). `downloadPercent` (0.7.0,
  * UX spec §2/§6): the payload download in 25 % steps from the core's
  * update.progress, null when no download is running (none yet, failed, or
- * staged: update.ready then says the update is ready).
+ * staged: update.ready then says the update is ready). It follows every
+ * payload download, optional ones too, not only while required: an optional
+ * download also sends update.gate with phase 'none' and a percent, so a
+ * banner that only cares about the required case checks `phase` first.
  */
 function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
   let required = null; // { version } once set; never cleared in this process

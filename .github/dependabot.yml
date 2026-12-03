@@ -17,8 +17,8 @@ updates:
     open-pull-requests-limit: 5
     ignore:
       # Crypto majors that would put a second copy of a crypto crate next to
-      # the one ed25519-dalek 2 or libp2p 0.54 still pins, with no advisory
-      # asking for it. Bump them together with those, at T3.
+      # the one ed25519-dalek 2 or the libp2p stack still pins, with no
+      # advisory asking for it. Bump them together with those.
       - dependency-name: curve25519-dalek
         versions: [">=5"]
       - dependency-name: argon2

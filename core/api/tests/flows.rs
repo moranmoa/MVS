@@ -1980,6 +1980,79 @@ fn join_re_keys_spend_a_token_bucket() {
     assert!(!bodies.iter().any(|b| b == "before anyone joined"), "{bodies:?}");
 }
 
+/// Latency (TL plan): a fresh server always has a token for its first
+/// joiner, whatever the owner did before anyone joined (more channels,
+/// messages, a rename, many rounds). The owner's first round after the join
+/// re-keys at once, and the joiner's send held for that key goes out in its
+/// own first round after it: one round each, nothing waits on a timer.
+#[test]
+fn a_fresh_servers_first_joiner_is_keyed_in_one_round_each() {
+    let world = World::new();
+    let (owner, server, channel) = keyed_server(&world, "Fresh");
+    // Server setup: nothing here may spend a join token.
+    owner.core.create_channel(&server.id, "second", false).unwrap();
+    owner.core.create_channel(&server.id, "third", false).unwrap();
+    owner.core.rename_server(&server.id, "Fresh!").unwrap();
+    for i in 0..5 {
+        owner.core.send_message(&channel, &format!("setup {i}"), None).unwrap();
+        owner.core.sync_now().unwrap();
+        advance(&world, 1_000);
+    }
+    assert!(owner.core.next_rekey_in().is_none());
+    advance(&world, 61_000);
+
+    // The joiner writes right after its join: held, as no key reached it yet.
+    let before = rotations(&world, &server);
+    let peer = joiner(&world, &server, "First");
+    peer.core.sync_now().unwrap();
+    let held = peer.core.send_message(&channel, "first words", None).unwrap();
+    assert_eq!(held.send_state, Some(SendState::Pending));
+    assert!(held.id.starts_with(KEY_PENDING_PREFIX));
+
+    // One owner round: re-keyed now, for a token, with nothing left waiting.
+    owner.core.sync_now().unwrap();
+    assert!(rotations(&world, &server) > before, "the first joiner waited for a token");
+    assert!(owner.core.next_rekey_in().is_none());
+
+    // One joiner round: the held message goes out, replacing its pending ID.
+    peer.events.take();
+    peer.core.sync_now().unwrap();
+    let sent: Vec<Message> = peer
+        .events
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::MessageUpdated(m) if m.replaces.as_deref() == Some(held.id.as_str()) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 1, "the held send didn't go out in the joiner's first round after the key");
+    owner.core.sync_now().unwrap();
+    let bodies: Vec<String> =
+        owner.core.get_messages(&channel, 0, 20).unwrap().messages.into_iter().map(|m| m.body).collect();
+    assert!(bodies.iter().any(|b| b == "first words"), "{bodies:?}");
+}
+
+/// Latency (TL plan): a join that went through asks for a sync round at
+/// once, so the join re-key is fetched without waiting for the next tick.
+#[test]
+fn a_join_asks_for_a_sync_round_at_once() {
+    let world = World::new();
+    let (_owner, server, _channel) = keyed_server(&world, "Wake");
+    let peer = {
+        use api::crypto::GroupKeysCipher;
+        world.peer_with(Arc::new(MemoryStore::new()), None, Arc::new(GroupKeysCipher::locked()))
+    };
+    sign_up(&peer, "Joiner");
+    let before = world.network.wakes();
+    peer.core.join_server(&server.invite_link).unwrap();
+    assert_eq!(world.network.wakes(), before + 1);
+    // A link that doesn't join anything asks for nothing.
+    let before = world.network.wakes();
+    peer.core.join_server("mvs://join/nonsense").unwrap();
+    assert_eq!(world.network.wakes(), before);
+}
+
 /// QA's lost-message P1: a member who just joined never saw a message that
 /// another member sent between the join and the join re-key reaching the
 /// sender. The sender already saw the joiner in the control log, but its

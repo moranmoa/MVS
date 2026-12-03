@@ -75,15 +75,14 @@ variables, never in git):
 
 ## Adding relay-2 to the alpha build's static list
 
-**Gate (Tech Lead, Q10):** relay-2 joins the list only after a live
-measurement passes with relay-2 in the path, on two networks. Pass means:
-- joins and key waits in the post-#715/#718 range;
-- no circuit-denial climb;
-- 4011 reachable from outside.
+**Not cleared yet.** Q10 condition (Tech Lead): latency numbers with relay-2
+in the path pass on two networks, measured in the approved live round. That's
+not before 2026-12-04 05:00Z, and the second network is the owner's laptop or a
+phone hotspot. Steps 1–5 start only after that.
 
-Test relays alone don't count. The client side is ready, because multi-relay
-parts A–C (#409, #448, #477) take a relay list and a bootstrap list. Once the
-gate passes, what's left is configuration, nothing in git:
+The client side is ready, because multi-relay parts A–C (#409, #448, #477)
+take a relay list and a bootstrap list (see "What the client needs"). After
+the measurement, what's left is configuration, nothing in git:
 
 1. **Router (owner):** 4011/tcp and 4011/udp forwarded to this PC (above).
    Confirm it from outside in the live measurement.
@@ -116,13 +115,21 @@ gate passes, what's left is configuration, nothing in git:
 
 ## What the client needs
 
-- **Device link:** device-link (#398) dials through our own relay and ignores
-  the QR's circuit, so two devices on different relays wouldn't meet. Fix
-  that before clients are spread over two relays (Tech Lead, 2026-11-17).
-- **Backups:** each relay keeps its own mailbox and puts provider records only
-  in its own DHT store (provider republishing is off, see README "Backup
-  mailbox"). With two relays, clients must write to both, or republishing must
-  come back on (GAP-9).
+The earlier caveats are closed by multi-relay part B (#477; checked by the
+Tech Lead on main, 2026-12-03):
+
+- **Every listed relay is a relay of ours.** `syncnet.rs` passes relays 2..n
+  as `more_relays`. `Node::new` dials each one and keeps a circuit reservation
+  on each (`discover` → `listen_on_circuit(i)`).
+- **Device link (#398): closed.** `link_request` dials `circuits_to(peer)`, a
+  circuit through each relay of ours that we're connected to. Two devices on
+  different relays meet through whichever relay both hold.
+- **Backups (GAP-9): closed for clients.** `put_backup` writes to
+  `relays_connected()`, which is every connected relay's mailbox. The fetch
+  asks each connected peer, relays included. Provider republishing can stay
+  off.
+- **Residual (not a blocker):** a client that reaches only one relay writes
+  only to that one, the same as when a relay is down today.
 
 ## Limits of "the same PC"
 

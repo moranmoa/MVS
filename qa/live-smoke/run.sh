@@ -11,6 +11,7 @@
 #   machine 1: SIDES=a RV_DIR=<synced folder> RUN_ID=<same id> ... run.sh
 #   machine 2: SIDES=b RV_DIR=<synced folder> RUN_ID=<same id> CFG_B=<config> ... run.sh
 # - SIDES: "a b" (default), "a" or "b".
+# - CORE_TGZ + CORE_SHA256: a CI-built core tarball instead of TAG's release.
 # - CFG_A / CFG_B: a side's own mvs-config.json instead of the release's
 #   (e.g. B through another relay). Keep such a file out of git: it holds a
 #   relay address.
@@ -38,6 +39,22 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 case "$(uname -s)" in MINGW*|MSYS*) export MSYS_NO_PATHCONV=1; mount() { (cd "$1" && pwd -W); };; *) mount() { (cd "$1" && pwd); };; esac
 TAG=${TAG:-v0.3.0}
+# CORE_TGZ=<mvs-*-linux-x86_64.tar.gz> CORE_SHA256=<its sha256>: a core built
+# by CI (e.g. a release dry run's artifact) instead of TAG's release. Both
+# machines check the same sha256 before using it.
+if [ -n "${CORE_TGZ:-}" ]; then
+  [[ "${CORE_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "live smoke: CORE_TGZ needs CORE_SHA256 (64 lowercase hex)" >&2; exit 2; }
+  got=$(sha256sum "$CORE_TGZ" | cut -d' ' -f1)
+  [ "$got" = "$CORE_SHA256" ] || { echo "live smoke: CORE_TGZ sha256 mismatch" >&2; exit 2; }
+  TAG="core-${CORE_SHA256:0:12}"
+  dl="$repo/qa/upgrade/.build/$TAG"
+  if [ ! -f "$dl/mvs-core" ]; then
+    mkdir -p "$dl"
+    tar -xzf "$CORE_TGZ" -C "$dl"
+    cp "$(find "$dl" -type f -name mvs-core -path '*resources*' | head -1)" "$dl/mvs-core"
+  fi
+  echo "live smoke: core $TAG (sha256 checked)"
+fi
 dl="$repo/qa/upgrade/.build/$TAG"
 work="$here/.build"
 if [ ! -f "$dl/mvs-core" ]; then

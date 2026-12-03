@@ -1564,6 +1564,12 @@ impl Core {
         self.log_links("join: links at start");
         let status = self.try_join(&link)?;
         tracing::info!(target: "mvs::join", outcome = join_status_name(&status), "join: first attempt done");
+        if matches!(status, JoinStatus::Joined { .. }) {
+            // Latency (TL plan, target: first keyed send ≤ 6 s): a sync round
+            // now, not at the next tick, so the join re-key is fetched (and a
+            // send held for it goes out) as soon as the inviter publishes it.
+            self.ports.network.wake();
+        }
         if matches!(status, JoinStatus::NobodyOnline { .. }) {
             // The inviter may not be reachable yet: keep trying (`retry_joins`).
             let now = Instant::now();

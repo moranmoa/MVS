@@ -429,11 +429,18 @@ pub struct LoopbackNetwork {
     relay_scope: Mutex<BTreeSet<PublicKey>>,
     /// T17: what `set_previous_secrets` last got, per server (tests).
     previous: Mutex<HashMap<ServerId, Vec<[u8; 32]>>>,
+    /// Latency: how many times a core asked for a sync round now (tests).
+    wakes: std::sync::atomic::AtomicU64,
 }
 
 impl LoopbackNetwork {
     pub fn new() -> LoopbackNetwork {
         LoopbackNetwork::default()
+    }
+
+    /// Tests: how many times `wake` was called.
+    pub fn wakes(&self) -> u64 {
+        self.wakes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Tests: the mailbox loses everything (a wiped relay volume).
@@ -477,6 +484,10 @@ impl LoopbackNetwork {
 }
 
 impl Network for LoopbackNetwork {
+    fn wake(&self) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn take_unknown_records(&self) -> Vec<records::UnknownRecord> {
         std::mem::take(&mut *self.unknown.lock().expect("not poisoned"))
     }

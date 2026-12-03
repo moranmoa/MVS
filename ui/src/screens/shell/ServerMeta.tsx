@@ -6,7 +6,6 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 're
 import { FormattedMessage, useIntl } from 'react-intl';
 import { isCoreError, useCore, type ServerSummary } from '../../core';
 import { serverIconFrom } from '../../app/image';
-import { UpdateNeeded } from './ServerLifecycle';
 import { UPDATE_REASON_ID, useReadOnlyProps, useUpdateRequired } from './UpdateRequired';
 import type { SectionHandle, SectionState } from './generalDraft';
 
@@ -27,7 +26,8 @@ export function normalizeDescription(raw: string): string {
 }
 
 type IconError = 'unusable' | 'rate-limited' | null;
-type Failure = 'update-needed' | 'other' | null;
+// 0.7.0 (#706): icon and description aren't gated any more; a stray update-needed is 'other'.
+type Failure = 'other' | null;
 
 /** G-51n: a section of the General page's one "Save" (generalDraft.ts). */
 export const ServerMetaForm = forwardRef<SectionHandle, { server: ServerSummary; onState: (s: SectionState) => void }>(function ServerMetaForm(
@@ -89,7 +89,7 @@ export const ServerMetaForm = forwardRef<SectionHandle, { server: ServerSummary;
         setDesc(normalized);
       } catch (e) {
         ok = false;
-        setFailure(isCoreError(e) && e.code === 'update-needed' ? 'update-needed' : 'other');
+        setFailure('other');
       }
     }
     if (iconDirty && ok) {
@@ -99,7 +99,7 @@ export const ServerMetaForm = forwardRef<SectionHandle, { server: ServerSummary;
         ok = false;
         if (isCoreError(e) && e.code === 'rate-limited') setIconError('rate-limited');
         else if (isCoreError(e) && e.code === 'bad-request') setIconError('unusable');
-        else setFailure(isCoreError(e) && e.code === 'update-needed' ? 'update-needed' : 'other');
+        else setFailure('other');
       }
     }
     setBusy(false);
@@ -175,7 +175,6 @@ export const ServerMetaForm = forwardRef<SectionHandle, { server: ServerSummary;
           )
         )}
       </p>
-      {failure === 'update-needed' && <UpdateNeeded server={server} cap="server-meta-v1" />}
       {failure === 'other' && (
         <p className="error" role="alert">
           <FormattedMessage id="error.generic" />

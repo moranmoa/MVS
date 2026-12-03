@@ -1271,7 +1271,11 @@ export class MockCore implements CoreApi {
   }
   // ---- server lifecycle (#261) ----------------------------------------------
 
-  /** The rollout gate: with `outdatedMembers`, two members still run an old MVS. */
+  /**
+   * The rollout gate: with `outdatedMembers`, two members still run an old MVS.
+   * 0.7.0 (#706): only rename, close and the age limit still refuse for them;
+   * topic, reactions, icon and description work (always-required-update §3.2).
+   */
   private outdatedOf(s: ServerState): Id[] {
     if (!this.options.outdatedMembers) return [];
     return s.members.filter((m) => m.id !== this.identity?.id).slice(0, 2).map((m) => m.id);
@@ -1300,7 +1304,6 @@ export class MockCore implements CoreApi {
       const last = this.lastIconSet.get(serverId) ?? 0;
       if (this.options.serverIconRateLimited || Date.now() - last < 10 * 60_000) throw err({ code: 'rate-limited' });
     }
-    this.lifecycleGate(s);
     await this.wait(150);
     if (dataUrl !== null) this.lastIconSet.set(serverId, Date.now());
     const { iconDataUrl: _old, ...rest } = s.summary;
@@ -1324,7 +1327,6 @@ export class MockCore implements CoreApi {
     ) {
       throw err({ code: 'bad-request' });
     }
-    this.lifecycleGate(s);
     await this.wait(150);
     const { description: _old, ...rest } = s.summary;
     s.summary = text ? { ...rest, description: text } : rest;
@@ -1506,7 +1508,6 @@ export class MockCore implements CoreApi {
     const { ch, index } = this.parseId(messageId);
     const m = this.messageAt(ch, index);
     if (m.deleted) throw err({ code: 'not-found' });
-    this.lifecycleGate(this.serverOf(ch));
     const chips = [...(m.reactions ?? [])];
     const at = chips.findIndex((c) => c.emoji === e);
     if ((at >= 0 && chips[at].mine) === on) return;

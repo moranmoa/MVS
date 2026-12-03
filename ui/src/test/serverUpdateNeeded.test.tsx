@@ -8,6 +8,7 @@ import type { Settings } from '../app/settings';
 import { MockCore } from '../core/mock';
 import { cleanServer } from '../core/sanitize';
 import type { ServerSummary } from '../core/types';
+import { appReady } from './appReady';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {} }),
@@ -27,8 +28,7 @@ describe('server update-needed (#589)', () => {
   it('the open server shows the line when the core says so, and not before', async () => {
     const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
     render(<App core={core} initialSettings={en} />);
-    await screen.findByRole('textbox', { name: /^Message / });
-    await act(async () => {});
+    await appReady();
     expect(screen.queryByText(TEXT)).toBeNull();
     const [server] = await core.listServers();
     act(() => (core as unknown as { emit(e: string, p: unknown): void }).emit('server.updated', { ...server, updateNeeded: true }));
@@ -39,8 +39,7 @@ describe('server update-needed (#589)', () => {
     const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
     const restart = vi.spyOn(core, 'restartToUpdate').mockResolvedValue(undefined as never);
     render(<App core={core} initialSettings={en} />);
-    await screen.findByRole('textbox', { name: /^Message / });
-    await act(async () => {});
+    await appReady();
     const emit = (e: string, p: unknown) => (core as unknown as { emit(e: string, p: unknown): void }).emit(e, p);
     const [server] = await core.listServers();
     act(() => emit('server.updated', { ...server, updateNeeded: true }));

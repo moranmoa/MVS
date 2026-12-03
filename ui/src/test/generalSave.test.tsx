@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
 import type { Settings } from '../app/settings';
 import { MockCore } from '../core/mock';
+import { appReady } from './appReady';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
@@ -26,8 +27,7 @@ async function openGeneral() {
     age: vi.spyOn(core, 'setAgeRestriction'),
   };
   render(<App core={core} initialSettings={en} />);
-  await screen.findByRole('textbox', { name: /^Message / });
-  await act(async () => {});
+  await appReady();
   const sidebar = screen.getByRole('complementary', { name: 'Channels' });
   await act(async () => {
     fireEvent.click(within(sidebar).getByRole('button', { name: 'Server settings' }));

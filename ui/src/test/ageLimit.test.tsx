@@ -7,6 +7,7 @@ import { App } from '../app/App';
 import type { Settings } from '../app/settings';
 import { MockCore, type MockOptions } from '../core/mock';
 import { ageChangeKind } from '../screens/shell/AgeLimit';
+import { appReady } from './appReady';
 
 const en: Settings = { locale: 'en', theme: 'light', uiScale: 1, fontSize: 15 };
 const click = async (el: Element) =>
@@ -182,8 +183,7 @@ describe('G-52 (core #616): staff see who has no 18+ claim; a minor is told', ()
   it("a minor removed by a raise is told why (server.removed reason 'age')", async () => {
     const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
     render(<App core={core} initialSettings={en} />);
-    await screen.findByRole('textbox', { name: /^Message / });
-    await act(async () => {});
+    await appReady();
     const server = (await core.listServers())[1]!;
     await act(async () => (core as unknown as { emit: (e: string, p: unknown) => void }).emit('server.removed', { serverId: server.id, reason: 'age' }));
     expect(await screen.findByText(`\u2068${server.name}\u2069 is now limited to 18 and over, so it's no longer available to you.`)).toBeTruthy();

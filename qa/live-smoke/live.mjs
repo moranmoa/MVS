@@ -37,7 +37,7 @@ for (const b of (cfg.bootstrap ?? []).slice(0, 4)) args.push('--bootstrap', b);
 const JOIN_LOG = process.env.JOIN_LOG === '1';
 const child = spawn('/core/mvs-core', args, {
   stdio: ['pipe', 'pipe', 'pipe'],
-  env: { ...process.env, ...(JOIN_LOG ? { RUST_LOG: 'off,mvs::join=info,sync=debug' } : {}) },
+  env: { ...process.env, ...(JOIN_LOG ? { RUST_LOG: 'off,mvs::join=debug,mvs::keys=debug,mvs::lock=debug,sync=debug' } : {}) },
 });
 if (JOIN_LOG) createInterface({ input: child.stderr }).on('line', (l) => console.log(`core: ${l}`));
 else child.stderr.on('data', () => {});

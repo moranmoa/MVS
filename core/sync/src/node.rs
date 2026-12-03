@@ -442,6 +442,9 @@ enum Command {
     TestDialbackWaiting { peer: PeerId, reply: oneshot::Sender<bool> },
     TestPunchOpen { peer: PeerId, reply: oneshot::Sender<bool> },
     TestRelayOffers { reply: oneshot::Sender<Vec<PeerId>> },
+    RelayPresenceScope { members: std::collections::BTreeSet<PublicKey> },
+    RelayPresenceRead { reply: oneshot::Sender<Option<crate::relay_uptime::RelayPresence>> },
+    RelayPresenceClear { reply: oneshot::Sender<()> },
     ServeInvite { server: ServerId, handle: [u8; 32], publication: Vec<u8>, announce: bool, reply: oneshot::Sender<bool> },
     DropInvite { handle: [u8; 32] },
     DropServerInvites { server: ServerId },
@@ -484,6 +487,10 @@ impl Command {
                 | Command::DropInvite { .. }
                 | Command::DropServerInvites { .. }
                 | Command::ReportSink { .. }
+                // Local only; deleting must work while quiet too.
+                | Command::RelayPresenceScope { .. }
+                | Command::RelayPresenceRead { .. }
+                | Command::RelayPresenceClear { .. }
                 | Command::Quiet
         )
     }
@@ -988,6 +995,11 @@ impl Node {
             link_waiting: Vec::new(),
             link_out: HashMap::new(),
             relay_offers: HashMap::new(),
+            relay_uptime: {
+                let mut uptime = crate::relay_uptime::RelayUptime::default();
+                uptime.keep_in(config.data_dir.join("relay-uptime"));
+                uptime
+            },
             known_members: HashMap::new(),
             // Down until it holds our reservation (the fallback waits
             // RELAY_DOWN_AFTER, so a normal start never uses it).
@@ -1530,6 +1542,32 @@ impl Node {
         Ok(rx.await?)
     }
 
+    /// Relay health (#663, #667 `set_relay_presence_scope`): collect relay
+    /// offer presence only for these member identities (the members of the
+    /// servers where this user is staff). Anyone outside is dropped at once;
+    /// an empty set collects nothing and drops everything. Until first set,
+    /// nothing is collected and nothing kept is purged.
+    pub fn set_relay_presence_scope(&self, members: std::collections::BTreeSet<PublicKey>) -> Result<()> {
+        self.send(Command::RelayPresenceScope { members })
+    }
+
+    /// Relay health (#667 `relay_presence`): per member in scope, whether its
+    /// offer is current and in how many of the last 144 buckets it was seen;
+    /// plus how much of the last 24 h is covered. `None` before a scope.
+    pub async fn relay_presence(&self) -> Result<Option<crate::relay_uptime::RelayPresence>> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::RelayPresenceRead { reply })?;
+        Ok(rx.await?)
+    }
+
+    /// Relay health: delete the whole log, memory and file (sign-out,
+    /// purge). Nothing is collected again until a new scope.
+    pub async fn clear_relay_presence(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::RelayPresenceClear { reply })?;
+        Ok(rx.await?)
+    }
+
     /// Tests only: the members whose relay offers this node holds.
     #[doc(hidden)]
     pub async fn test_relay_offers(&self) -> Result<Vec<PeerId>> {
@@ -2028,6 +2066,10 @@ struct Task {
     /// relay is down, our reservations on member relays (listener → relay),
     /// relays resting after a failure, and circuit dials through them.
     relay_offers: HashMap<PeerId, (Vec<Multiaddr>, bool, Instant)>,
+    /// Relay health (#663): per server and member, which 10-minute buckets
+    /// of the last 24 h carried that member's relay offer. Collected only
+    /// for servers the core switched on; bits only, this device only.
+    relay_uptime: crate::relay_uptime::RelayUptime,
     known_members: HashMap<PeerId, Instant>,
     relay_lost_at: Option<Instant>,
     member_listeners: HashMap<ListenerId, PeerId>,
@@ -2132,6 +2174,7 @@ impl Task {
                     Some(Command::Shutdown { reply }) => {
                         // R1b: the router mapping goes first (PM4, TL B4).
                         self.portmap_shutdown().await;
+                        self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
                         drop(self.swarm);
                         drop(self.store);
                         let _ = reply.send(());
@@ -2190,6 +2233,7 @@ impl Task {
                     let now = Instant::now();
                     self.empty_from.retain(|_, until| now < *until);
                     self.probed.retain(|_, at| now < *at + UNBOUND_REPROBE);
+                    self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
                     self.log_gossip_mesh();
                     self.pull_all("round");
                 }
@@ -2326,6 +2370,17 @@ impl Task {
             }
             Command::TestRelayOffers { reply } => {
                 let _ = reply.send(self.relay_offers.keys().copied().collect());
+            }
+            Command::RelayPresenceScope { members } => {
+                self.relay_uptime.set_scope(members, crate::relay_uptime::bucket_of(unix_now()));
+                self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
+            }
+            Command::RelayPresenceRead { reply } => {
+                let _ = reply.send(self.relay_uptime.presence(crate::relay_uptime::bucket_of(unix_now())));
+            }
+            Command::RelayPresenceClear { reply } => {
+                self.relay_uptime.clear();
+                let _ = reply.send(());
             }
             Command::TypingSend { to, bytes, reply } => {
                 let _ = reply.send(self.typing_send(to, bytes));
@@ -4645,6 +4700,12 @@ impl Task {
                     self.pull_bound_channels(key.0, server);
                 }
                 // Slice 2: a member we know, and its member relay offer (if any).
+                // Relay health (#663): an offer in a verified member's answer,
+                // received anyway (RR3), marks that member's bucket. Offers
+                // are R1-gated, so a member behind CGNAT never counts.
+                if response.relay.is_some() {
+                    self.relay_uptime.offered(identity, crate::relay_uptime::bucket_of(unix_now()));
+                }
                 self.on_member_answer(key.0, response.relay.clone());
                 // A member's direct addresses (F2): try a direct connection.
                 let addrs: Vec<Multiaddr> =

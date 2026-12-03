@@ -753,9 +753,9 @@ plus a relaunch through the launcher.
   - **Startup:** the node starts just before the core reads `policy.json` and quiets it, so for a moment it may serve and store records. The core signs and publishes nothing in that window. Follow-up: start the node quiet. *(Closed by the launch gate below: with updates on, the node doesn't start until the launch check settles, and a revoked version never starts it.)*
 
 **The launch gate** (`docs/design/always-required-update.md` §2, the SL's G1–G4 and E1–E2 on #700):
-- `getAppInfo` gains `updateHold: "checking" | "unverified" | null`, and the event `update.hold` `{ "reason": "checking" | "unverified" | null }` follows its changes.
+- `getAppInfo` gains `updateHold: "checking" | "unverified" | null` and `updateLastVerifiedAt: number | null` (ms, only with `unverified`: the banner's Details). The event `update.hold` `{ "reason": "checking" | "unverified" | null, "lastVerifiedAt": number | null }` follows changes to the hold.
   - **`checking`:** from the start of a process with updates on, while the launch check runs, which is at once and at most `LAUNCH_CHECK_TIMEOUT` (15 s). A timeout counts as a failed check, never as up to date.
-  - **`unverified`:** the check failed and the last verified check is 7 days old or more, or the clock is behind what this device saw (before the last verified check, or more than a day before the newest signed `issuedAt`). The banner says "Can't check for updates", never that an update exists. Checks repeat every 15 minutes, and at once after `checkForUpdate` (Try again). The first one that verifies clears it.
+  - **`unverified`:** the check failed and the last verified check is 7 days old or more, or the clock is behind what this device saw (before the last verified check, or more than a day before the newest signed `issuedAt`). The banner says "Can't check for updates", never that an update exists. Checks repeat every 15 minutes, and at once on `checkForUpdate` (Try again). That call settles the hold **before it replies**, so `update.hold` arrives first: if the gate is still `unverified` when the reply comes, the check didn't work. The first check that verifies clears it.
   - **`null`:** sync may start. Either the check verified, or it failed within the 7 days.
 - While it's set, it holds like RU1: every command that would sign answers `update-required`, nothing syncs, and the sync node **isn't started at all** (nothing dialled, gossiped or relayed). `mvs-core` starts it only when the hold clears.
 - A revocation gates at once, whatever the grace: `updateRequired` as above, and the node never starts.
@@ -764,6 +764,7 @@ plus a relaunch through the launcher.
 - **Where it's kept (G4):** this device's own update state folder (`launch.json`: `lastVerifiedAt`, `highestIssuedAt`), never in a record or a sync payload. A first run, or a lost file, counts as verified at that moment: a reinstall resets the grace, which is accepted.
 - **A packaged build** (`MVS_APP_VERSION` set) that can't check, because it has no or a bad `--update-root`, is `unverified` for the whole run. This is decided at build time, not by a flag (SL).
 - After a failed background check (not only while required), the next one comes in 15 minutes rather than an hour.
+- **Residual (TL and SL on #712):** the grace is decided at launch and on Try again, never mid-session. An app left running for more than 7 days with no verified check keeps syncing until its next start. A future ceiling would apply at the next restart, never mid-call.
 
 **Rules the core keeps:**
 - The first check runs once the UI is up (the first `markHealthy`, so the

@@ -644,6 +644,41 @@ impl Store {
         max_records: usize,
         max_bytes: usize,
     ) -> rusqlite::Result<(Vec<Stored>, bool)> {
+        self.missing(log, None, have, max_records, max_bytes)
+    }
+
+    /// T17 (S3, the frozen prefix): [`Store::missing_since`], limited to
+    /// `root`'s causal past plus `root` itself (`root` and every record it
+    /// reaches through its deps). Nothing if `root` isn't held in `log`. A
+    /// record concurrent with `root`, or after it, is never in the page,
+    /// whatever the requester's `have` says.
+    pub fn missing_in_past(
+        &self,
+        log: &str,
+        root: &RecordId,
+        have: &[RecordId],
+        max_records: usize,
+        max_bytes: usize,
+    ) -> rusqlite::Result<(Vec<Stored>, bool)> {
+        let held = self
+            .conn
+            .prepare_cached("SELECT 1 FROM records WHERE id = ?1 AND log = ?2")?
+            .query_row(params![&root.as_bytes()[..], log], |_| Ok(()))
+            .optional()?;
+        if held.is_none() {
+            return Ok((Vec::new(), false));
+        }
+        self.missing(log, Some(root), have, max_records, max_bytes)
+    }
+
+    fn missing(
+        &self,
+        log: &str,
+        root: Option<&RecordId>,
+        have: &[RecordId],
+        max_records: usize,
+        max_bytes: usize,
+    ) -> rusqlite::Result<(Vec<Stored>, bool)> {
         // `temp.have` belongs to this connection only, and each connection is
         // used by one thread at a time, so reusing it between calls is safe;
         // it is emptied first in case an earlier call failed half way.
@@ -656,17 +691,40 @@ impl Store {
                 insert.execute([&id.as_bytes()[..]])?;
             }
         }
-        let mut stmt = self.conn.prepare_cached(
-            "WITH RECURSIVE known(id) AS (
-                 SELECT r.id FROM records r JOIN temp.have h ON h.id = r.id
-                 UNION
-                 SELECT d.parent FROM deps d JOIN known k ON d.child = k.id
-             )
-             SELECT id, data, stub FROM records
-             WHERE log = ?1 AND id NOT IN known
-             ORDER BY seq",
-        )?;
-        let mut rows = stmt.query([log])?;
+        let mut stmt;
+        let mut rows = match root {
+            None => {
+                stmt = self.conn.prepare_cached(
+                    "WITH RECURSIVE known(id) AS (
+                         SELECT r.id FROM records r JOIN temp.have h ON h.id = r.id
+                         UNION
+                         SELECT d.parent FROM deps d JOIN known k ON d.child = k.id
+                     )
+                     SELECT id, data, stub FROM records
+                     WHERE log = ?1 AND id NOT IN known
+                     ORDER BY seq",
+                )?;
+                stmt.query([log])?
+            }
+            Some(root) => {
+                stmt = self.conn.prepare_cached(
+                    "WITH RECURSIVE known(id) AS (
+                         SELECT r.id FROM records r JOIN temp.have h ON h.id = r.id
+                         UNION
+                         SELECT d.parent FROM deps d JOIN known k ON d.child = k.id
+                     ),
+                     past(id) AS (
+                         SELECT ?2
+                         UNION
+                         SELECT d.parent FROM deps d JOIN past p ON d.child = p.id
+                     )
+                     SELECT id, data, stub FROM records
+                     WHERE log = ?1 AND id IN past AND id NOT IN known
+                     ORDER BY seq",
+                )?;
+                stmt.query(params![log, &root.as_bytes()[..]])?
+            }
+        };
         let mut out = Vec::new();
         let mut bytes = 0;
         let mut more = false;
@@ -866,6 +924,39 @@ mod tests {
         store.append(&message(0, &[], 0), &AcceptAll).unwrap();
         assert_eq!(store.count(&log_name(server(), Scope::Control)).unwrap(), 2);
         assert_eq!(store.count(&chan()).unwrap(), 1);
+    }
+
+    /// T17 (S3): the frozen prefix is exactly the rotation record's causal
+    /// past plus the record: never a record concurrent with it or after it,
+    /// never another log's, whatever the requester says it has.
+    #[test]
+    fn the_frozen_prefix_is_the_rotations_causal_past_only() {
+        let mut store = Store::in_memory().unwrap();
+        let control = log_name(server(), Scope::Control);
+        let g = genesis();
+        let p1 = post(1, &[g.id()]);
+        let rotation = post(2, &[p1.id()]);
+        let concurrent = post(3, &[p1.id()]);
+        let after = post(4, &[rotation.id(), concurrent.id()]);
+        for record in [&g, &p1, &rotation, &concurrent, &after] {
+            assert_eq!(store.append(record, &AcceptAll).unwrap(), Append::Added);
+        }
+        store.append(&message(0, &[], 0), &AcceptAll).unwrap();
+        let ids = |page: (Vec<Stored>, bool)| page.0.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        let past = |have: &[RecordId]| ids(store.missing_in_past(&control, &rotation.id(), have, 100, 1 << 20).unwrap());
+        assert_eq!(past(&[]), [g.id(), p1.id(), rotation.id()]);
+        assert_eq!(past(&[g.id()]), [p1.id(), rotation.id()]);
+        // Claiming a later record (or the concurrent one) gets nothing new.
+        assert_eq!(past(&[after.id()]), Vec::<RecordId>::new());
+        assert_eq!(past(&[concurrent.id()]), [rotation.id()]);
+        // Paged like `missing_since`.
+        let (page, more) = store.missing_in_past(&control, &rotation.id(), &[], 2, 1 << 20).unwrap();
+        assert_eq!((page.len(), more), (2, true));
+        // A root not held in the log answers nothing (not the whole log).
+        assert!(store.missing_in_past(&control, &RecordId::from_bytes([5; 32]), &[], 100, 1 << 20).unwrap().0.is_empty());
+        assert!(store.missing_in_past(&chan(), &rotation.id(), &[], 100, 1 << 20).unwrap().0.is_empty());
+        // The full log still answers everything.
+        assert_eq!(store.missing_since(&control, &[], 100, 1 << 20).unwrap().0.len(), 5);
     }
 
     #[test]

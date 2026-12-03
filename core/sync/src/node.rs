@@ -129,6 +129,9 @@ const MAX_T23_ENTRIES: usize = 10_000;
 /// T17 marker: (server, kind) pairs reported per run, in all (spam can't
 /// grow the set or the events past this).
 pub const MAX_UNKNOWN_KINDS: usize = 64;
+/// T17: old secrets kept per server (the newest; a rotation is rare and
+/// each is kept 7 days).
+const MAX_PREVIOUS_SECRETS: usize = 8;
 /// How a control log's name ends (`log_name`): queued first.
 const CONTROL_SUFFIX: &str = "/control";
 /// Per-peer pull buckets remembered (also after disconnecting).
@@ -404,6 +407,7 @@ enum Command {
     Heads { log: String, reply: oneshot::Sender<Result<Vec<RecordId>>> },
     Open { log: String },
     OpenServer { server: ServerId, secret: Box<ServerSecret> },
+    PreviousSecrets { server: ServerId, frozen: Vec<(Handle, RecordId)> },
     OpenChannel { server: ServerId, channel: ChannelId, reply: oneshot::Sender<Result<()>> },
     State { log: String, reply: oneshot::Sender<Result<LogState>> },
     Presence { server: ServerId, reply: oneshot::Sender<PresenceState> },
@@ -451,6 +455,9 @@ enum Command {
     TestDialbackWaiting { peer: PeerId, reply: oneshot::Sender<bool> },
     TestPunchOpen { peer: PeerId, reply: oneshot::Sender<bool> },
     TestRelayOffers { reply: oneshot::Sender<Vec<PeerId>> },
+    RelayPresenceScope { members: std::collections::BTreeSet<PublicKey> },
+    RelayPresenceRead { reply: oneshot::Sender<Option<crate::relay_uptime::RelayPresence>> },
+    RelayPresenceClear { reply: oneshot::Sender<()> },
     ServeInvite { server: ServerId, handle: [u8; 32], publication: Vec<u8>, announce: bool, reply: oneshot::Sender<bool> },
     DropInvite { handle: [u8; 32] },
     DropServerInvites { server: ServerId },
@@ -493,6 +500,10 @@ impl Command {
                 | Command::DropInvite { .. }
                 | Command::DropServerInvites { .. }
                 | Command::ReportSink { .. }
+                // Local only; deleting must work while quiet too.
+                | Command::RelayPresenceScope { .. }
+                | Command::RelayPresenceRead { .. }
+                | Command::RelayPresenceClear { .. }
                 | Command::Quiet
         )
     }
@@ -896,6 +907,7 @@ impl Node {
             unknown_kinds: HashSet::new(),
             #[cfg(any(test, feature = "test-util"))]
             test_raw: Vec::new(),
+            frozen: HashMap::new(),
             sealing: Sealing::default(),
             stub_gate: access.stub_gate.clone().unwrap_or_else(|| Arc::new(NoStubs)),
             access,
@@ -1002,6 +1014,11 @@ impl Node {
             link_waiting: Vec::new(),
             link_out: HashMap::new(),
             relay_offers: HashMap::new(),
+            relay_uptime: {
+                let mut uptime = crate::relay_uptime::RelayUptime::default();
+                uptime.keep_in(config.data_dir.join("relay-uptime"));
+                uptime
+            },
             known_members: HashMap::new(),
             // Down until it holds our reservation (the fallback waits
             // RELAY_DOWN_AFTER, so a normal start never uses it).
@@ -1067,8 +1084,35 @@ impl Node {
     /// are named on the wire by handles derived from `secret`, its gossip is
     /// sealed, and its logs are served only to bound peers (channels: only
     /// those the read gate accepts).
+    ///
+    /// T17 (S5): opening an open server with a different secret moves it:
+    /// every log of the server is renamed to the new secret's handles and
+    /// gossip key (the old topics are left, never published on again: S4),
+    /// and every binding made for the old control handle is forgotten, so
+    /// peers bind again under the new one. The LAN beacon key follows by
+    /// itself (it is derived from the current secret).
     pub fn open_server(&self, server: ServerId, secret: ServerSecret) -> Result<()> {
         self.send(Command::OpenServer { server, secret: Box::new(secret) })
+    }
+
+    /// T17 (S3/S4): the secrets `server`'s rotations replaced, each with the
+    /// rotation record `R` that replaced it, oldest first; replaces what was
+    /// set before (empty: nothing kept). A pull naming an old secret's
+    /// control handle, with a binding for that handle, is answered with the
+    /// control log's frozen prefix only: `R`'s causal past plus `R`, never a
+    /// channel log, never a record concurrent with or after `R`. Nothing is
+    /// published, subscribed or pulled under an old secret, and the answer
+    /// carries neither our binding nor acks (they would name the new
+    /// handle). Only the old control handles are kept, never the secrets.
+    /// Ignored for a server not opened with its secret.
+    pub fn set_previous_secrets(&self, server: ServerId, previous: Vec<(ServerSecret, RecordId)>) -> Result<()> {
+        let frozen = previous
+            .iter()
+            .rev()
+            .take(MAX_PREVIOUS_SECRETS)
+            .map(|(secret, root)| (secret.handle(Scope::Control), *root))
+            .collect();
+        self.send(Command::PreviousSecrets { server, frozen })
     }
 
     /// Starts syncing a channel of a server opened with [`Node::open_server`].
@@ -1527,6 +1571,32 @@ impl Node {
         Ok(rx.await?)
     }
 
+    /// Relay health (#663, #667 `set_relay_presence_scope`): collect relay
+    /// offer presence only for these member identities (the members of the
+    /// servers where this user is staff). Anyone outside is dropped at once;
+    /// an empty set collects nothing and drops everything. Until first set,
+    /// nothing is collected and nothing kept is purged.
+    pub fn set_relay_presence_scope(&self, members: std::collections::BTreeSet<PublicKey>) -> Result<()> {
+        self.send(Command::RelayPresenceScope { members })
+    }
+
+    /// Relay health (#667 `relay_presence`): per member in scope, whether its
+    /// offer is current and in how many of the last 144 buckets it was seen;
+    /// plus how much of the last 24 h is covered. `None` before a scope.
+    pub async fn relay_presence(&self) -> Result<Option<crate::relay_uptime::RelayPresence>> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::RelayPresenceRead { reply })?;
+        Ok(rx.await?)
+    }
+
+    /// Relay health: delete the whole log, memory and file (sign-out,
+    /// purge). Nothing is collected again until a new scope.
+    pub async fn clear_relay_presence(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::RelayPresenceClear { reply })?;
+        Ok(rx.await?)
+    }
+
     /// Tests only: the members whose relay offers this node holds.
     #[doc(hidden)]
     pub async fn test_relay_offers(&self) -> Result<Vec<PeerId>> {
@@ -1701,6 +1771,13 @@ impl Sealing {
         self.by_log.get(log)
     }
 
+    /// T17: forgets how `log` is sealed (its server moves to a new secret).
+    fn remove(&mut self, log: &str) -> Option<Sealed> {
+        let sealed = self.by_log.remove(log)?;
+        self.by_wire.remove(&sealed.handle.wire());
+        Some(sealed)
+    }
+
     /// The name a log goes by on the wire (pull requests, gossip topic).
     fn wire(&self, log: &str) -> String {
         self.by_log.get(log).map_or_else(|| log.to_string(), |s| s.handle.wire())
@@ -1808,6 +1885,10 @@ struct Task {
     /// Tests only: raw bytes added to every pull answer for a log.
     #[cfg(any(test, feature = "test-util"))]
     test_raw: Vec<(String, Vec<u8>)>,
+    /// T17 (S3/S4): an old secret's control handle (`h/<hex>`) → its server
+    /// and the rotation record `R` that replaced it. Served read-only, the
+    /// frozen prefix only.
+    frozen: HashMap<String, (ServerId, RecordId)>,
     sealing: Sealing,
     access: Access,
     /// Our signed bindings, per server.
@@ -2019,6 +2100,10 @@ struct Task {
     /// relay is down, our reservations on member relays (listener → relay),
     /// relays resting after a failure, and circuit dials through them.
     relay_offers: HashMap<PeerId, (Vec<Multiaddr>, bool, Instant)>,
+    /// Relay health (#663): per server and member, which 10-minute buckets
+    /// of the last 24 h carried that member's relay offer. Collected only
+    /// for servers the core switched on; bits only, this device only.
+    relay_uptime: crate::relay_uptime::RelayUptime,
     known_members: HashMap<PeerId, Instant>,
     relay_lost_at: Option<Instant>,
     member_listeners: HashMap<ListenerId, PeerId>,
@@ -2076,6 +2161,8 @@ struct Readable {
     log: String,
     check: Option<ReadCheck>,
     reader: Option<(ServerId, PublicKey)>,
+    /// T17 (S3): answered with this record's causal past plus itself only.
+    frozen: Option<RecordId>,
 }
 
 /// What happened to one incoming record.
@@ -2121,6 +2208,7 @@ impl Task {
                     Some(Command::Shutdown { reply }) => {
                         // R1b: the router mapping goes first (PM4, TL B4).
                         self.portmap_shutdown().await;
+                        self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
                         drop(self.swarm);
                         drop(self.store);
                         let _ = reply.send(());
@@ -2179,6 +2267,7 @@ impl Task {
                     let now = Instant::now();
                     self.empty_from.retain(|_, until| now < *until);
                     self.probed.retain(|_, at| now < *at + UNBOUND_REPROBE);
+                    self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
                     self.log_gossip_mesh();
                     self.pull_all("round");
                 }
@@ -2210,9 +2299,16 @@ impl Task {
                 }
             }
             Command::OpenServer { server, secret } => {
-                self.secrets.entry(server).or_insert(*secret);
+                match self.secrets.get(&server) {
+                    None => {
+                        self.secrets.insert(server, *secret);
+                    }
+                    Some(have) if *have == *secret => {}
+                    Some(_) => self.move_server(server, *secret),
+                }
                 self.open_sealed(server, Scope::Control);
             }
+            Command::PreviousSecrets { server, frozen } => self.set_frozen(server, frozen),
             Command::OpenChannel { server, channel, reply } => {
                 let result = if self.secrets.contains_key(&server) {
                     self.open_sealed(server, Scope::Channel(channel));
@@ -2311,6 +2407,17 @@ impl Task {
             Command::TestRelayOffers { reply } => {
                 let _ = reply.send(self.relay_offers.keys().copied().collect());
             }
+            Command::RelayPresenceScope { members } => {
+                self.relay_uptime.set_scope(members, crate::relay_uptime::bucket_of(unix_now()));
+                self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
+            }
+            Command::RelayPresenceRead { reply } => {
+                let _ = reply.send(self.relay_uptime.presence(crate::relay_uptime::bucket_of(unix_now())));
+            }
+            Command::RelayPresenceClear { reply } => {
+                self.relay_uptime.clear();
+                let _ = reply.send(());
+            }
             Command::TypingSend { to, bytes, reply } => {
                 let _ = reply.send(self.typing_send(to, bytes));
             }
@@ -2386,6 +2493,58 @@ impl Task {
             let _ = self.swarm.behaviour_mut().gossipsub.publish(topic, data);
         }
         self.test_raw.push((log, bytes));
+    }
+
+    /// T17 (S5): `server` moves to `secret`. Each of its open logs keeps its
+    /// local name and records, and goes by the new handle and gossip key
+    /// from now on: the old topic is left (S4: nothing is published there
+    /// again), the new one joined. Bindings verified or signed for the old
+    /// control handle no longer hold, so they go with every T23 note about
+    /// the server; peers bind again on their next pull or answer, which the
+    /// control log asks for at once.
+    fn move_server(&mut self, server: ServerId, secret: ServerSecret) {
+        self.secrets.insert(server, secret);
+        self.bound.retain(|(_, s), _| *s != server);
+        self.own_bindings.remove(&server);
+        self.probed.retain(|(_, s), _| *s != server);
+        let mut logs: Vec<(String, Scope)> =
+            self.sealing.by_log.iter().filter(|(_, s)| s.server == server).map(|(log, s)| (log.clone(), s.scope)).collect();
+        logs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (log, scope) in logs {
+            if let Some(old) = self.sealing.remove(&log) {
+                let _ = self.swarm.behaviour_mut().gossipsub.unsubscribe(&topic(&old.handle.wire()));
+            }
+            self.empty_from.retain(|(_, l), _| *l != log);
+            let secret = &self.secrets[&server];
+            let sealed = Sealed { server, scope, handle: secret.handle(scope), key: secret.gossip_key(scope) };
+            let wire = sealed.handle.wire();
+            self.sealing.insert(log.clone(), sealed);
+            if let Err(err) = self.swarm.behaviour_mut().gossipsub.subscribe(&topic(&wire)) {
+                warn!(%err, "subscribe failed");
+            }
+            // Only the control log goes to an unbound peer; the channels
+            // follow once a peer binds again (`pull_bound_channels`).
+            for peer in self.connected.clone() {
+                if self.shares(peer, &log) {
+                    self.pull(peer, &log, "moved");
+                }
+            }
+        }
+        // An old handle that is now the current one again isn't frozen.
+        let control = self.secrets[&server].handle(Scope::Control).wire();
+        self.frozen.remove(&control);
+    }
+
+    /// T17 (S3/S4): the old control handles of `server` served read-only
+    /// (the frozen prefix), replacing the ones set before.
+    fn set_frozen(&mut self, server: ServerId, frozen: Vec<(Handle, RecordId)>) {
+        self.frozen.retain(|_, (s, _)| *s != server);
+        let Some(current) = self.secrets.get(&server).map(|s| s.handle(Scope::Control)) else { return };
+        for (handle, root) in frozen.into_iter().take(MAX_PREVIOUS_SECRETS) {
+            if handle != current {
+                self.frozen.insert(handle.wire(), (server, root));
+            }
+        }
     }
 
     fn open_sealed(&mut self, server: ServerId, scope: Scope) {
@@ -4304,7 +4463,7 @@ impl Task {
             }
             return;
         }
-        let Some(Readable { log, check: gate, reader }) = self.who_may_read(peer, request.log, request.binding) else {
+        let Some(Readable { log, check: gate, reader, frozen }) = self.who_may_read(peer, request.log, request.binding) else {
             let _ = self.swarm.behaviour_mut().sync.send_response(channel, empty_response());
             return;
         };
@@ -4370,7 +4529,7 @@ impl Task {
             };
             let (mut response, ids) = match gate {
                 Some(gate) if !gate.allows(&store) => (empty_response(), Vec::new()),
-                _ => answer_with_ids(&store, &log, &request.have, max_bytes),
+                _ => answer_with_ids(&store, &log, frozen.as_ref(), &request.have, max_bytes),
             };
             #[cfg(any(test, feature = "test-util"))]
             response.records.extend(raw.into_iter().map(|b| WireEntry::Full(ByteBuf::from(b))));
@@ -4387,8 +4546,11 @@ impl Task {
     /// a log opened by name.
     fn who_may_read(&mut self, peer: PeerId, wire: String, binding: Option<Binding>) -> Option<Readable> {
         let Some(log) = self.sealing.log_of_wire(&wire).map(str::to_string) else {
+            if let Some(&(server, root)) = self.frozen.get(&wire) {
+                return self.frozen_readable(peer, &wire, server, root, binding);
+            }
             let plain = self.logs.contains(&wire) && self.sealing.get(&wire).is_none();
-            return plain.then_some(Readable { log: wire, check: None, reader: None });
+            return plain.then_some(Readable { log: wire, check: None, reader: None, frozen: None });
         };
         let (server, scope) = self.sealing.get(&log).map(|s| (s.server, s.scope))?;
         let Some(identity) = self.bound_identity(peer, server, binding) else {
@@ -4399,7 +4561,31 @@ impl Task {
             Scope::Control => None,
             Scope::Channel(_) => Some(ReadCheck { gate: self.access.read_gate.clone()?, identity, server }),
         };
-        Some(Readable { log, check, reader: Some((server, identity)) })
+        Some(Readable { log, check, reader: Some((server, identity)), frozen: None })
+    }
+
+    /// T17 (S3/S4): a pull naming an old secret's control handle. It needs a
+    /// binding for that old handle (whoever held the old secret, a kicked
+    /// member too: what it gets is `root`'s causal past plus `root`, which it
+    /// could already ask for before the rotation). The binding is checked
+    /// but not kept (`bound` is for the current handle), and no reader is
+    /// set: the answer carries no binding of ours (it would name the new
+    /// control handle), no acks, no addresses and no relay offer.
+    fn frozen_readable(
+        &mut self,
+        peer: PeerId,
+        wire: &str,
+        server: ServerId,
+        root: RecordId,
+        binding: Option<Binding>,
+    ) -> Option<Readable> {
+        let handle = Handle::parse(wire)?;
+        if binding?.verify(&peer, &handle, unix_now()).is_none() {
+            debug!(%peer, "frozen pull without a valid binding");
+            return None;
+        }
+        let log = log_name(server, Scope::Control);
+        self.logs.contains(&log).then_some(Readable { log, check: None, reader: None, frozen: Some(root) })
     }
 
     /// Sends a finished answer, charges its size to the byte budgets, and
@@ -4595,6 +4781,12 @@ impl Task {
                     self.pull_bound_channels(key.0, server);
                 }
                 // Slice 2: a member we know, and its member relay offer (if any).
+                // Relay health (#663): an offer in a verified member's answer,
+                // received anyway (RR3), marks that member's bucket. Offers
+                // are R1-gated, so a member behind CGNAT never counts.
+                if response.relay.is_some() {
+                    self.relay_uptime.offered(identity, crate::relay_uptime::bucket_of(unix_now()));
+                }
                 self.on_member_answer(key.0, response.relay.clone());
                 // A member's direct addresses (F2): try a direct connection.
                 let addrs: Vec<Multiaddr> =
@@ -6764,17 +6956,28 @@ fn for_members_only(response: &mut SyncResponse, ours: Option<(ReadCheck, Bindin
 /// requester may read it.
 #[cfg(test)]
 fn answer(store: &Store, log: &str, have: &[ByteBuf], max_bytes: usize) -> SyncResponse {
-    answer_with_ids(store, log, have, max_bytes).0
+    answer_with_ids(store, log, None, have, max_bytes).0
 }
 
-/// [`answer`], plus the ids of the records in the page.
-fn answer_with_ids(store: &Store, log: &str, have: &[ByteBuf], max_bytes: usize) -> (SyncResponse, Vec<RecordId>) {
+/// [`answer`], plus the ids of the records in the page. With `frozen`
+/// (T17, S3), only that record's causal past plus itself is answered.
+fn answer_with_ids(
+    store: &Store,
+    log: &str,
+    frozen: Option<&RecordId>,
+    have: &[ByteBuf],
+    max_bytes: usize,
+) -> (SyncResponse, Vec<RecordId>) {
     let have: Vec<RecordId> = have
         .iter()
         .take(MAX_HAVE)
         .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok().map(RecordId::from_bytes))
         .collect();
-    match store.missing_since(log, &have, PAGE, max_bytes) {
+    let page = match frozen {
+        Some(root) => store.missing_in_past(log, root, &have, PAGE, max_bytes),
+        None => store.missing_since(log, &have, PAGE, max_bytes),
+    };
+    match page {
         Ok((page, more)) => {
             let ids = page.iter().map(|s| s.id).collect();
             let records = page
@@ -7780,6 +7983,74 @@ mod tests {
         // Never stored.
         assert_eq!(receiver.state(&control).await.unwrap().count, 1);
         for node in [receiver, sender, unbound] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// T17 (SL S3/S4/S5). A member that moves to the new secret keeps
+    /// syncing (S5: the logs move, peers bind again). A peer still on the old
+    /// secret (an offline member, or the kicked one) gets exactly the
+    /// rotation record's causal past plus the record from the old handle:
+    /// control log only, nothing concurrent, nothing later, by pull or push
+    /// (S3, S4). Once the old secret's keep is over, its handle names nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotated_secret_serves_only_its_frozen_prefix() {
+        use crate::testutil::{genesis, message, post, test_key};
+        let old = ServerSecret::from_bytes([30; 32]);
+        let new = ServerSecret::from_bytes([31; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let owner = test_node("t17-owner", None, None, access(0)).await;
+        let port = port_of(&owner).await;
+        owner.open_server(server(), old.clone()).unwrap();
+        owner.open_channel(server(), channel()).await.unwrap();
+        let g = genesis();
+        let p1 = post(1, &[g.id()]);
+        for record in [g.clone(), p1.clone(), message(0, &[], 0)] {
+            owner.append(record).await.unwrap();
+        }
+        let peer = |name: &'static str, n: u8, secret: ServerSecret| async move {
+            let node = test_node(name, None, Some(port), access(n)).await;
+            node.open_server(server(), secret).unwrap();
+            node.open_channel(server(), channel()).await.unwrap();
+            node
+        };
+        let member = peer("t17-member", 1, old.clone()).await;
+        eventually(&member, (2, 1), 30).await;
+
+        // The rotation's last record R, and a record concurrent with it.
+        let rotation = post(2, &[p1.id()]);
+        let concurrent = post(3, &[p1.id()]);
+        owner.append(rotation.clone()).await.unwrap();
+        owner.append(concurrent.clone()).await.unwrap();
+        eventually(&member, (4, 1), 30).await;
+
+        // Both move; the owner keeps the old secret's frozen prefix.
+        owner.open_server(server(), new.clone()).unwrap();
+        member.open_server(server(), new.clone()).unwrap();
+        owner.set_previous_secrets(server(), vec![(old.clone(), rotation.id())]).unwrap();
+        let after = post(4, &[rotation.id(), concurrent.id()]);
+        owner.append(after.clone()).await.unwrap();
+        owner.append(message(1, &[], 0)).await.unwrap();
+        eventually(&member, (5, 2), 30).await;
+
+        // A peer still on the old secret: R's causal past plus R, nothing else.
+        let straggler = peer("t17-straggler", 2, old.clone()).await;
+        eventually(&straggler, (3, 0), 30).await;
+        let control = log_name(server(), Scope::Control);
+        assert_eq!(straggler.heads(&control).await.unwrap(), [rotation.id()]);
+        // S4: nothing new reaches it under the old secret.
+        owner.append(post(5, &[after.id()])).await.unwrap();
+        tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
+        assert_eq!(counts(&straggler).await, (3, 0));
+        eventually(&member, (6, 2), 30).await;
+
+        // The keep is over: the old handle names nothing any more.
+        owner.set_previous_secrets(server(), Vec::new()).unwrap();
+        let late = peer("t17-late", 3, old.clone()).await;
+        tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
+        assert_eq!(counts(&late).await, (0, 0));
+        for node in [owner, member, straggler, late] {
             node.shutdown().await.unwrap();
         }
     }

@@ -5,6 +5,7 @@ import { directionOf, LOCALES, messagesFor, pickLocale } from '../i18n';
 import { cleanOrder } from './serverOrder';
 import { cleanNotifyPrefs, type NotifyPrefs } from './notify';
 import { cleanVoicePrefs, type VoicePrefs } from './voicePrefs';
+import { setUiLanguage } from '../core/ipc';
 
 export type Theme = 'system' | 'light' | 'dark';
 
@@ -108,6 +109,8 @@ export function SettingsProvider({ children, initial }: { children: ReactNode; i
   useEffect(() => {
     const root = document.documentElement;
     root.lang = settings.locale;
+    // Main's own dialogs (the link prompt) follow the app's language.
+    void setUiLanguage(settings.locale);
     document.title = messagesFor(settings.locale)['app.name'];
     root.dir = directionOf(settings.locale);
     root.dataset.theme = settings.theme;

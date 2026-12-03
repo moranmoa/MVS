@@ -95,6 +95,8 @@ contextBridge.exposeInMainWorld('mvs', {
    * number 0..9999; 0 clears it. Resolves true if accepted.
    */
   setUnreadCount: (count) => ipcRenderer.invoke('badge:set', count),
+  // The app's language for main's own dialogs (the link prompt).
+  setUiLanguage: (lang) => ipcRenderer.invoke('ui:language', String(lang)),
   /**
    * G-78: the app lock. `state()` -> { enabled, locked, pending, path:
    * 'A'|'B'|null, inCall, retryAfter? } (also the `lock.state` event).

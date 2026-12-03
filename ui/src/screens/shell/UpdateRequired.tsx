@@ -96,6 +96,8 @@ export function UpdateRequiredBanner() {
             ? 'notAvailable'
             : 'downloading';
   const canRetry = line === 'offline' || line === 'checkClock' || line === 'failed';
+  // §2: the states where waiting may not help (a clock fix does, so not check-clock).
+  const manual = line === 'offline' || line === 'notAvailable' || line === 'failed';
 
   return (
     <section className="banner update-required" aria-labelledby="update-required-title">
@@ -148,6 +150,15 @@ export function UpdateRequiredBanner() {
             </summary>
             <bdi dir="ltr">{`${running} → ${gate.version}`}</bdi>
           </details>
+        )}
+        {manual && (
+          <p className="update-required-manual">
+            {/* The public releases page, a fixed literal (security.test: no built hrefs). On desktop a
+                new window goes through main's open-in-browser prompt (setWindowOpenHandler → openExternal). */}
+            <a href="https://github.com/moranmoa/MVS/releases" target="_blank" rel="noopener noreferrer">
+              <FormattedMessage id="update.required.manual" />
+            </a>
+          </p>
         )}
         <span id={UPDATE_REASON_ID} hidden>
           {intl.formatMessage({ id: 'update.required.disabled' })}

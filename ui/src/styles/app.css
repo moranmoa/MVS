@@ -4220,3 +4220,13 @@ input.switch:disabled {
 .update-required-notes .update-notes {
   margin-block: 0.25rem 0.5rem;
 }
+
+/* update-required.md §1: "Download manually", a plain link on the warning bar. */
+.update-required-manual {
+  margin-block-start: 0.25rem !important;
+}
+
+.update-required-manual a {
+  color: inherit;
+  text-decoration: underline;
+}

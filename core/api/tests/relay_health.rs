@@ -1,0 +1,161 @@
+//! Relay health (#663): `relayHealth(serverId)` and `relayHealth.changed`,
+//! for the owner and admins only, from sync's relay presence, on the fixed
+//! 10-minute tick (SL).
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use api::relay_health::{RelayColour, TICK_MS};
+use api::*;
+use common::{Peer, World};
+use records::{PublicKey, RecordId, Scope, ServerId, SigningKey};
+
+fn sign_up(peer: &Peer, name: &str) -> String {
+    let input = NewIdentityInput { locale: Locale::He, country: "IL".into(), birth_date: "1990-05-01".into() };
+    let created = peer.core.create_identity(input).unwrap();
+    let positions = peer.core.get_recovery_challenge().unwrap().positions;
+    let answers = positions.iter().map(|p| (*p, created.words[p - 1].clone())).collect();
+    assert!(peer.core.check_recovery_words(answers).unwrap().ok);
+    let profile = ProfileInput { display_name: name.into(), bio: None, avatar_data_url: None, avatar_small: None, color: None };
+    peer.core.update_profile(profile).unwrap().id
+}
+
+/// `n` members joined straight through the network (relays, here).
+fn relays(world: &World, server: &ServerSummary, n: u8) -> Vec<PublicKey> {
+    let id = ServerId::from_bytes(hex::decode(&server.id).unwrap().try_into().unwrap());
+    let invite = {
+        let link = server.invite_link.trim_start_matches("mvs://join/");
+        RecordId::from_bytes(hex::decode(link.split('/').nth(1).unwrap()).unwrap().try_into().unwrap())
+    };
+    (0..n)
+        .map(|i| {
+            let key = SigningKey::from_bytes(&[100 + i; 32]);
+            let mut deps: BTreeSet<RecordId> =
+                world.network.fetch(id).iter().filter(|r| r.scope() == Scope::Control).map(|r| r.id()).collect();
+            deps.insert(invite);
+            let join =
+                authority::sign_control(&key, id, 1, deps.into_iter().collect(), 1, &authority::Action::Join { invite })
+                    .unwrap();
+            world.network.publish(&join);
+            PublicKey::from_bytes(key.verifying_key().to_bytes())
+        })
+        .collect()
+}
+
+fn presence(members: &[PublicKey], buckets: u16, covered_ms: u64) -> RelayPresence {
+    RelayPresence {
+        relays: members.iter().map(|m| RelayStat { member: *m, current: true, buckets_present: buckets }).collect(),
+        covered_ms,
+    }
+}
+
+const DAY: u64 = 24 * 3600 * 1000;
+
+fn changes(peer: &Peer, server: &ServerSummary) -> Vec<Option<RelayHealth>> {
+    peer.events
+        .take()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::RelayHealthChanged { server_id, health } if server_id == server.id => Some(health),
+            _ => None,
+        })
+        .collect()
+}
+
+fn advance(world: &World, ms: u64) {
+    *world.clock.0.lock().unwrap() += ms;
+}
+
+use api::relay_health::RelayHealth;
+
+#[test]
+fn staff_see_the_last_tick_and_members_see_nothing() {
+    let world = World::new();
+    let (owner, member) = (world.peer(), world.peer());
+    sign_up(&owner, "Owner");
+    let member_id = sign_up(&member, "Member");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    member.core.join_server(&server.invite_link).unwrap();
+    let six = relays(&world, &server, 6);
+    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    owner.core.sync_now().unwrap();
+    member.core.sync_now().unwrap();
+
+    // The owner: good, 6+, from the first tick; and the event.
+    let health = owner.core.relay_health(&server.id).unwrap().unwrap();
+    assert_eq!((health.colour, health.measuring), (RelayColour::Good, false));
+    assert_eq!(serde_json::to_value(health).unwrap()["countBucket"], "6+");
+    assert_eq!(changes(&owner, &server), [Some(health)]);
+    // A member: null, and no event with data.
+    assert_eq!(member.core.relay_health(&server.id).unwrap(), None);
+    assert!(changes(&member, &server).is_empty());
+
+    // Relays drop to 2 within the tick: nothing moves until the next one.
+    world.network.set_relay_presence(Some(presence(&six[..2], 144, DAY)));
+    owner.core.sync_now().unwrap();
+    assert_eq!(owner.core.relay_health(&server.id).unwrap(), Some(health), "the last tick's value");
+    assert!(changes(&owner, &server).is_empty(), "no event between ticks");
+    advance(&world, TICK_MS);
+    owner.core.sync_now().unwrap();
+    let low = owner.core.relay_health(&server.id).unwrap().unwrap();
+    assert_eq!(low.colour, RelayColour::Low, "low on the next tick");
+    assert_eq!(changes(&owner, &server), [Some(low)]);
+
+    // The member becomes an admin: on its next round it sees its snapshot
+    // (a new tick is due for it here, so that is taken now).
+    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    owner.core.grant_role(&server.id, &member_id, Role::Admin).unwrap();
+    member.core.sync_now().unwrap();
+    let theirs = member.core.relay_health(&server.id).unwrap().unwrap();
+    assert_eq!(changes(&member, &server), [Some(theirs)]);
+    assert_eq!(theirs.colour, RelayColour::Good);
+}
+
+#[test]
+fn measuring_blocks_good_and_no_data_removes_the_chip() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let six = relays(&world, &server, 6);
+    world.network.set_relay_presence(Some(presence(&six, 144, DAY - 1)));
+    owner.core.sync_now().unwrap();
+    let health = owner.core.relay_health(&server.id).unwrap().unwrap();
+    assert_eq!((health.colour, health.measuring), (RelayColour::Fair, true), "never good while measuring");
+    owner.events.take();
+
+    // R1 off (no relay data): the chip goes on the next tick.
+    world.network.set_relay_presence(None);
+    advance(&world, TICK_MS);
+    owner.core.sync_now().unwrap();
+    assert_eq!(owner.core.relay_health(&server.id).unwrap(), None);
+    assert_eq!(changes(&owner, &server), [None]);
+    // And no more events while there's nothing.
+    advance(&world, TICK_MS);
+    owner.core.sync_now().unwrap();
+    assert!(changes(&owner, &server).is_empty());
+}
+
+/// TL on #667: a kicked member's offer doesn't count, though sync still
+/// holds it.
+#[test]
+fn a_kicked_relay_does_not_count() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let six = relays(&world, &server, 6);
+    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    owner.core.sync_now().unwrap();
+    assert_eq!(owner.core.relay_health(&server.id).unwrap().unwrap().colour, RelayColour::Good);
+    // SL on #667: sync may keep data on exactly the staff servers' members.
+    assert_eq!(world.network.relay_scope(), six.iter().copied().collect::<BTreeSet<_>>());
+    owner.core.kick_member(&server.id, &hex::encode(six[0].as_bytes())).unwrap();
+    advance(&world, TICK_MS);
+    owner.core.sync_now().unwrap();
+    let health = owner.core.relay_health(&server.id).unwrap().unwrap();
+    assert_eq!(serde_json::to_value(health).unwrap()["countBucket"], 5);
+    assert_eq!(health.colour, RelayColour::Fair);
+    assert!(!world.network.relay_scope().contains(&six[0]), "the kicked member leaves the scope");
+}

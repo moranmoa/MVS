@@ -589,6 +589,12 @@ pub enum Event {
     IdentityChanged(Identity),
     #[serde(rename = "server.added")]
     ServerAdded(ServerSummary),
+    /// Relay health (#663): fired on the fixed 10-minute tick to the owner
+    /// and admins, and on a visibility change (a role change, or relay data
+    /// gone): `health: null` removes the chip. Never to anyone below admin
+    /// but that `null` when they lose the role.
+    #[serde(rename = "relayHealth.changed", rename_all = "camelCase")]
+    RelayHealthChanged { server_id: Id, health: Option<crate::relay_health::RelayHealth> },
     #[serde(rename = "server.updated")]
     ServerUpdated(ServerSummary),
     /// I'm no longer in the server. `reason` (additive): `left` or

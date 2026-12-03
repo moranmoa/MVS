@@ -46,6 +46,7 @@ import type {
   ReportSummary,
   ReportTarget,
   ReportTargetInput,
+  RelayHealth,
 } from './types';
 import { REPORT_REASONS } from './types';
 import {
@@ -1359,6 +1360,14 @@ export class MockCore implements CoreApi {
     if (s.summary.ownerId !== this.identity?.id) throw err({ code: 'not-allowed' });
     if (ageRestriction !== '18+') return { count: 0 };
     return { count: s.members.filter((m) => m.id !== this.identity?.id).filter((_, i) => i % 3 === 0).length };
+  }
+
+  /** Relay health (#663): a demo snapshot for the owner (4 relays, fair); null below admin. */
+  async relayHealth(serverId: Id): Promise<RelayHealth | null> {
+    const s = this.servers.get(serverId);
+    if (!s) throw err({ code: 'not-found' });
+    if (s.summary.ownerId !== this.identity?.id) return null;
+    return { countBucket: 4, colour: 'fair', measuring: false };
   }
 
   async leaveServer(serverId: Id): Promise<void> {

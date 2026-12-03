@@ -39,6 +39,7 @@ pub mod syncnet;
 pub mod types;
 pub mod update;
 pub mod report;
+pub mod relay_health;
 pub mod typing;
 mod voice;
 mod voice_media;
@@ -48,7 +49,8 @@ pub use dispatch::NOT_YET;
 pub use gate::MemberGate;
 pub use ports::{
     CipherError, CipherOutcome, Clock, CollectingSink, EventSink, FixedClock, GroupCipher,
-    LoopbackNetwork, Network, Opened, OpenedSecret, PendingGroupKeys, PreviousSecret, Ports, Reach, SharedSecrets,
+    LoopbackNetwork, Network, Opened, OpenedSecret, PendingGroupKeys, PreviousSecret, Ports, Reach, RelayPresence,
+    RelayStat, SharedSecrets,
     SystemClock,
 };
 pub use rekey::{JOIN_REKEY_BURST, JOIN_REKEY_REFILL_MS};

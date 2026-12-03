@@ -435,6 +435,11 @@ struct Inner {
     /// kind this version doesn't know (`ServerSummary.updateNeeded`). In
     /// memory only, so a restart (after an update) clears it.
     update_needed: BTreeSet<ServerId>,
+    /// Relay health (#663): the last tick's snapshot per server, the tick it
+    /// was taken on, and whether I could see it then (staff). In memory.
+    relay_health: HashMap<ServerId, crate::relay_health::RelayHealth>,
+    relay_tick: Option<u64>,
+    relay_staff: HashMap<ServerId, bool>,
     /// T17: whether this core writes secret rotations. Off until the release
     /// that requires updating (Tech Lead on #592): an older core refuses kind 25
     /// and stalls on the rest of the control log.
@@ -755,6 +760,9 @@ impl Core {
             reseal_sent: std::collections::VecDeque::new(),
             adult_keys_warned: HashSet::new(),
             update_needed: BTreeSet::new(),
+            relay_health: HashMap::new(),
+            relay_tick: None,
+            relay_staff: HashMap::new(),
             write_secret_rotation: WRITE_SECRET_ROTATION,
         };
         // GAP-6r: the stored relay-only setting, applied before anything
@@ -1848,6 +1856,22 @@ impl Core {
             events.push(Event::ServerUpdated(summary.clone()));
             Ok(summary)
         })
+    }
+
+    /// `relayHealth(serverId)` (#663): the last tick's snapshot for the
+    /// owner and admins, never a fresh computation (SL: reopening a server
+    /// mustn't bypass the fixed tick). `null` for anyone below admin (the
+    /// default of SL condition 1), and when no relay data exists (no R1, an
+    /// older sync) or no tick has run yet.
+    pub fn relay_health(&self, server_id: &str) -> CoreResult<Option<crate::relay_health::RelayHealth>> {
+        let server = parse_server(server_id)?;
+        let mut inner = self.lock();
+        inner.load_mine(server)?;
+        let me = inner.me.as_ref().ok_or(ErrorCode::NotFound)?.key();
+        if inner.view(server)?.state.role(me) < authority::Role::Admin {
+            return Ok(None);
+        }
+        Ok(inner.relay_health.get(&server).copied())
     }
 
     /// G-52 `countAgeAffected(serverId, ageRestriction)`: how many members
@@ -3162,6 +3186,11 @@ impl Core {
             // my outbox rows there, with or without a network. Never fails
             // the round; the next one retries.
             let _ = inner.prune_reports(ports.clock.now_ms());
+            // Relay health (#663): the fixed 10-minute tick. Never aborts
+            // the round.
+            if let Err(e) = inner.relay_health_round(ports, events) {
+                eprintln!("mvs-core: relay health wasn't updated: {:?}", e.code);
+            }
             // Messages held for their key: sent now if it came.
             inner.send_key_pending(ports, events)?;
             // LM-2: my recent messages a new member's Join didn't reach,
@@ -4340,6 +4369,68 @@ impl Inner {
                     });
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Relay health (#663, SL): on each new 10-minute tick (wall clock), one
+    /// read of sync's relay presence, one snapshot per server, and
+    /// `relayHealth.changed` to staff. Between ticks, only a visibility
+    /// change sends anything: the last snapshot (or `null`), never fresher
+    /// data. The first round after start takes the first snapshot.
+    fn relay_health_round(&mut self, ports: &Ports, events: &mut Events) -> CoreResult<()> {
+        let Some(me) = self.me.as_ref().map(Me::key) else { return Ok(()) };
+        let tick = crate::relay_health::tick_of(ports.clock.now_ms());
+        let due = self.relay_tick != Some(tick);
+        let presence = if due { ports.network.relay_presence() } else { None };
+        // SL on #667: sync keeps presence data only on the members of the
+        // servers where I'm staff; empty means nothing at all.
+        let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
+        for server in self.db.servers()? {
+            if self.db.closed_at(server)?.is_some() {
+                // A closed server shows no chip.
+                self.relay_health.remove(&server);
+                self.relay_staff.remove(&server);
+                continue;
+            }
+            self.load(server)?;
+            let view = self.view(server)?;
+            let staff = view.state.role(me) >= authority::Role::Admin;
+            if staff {
+                scope.extend(view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)));
+            }
+            let before = self.relay_health.get(&server).copied();
+            // A snapshot is taken for every server, also where I'm not staff:
+            // if I become staff between ticks I see that last tick's value
+            // at once, never a fresh computation (SL), and none leaves the
+            // core while I'm not.
+            if due {
+                match &presence {
+                    Some(p) => {
+                        // Current members only, kicked ones out (as may_type and relay_role).
+                        let members: BTreeSet<PublicKey> =
+                            view.state.members.iter().filter(|m| !view.is_kicked(m)).copied().collect();
+                        self.relay_health.insert(server, crate::relay_health::compute(p, &members, me));
+                    }
+                    None => {
+                        self.relay_health.remove(&server);
+                    }
+                }
+            }
+            let now = self.relay_health.get(&server).copied();
+            let was_staff = self.relay_staff.insert(server, staff);
+            let server_id = model::hex_id(server.as_bytes());
+            let seen = was_staff == Some(true);
+            if staff && (due && (now.is_some() || before.is_some()) || !seen && now.is_some()) {
+                events.push(Event::RelayHealthChanged { server_id, health: now });
+            } else if !staff && seen {
+                // Lost the role: the chip goes at once.
+                events.push(Event::RelayHealthChanged { server_id, health: None });
+            }
+        }
+        if due {
+            self.relay_tick = Some(tick);
+            ports.network.set_relay_presence_scope(&scope);
         }
         Ok(())
     }

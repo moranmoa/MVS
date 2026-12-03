@@ -51,6 +51,17 @@ export interface ProfileInput {
 
 export type AgeRestriction = 'none' | '16+' | '18+';
 
+/**
+ * Relay health (#663): the bucketed count of member relays (`null` only in the
+ * members' "state only" view), the state, and whether this computer is still
+ * measuring (never `good` while measuring).
+ */
+export interface RelayHealth {
+  countBucket: 0 | 1 | 2 | 3 | 4 | 5 | '6+' | null;
+  colour: 'good' | 'fair' | 'low';
+  measuring: boolean;
+}
+
 export interface ServerSummary {
   id: Id;
   name: string;

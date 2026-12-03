@@ -46,6 +46,7 @@ import type {
   DeviceAdded,
   MemberRelay,
   MemberRelaySetting,
+  RelayHealth,
 } from './types';
 
 export interface CoreCommands {
@@ -137,6 +138,12 @@ export interface CoreCommands {
    * admins only (not-allowed otherwise). Asked when the raise dialog opens.
    */
   countAgeAffected(serverId: Id, ageRestriction: AgeRestriction): Promise<{ count: number }>;
+  /**
+   * Relay health (#663): the last 10-minute tick's snapshot for owners and
+   * admins; `null` for anyone below admin, with no relay data (no R1, an older
+   * core) or before the first tick. Changes arrive as `relayHealth.changed`.
+   */
+  relayHealth(serverId: Id): Promise<RelayHealth | null>;
   /**
    * G-51: set (a PNG/WebP data URL, at most 128 px and 8 KiB) or clear (null) the
    * icon. Errors: bad-request, not-allowed (owner or admin only), not-found,
@@ -309,6 +316,8 @@ export interface CoreEvents {
   'identity.changed': Identity;
   'server.added': ServerSummary;
   'server.updated': ServerSummary;
+  /** Relay health (#663): on the 10-minute tick or a visibility change; `null` removes the chip. */
+  'relayHealth.changed': { serverId: Id; health: RelayHealth | null };
   /** `reason` is absent for a kick. */
   'server.removed': { serverId: Id; reason?: 'left' | 'closed' | 'age' };
   /** The owner closed it: it stays listed, read-only (`ServerSummary.closed`). */

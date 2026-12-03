@@ -44,7 +44,11 @@ else child.stderr.on('data', () => {});
 const waiting = new Map();
 let next = 1;
 // #288: a held send ends with a message.updated that replaces its pending-… ID (or fails it).
+// That update can come in the same stdout chunk as the sendMessage reply, so
+// readline hands it over before sendTimed has registered the ID: every
+// outcome is kept in `settled` too (with its arrival time) for sendTimed to find.
 const held = new Map();
+const settled = new Map();
 createInterface({ input: child.stdout }).on('line', (line) => {
   let m;
   try {
@@ -55,9 +59,15 @@ createInterface({ input: child.stdout }).on('line', (line) => {
   if (m.event === 'message.updated') {
     const p = m.payload ?? {};
     const id = p.replaces ?? (p.sendState === 'failed' ? p.id : null);
-    if (id && held.has(id)) {
-      held.get(id)(p.replaces ? 'sent' : 'failed');
-      held.delete(id);
+    if (id) {
+      const done = { outcome: p.replaces ? 'sent' : 'failed', at: Date.now() };
+      if (held.has(id)) {
+        held.get(id)(done);
+        held.delete(id);
+      } else {
+        settled.set(id, done);
+        if (settled.size > 100) settled.delete(settled.keys().next().value);
+      }
     }
     return;
   }
@@ -91,14 +101,18 @@ async function sendTimed(channelId, body) {
   const start = Date.now();
   const m = await call('sendMessage', { channelId, body });
   if (!String(m?.id ?? '').startsWith('pending-')) return { keyWait: null, at: Date.now() };
-  const outcome = await new Promise((resolve) => {
-    held.set(m.id, resolve);
-    setTimeout(() => {
-      if (held.delete(m.id)) resolve('timeout');
-    }, 150_000);
-  });
-  if (outcome !== 'sent') throw new Error(`held send ${outcome} after ${Date.now() - start} ms`);
-  return { keyWait: Date.now() - start, at: Date.now() };
+  const early = settled.get(m.id);
+  settled.delete(m.id);
+  const { outcome, at } =
+    early ??
+    (await new Promise((resolve) => {
+      held.set(m.id, resolve);
+      setTimeout(() => {
+        if (held.delete(m.id)) resolve({ outcome: 'timeout', at: Date.now() });
+      }, 150_000);
+    }));
+  if (outcome !== 'sent') throw new Error(`held send ${outcome} after ${at - start} ms`);
+  return { keyWait: at - start, at };
 }
 const general = async (serverId) => (await call('listChannels', { serverId }))[0].id;
 const bodies = async (channelId) => {

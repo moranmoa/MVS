@@ -8,6 +8,7 @@ import { messageLink, parseMessageLink } from '../app/messageLink';
 import type { Settings } from '../app/settings';
 import { MockCore } from '../core/mock';
 import { guardCore } from '../core/sanitize';
+import { appReady } from './appReady';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {} }),
@@ -74,11 +75,8 @@ describe('the link format', () => {
 /** Spies go on `core` before this: the app wraps the core and keeps the methods it was given. */
 async function setup(core = new MockCore({ demo: true, speed: 0, simulateActivity: false })) {
   render(<App core={core} initialSettings={en} />);
-  await screen.findByRole('textbox', { name: /^Message / });
-  // The composer can be in the DOM before Shell's effects ran, and Shell
-  // subscribes to `link.message` in an effect: a link emitted in that gap had
-  // no listener and was dropped (the flake under load). Flush them first.
-  await act(async () => {});
+  // Shell subscribes to `link.message` in an effect (see appReady).
+  await appReady();
   const servers = await core.listServers();
   return { core, servers };
 }

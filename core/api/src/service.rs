@@ -950,6 +950,12 @@ impl Core {
             eprintln!("mvs-core: the database wasn't emptied: {:?}", e.code);
         }
         inner.me = None;
+        // Relay health (SL condition 3): sync's presence log goes with the
+        // identity, in memory too (dev-sync), and the core's snapshots.
+        self.ports.network.clear_relay_presence();
+        inner.relay_health.clear();
+        inner.relay_staff.clear();
+        inner.relay_tick = None;
         inner.logs.clear();
         inner.calls = voice::Calls::default();
         inner.key_pending.clear();
@@ -1173,6 +1179,9 @@ impl Core {
             }
             let phrase = RecoveryPhrase::parse(words).map_err(phrase_error)?;
             inner.vault.restore(&phrase).map_err(vault_error)?;
+            // Relay health (SL on #684): an identity restored here starts
+            // with no presence data of whoever used this device before.
+            ports.network.clear_relay_presence();
             inner.db.delete(KV_RECOVERY_CHALLENGE)?;
             let me = inner.new_me(phrase, profile)?;
             let identity = inner.identity_json(&me)?;
@@ -4428,30 +4437,49 @@ impl Inner {
         let Some(me) = self.me.as_ref().map(Me::key) else { return Ok(()) };
         let tick = crate::relay_health::tick_of(ports.clock.now_ms());
         let due = self.relay_tick != Some(tick);
-        let presence = if due { ports.network.relay_presence() } else { None };
         // SL on #667: sync keeps presence data only on the members of the
-        // servers where I'm staff; empty means nothing at all.
-        let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
+        // servers where I'm staff; empty means nothing at all. Set before the
+        // read, in the same tick (TL on #684): sync answers nothing until its
+        // scope is first set, so the first tick after a start isn't blank.
+        let presence = if due {
+            let mut scope: BTreeMap<ServerId, BTreeSet<PublicKey>> = BTreeMap::new();
+            for server in self.db.servers()? {
+                if self.db.closed_at(server)?.is_some() {
+                    continue;
+                }
+                self.load(server)?;
+                let view = self.view(server)?;
+                if view.state.role(me) >= authority::Role::Admin {
+                    let members = view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)).copied().collect();
+                    scope.insert(server, members);
+                }
+            }
+            ports.network.set_relay_presence_scope(&scope);
+            ports.network.relay_presence()
+        } else {
+            None
+        };
         for server in self.db.servers()? {
             if self.db.closed_at(server)?.is_some() {
-                // A closed server shows no chip.
-                self.relay_health.remove(&server);
-                self.relay_staff.remove(&server);
+                // A closed server shows no chip: one `null`, at once, if a
+                // chip may be showing (TL on #667).
+                let had = self.relay_health.remove(&server).is_some();
+                if self.relay_staff.remove(&server) == Some(true) && had {
+                    events.push(Event::RelayHealthChanged { server_id: model::hex_id(server.as_bytes()), health: None });
+                }
                 continue;
             }
             self.load(server)?;
             let view = self.view(server)?;
             let staff = view.state.role(me) >= authority::Role::Admin;
-            if staff {
-                scope.extend(view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)));
-            }
             let before = self.relay_health.get(&server).copied();
-            // A snapshot is taken for every server, also where I'm not staff:
-            // if I become staff between ticks I see that last tick's value
-            // at once, never a fresh computation (SL), and none leaves the
-            // core while I'm not.
+            // Sync keeps data only on staff servers (#686), so a server where
+            // I'm not staff has no snapshot: if I become staff, its chip
+            // comes on my next tick, never from a fresh computation (SL).
             if due {
-                match &presence {
+                // Only a server sync has data for (a staff server in this
+                // tick's scope): one I just lost staff on isn't read (SL).
+                match presence.as_ref().and_then(|p| p.get(&server)) {
                     Some(p) => {
                         // Current members only, kicked ones out (as may_type and relay_role).
                         let members: BTreeSet<PublicKey> =
@@ -4476,7 +4504,6 @@ impl Inner {
         }
         if due {
             self.relay_tick = Some(tick);
-            ports.network.set_relay_presence_scope(&scope);
         }
         Ok(())
     }

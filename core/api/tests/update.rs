@@ -885,3 +885,58 @@ fn update_hold_matches_conformance() {
         json!({ "event": "update.hold", "payload": { "reason": null, "lastVerifiedAt": null } })
     );
 }
+
+/// TL and SL (0.7.0): a birth-date correction is refused while the launch
+/// check holds (`checking`, `unverified`) or an update is required, before
+/// anything is written. A lower date saved there could post neither its
+/// claim nor its Leaves, and nothing would re-apply it later.
+#[test]
+fn a_held_or_required_core_refuses_a_birth_date_correction_before_writing() {
+    let world = World::new();
+    let host = Host::default();
+    let adults_owner = world.peer();
+    signed_up(&adults_owner, "Adults owner");
+    let adults = adults_owner.core.create_server("Adults", AgeRestriction::Eighteen).unwrap();
+    let key_of = |id: &str| records::ServerId::from_bytes(hex::decode(id).unwrap().try_into().unwrap());
+    for case in ["checking", "unverified", "required"] {
+        let dir = std::env::temp_dir().join(format!("mvs-api-birthdate-held-{case}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("install")).unwrap();
+        fs::write(dir.join("install").join(APP_EXE), b"base").unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let me = core_in(&world, &dir, &host, "1.0.0");
+        signed_up(&me, case);
+        me.core.join_server(&adults.invite_link).unwrap();
+        for peer in [&me, &adults_owner, &me] {
+            peer.core.sync_now().unwrap();
+        }
+        let in_adults = || me.core.list_servers().unwrap().iter().any(|s| s.id == adults.id);
+        assert!(in_adults(), "{case}: joined the 18+ server");
+        match case {
+            "checking" => me.core.hold_for_launch_check(),
+            "unverified" => me.core.hold_unverified(),
+            _ => {
+                host.publish(required_release("alpha", &["1.0.0"]), "alpha");
+                call(&me, "checkForUpdate").unwrap();
+                assert!(me.core.get_app_info().unwrap().update_required.is_some());
+            }
+        }
+        let me_id = me.core.get_identity().unwrap().unwrap().id;
+        let mine = || {
+            world.network.fetch(key_of(&adults.id)).iter().filter(|r| hex::encode(r.author().as_bytes()) == me_id).count()
+        };
+        let identity = || serde_json::to_value(me.core.get_identity().unwrap().unwrap()).unwrap();
+        let (records_before, identity_before) = (mine(), identity());
+
+        // A lower date (now a minor) and a raise: both refused, nothing kept.
+        for date in ["2010-05-01", "1980-01-01"] {
+            let refused = me.core.correct_birth_date(date).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::UpdateRequired, "{case}: {date}");
+        }
+        assert_eq!(identity(), identity_before, "{case}: the profile or birth date changed");
+        assert_eq!(mine(), records_before, "{case}: a claim or a Leave reached the network");
+        assert!(in_adults(), "{case}: left the server anyway");
+        drop(me);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

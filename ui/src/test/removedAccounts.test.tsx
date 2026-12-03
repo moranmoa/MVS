@@ -78,7 +78,7 @@ describe('G-53: removed accounts', () => {
     // Sent as the 64-hex account id the core listed.
     expect(spy).toHaveBeenCalledWith(server.id, expect.stringMatching(/^[0-9a-f]{64}$/));
     expect(document.activeElement).toBe(within(panel).getByRole('button', { name: /^Undo removal of / }));
-    expect(await screen.findByText('Removal undone. They can join again with an invite link.')).toBeTruthy();
+    expect(await screen.findByText('To bring them back, send them a current invite link.')).toBeTruthy();
     expect((await core.listRemovedMembers(server.id)).map((r) => r.displayName)).toEqual([a!.displayName]);
 
     // The last one: the empty line, focus on the page heading.
@@ -106,6 +106,33 @@ describe('G-53: removed accounts', () => {
       fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
     });
     expect(await within(panel).findByText('No removed accounts.')).toBeTruthy();
+  });
+
+  it('G-53r: after an undo, a local toast says to send a current invite link; never a desktop notice, and none on failure', async () => {
+    const notify = vi.fn(async () => true);
+    (window as { mvs?: unknown }).mvs = { notify };
+    try {
+      const { core, server, others } = await setup();
+      await act(async () => {
+        await core.kickMember(server.id, others[0]!.id);
+      });
+      const { panel } = await openRemoved();
+      const undo = await within(panel).findByRole('button', { name: /^Undo removal of / });
+      vi.spyOn(core, 'undoKick').mockRejectedValueOnce({ code: 'internal' });
+      await act(async () => {
+        fireEvent.click(undo);
+      });
+      await within(panel).findByRole('alert');
+      expect(screen.queryByText('To bring them back, send them a current invite link.')).toBeNull();
+      await act(async () => {
+        fireEvent.click(within(within(panel).getByRole('alert')).getByRole('button', { name: 'Try again' }));
+      });
+      const toast = await screen.findByText('To bring them back, send them a current invite link.');
+      expect(toast.closest('.toast')).toBeTruthy();
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      delete (window as { mvs?: unknown }).mvs;
+    }
   });
 
   it(`over ${REMOVED_PAGE}: the first ${REMOVED_PAGE}, then "Show all"`, async () => {

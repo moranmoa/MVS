@@ -81,7 +81,8 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
       await core.undoKick(server.id, r.id);
       focusAt.current = index;
       setList((l) => (l ?? []).filter((x) => x.id !== r.id));
-      store.showFlash('server.removed.undone');
+      // G-53r: the old link may be rotated by now, so the owner sends a current one.
+      store.showFlash('kick.undo.reinvite');
     } catch {
       setFailed(r.id);
     } finally {

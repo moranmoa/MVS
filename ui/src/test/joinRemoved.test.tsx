@@ -70,7 +70,7 @@ describe('join statuses through the app (the sanitizer between core and UI)', ()
 
   it("an unknown phase shows the invalid text, never a dialog that waits", async () => {
     const dialog = await joinWith({ phase: 'banned-forever' });
-    expect(await within(dialog).findByText(/That doesn't look like an invite link\./)).toBeTruthy();
+    expect(await within(dialog).findByText(/This invite link isn't valid or no longer works\./)).toBeTruthy();
   });
 
   it("'removed' reaches the dialog through the sanitizer", async () => {

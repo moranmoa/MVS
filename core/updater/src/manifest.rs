@@ -287,6 +287,28 @@ impl SignedManifest {
     /// Clients should go through `ClientPolicy::accept` afterwards, which
     /// also enforces expiry against the signed time floor.
     pub fn verify(&self, root: &TrustRoot, now: u64) -> Result<VerifiedManifest, Error> {
+        let body = self.signed_body(root, now)?;
+        if now >= body.expires_at {
+            return Err(Error::Expired { expires_at: body.expires_at, now });
+        }
+        Ok(VerifiedManifest { body })
+    }
+
+    /// Signatures, format and "not issued in the future", but **not** expiry:
+    /// what the launch gate needs to know that the owner signed this body
+    /// (always-required-update.md §2.2 and §2.4, SL G1/E1/E2). The proof has
+    /// no artifacts, so nothing can be installed from it.
+    pub fn verify_freshness(&self, root: &TrustRoot, now: u64) -> Result<FreshnessProof, Error> {
+        let body = self.signed_body(root, now)?;
+        Ok(FreshnessProof {
+            channel: body.channel,
+            issued_at: body.issued_at,
+            expires_at: body.expires_at,
+            revoked: body.revoked,
+        })
+    }
+
+    fn signed_body(&self, root: &TrustRoot, now: u64) -> Result<ManifestBody, Error> {
         let valid = valid_signers(SIGNING_CONTEXT, &self.signed, &self.signatures, root)?;
         if valid < root.threshold() {
             return Err(Error::InsufficientSignatures { valid, required: root.threshold() });
@@ -295,11 +317,20 @@ impl SignedManifest {
         if body.issued_at > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
             return Err(Error::IssuedInFuture { issued_at: body.issued_at, now });
         }
-        if now >= body.expires_at {
-            return Err(Error::Expired { expires_at: body.expires_at, now });
-        }
-        Ok(VerifiedManifest { body })
+        Ok(body)
     }
+}
+
+/// What a validly signed manifest says about freshness, expired or not
+/// ([`SignedManifest::verify_freshness`]). Only the launch gate uses it:
+/// `last_verified_at`, the highest `issued_at` seen and the revocations
+/// (a revocation never expires, SL E2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreshnessProof {
+    pub channel: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub revoked: BTreeSet<Version>,
 }
 
 /// A manifest whose signatures, format and expiry have been checked.

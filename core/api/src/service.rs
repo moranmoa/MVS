@@ -404,6 +404,10 @@ struct Inner {
     /// this version, for the rest of the process. Inside, the newer version
     /// on offer. While set, the core signs nothing and syncs nothing.
     update_required: Option<Option<String>>,
+    /// The launch gate (always-required-update.md §2): `Some` while the
+    /// launch check runs or past its grace. Held like RU1: nothing signed,
+    /// nothing synced, and the network not even started.
+    update_hold: Option<UpdateHold>,
     /// G-48: delivers report boxes (sync); `None` without a network.
     report_net: Option<Arc<dyn crate::report::ReportNet>>,
     /// G-48: reports kept per server ([`MAX_STORED_REPORTS`]; lower only in
@@ -538,6 +542,15 @@ pub struct Core {
     /// G-78: app-lock attempts run one at a time, so the counter can't be
     /// raced past its delay.
     app_lock_gate: Mutex<()>,
+    /// The launch gate's hand to mvs-core: whether the network may start.
+    net_gate: (Mutex<NetGate>, std::sync::Condvar),
+}
+
+/// [`Core::wait_network_release`]'s state.
+#[derive(Clone, Copy)]
+struct NetGate {
+    open: bool,
+    stopped: bool,
 }
 
 /// G-91: a restore's progress. The backup is fetched until found (with
@@ -751,6 +764,7 @@ impl Core {
             calls: voice::Calls::default(),
             typing: typing::Typing::default(),
             update_required: None,
+            update_hold: None,
             report_net: None,
             report_store_cap: MAX_STORED_REPORTS,
             key_pending: Vec::new(),
@@ -809,6 +823,7 @@ impl Core {
             keys_locked: AtomicBool::new(false),
             media: Arc::default(),
             app_lock_gate: Mutex::new(()),
+            net_gate: (Mutex::new(NetGate { open: true, stopped: false }), std::sync::Condvar::new()),
         })
     }
 
@@ -946,8 +961,8 @@ impl Core {
     pub fn unlock_keys(&self) {
         self.keys_locked.store(false, Ordering::SeqCst);
         unlock_cipher(&self.ports, self.lock().me.as_ref());
-        // Never reopened while a required update holds (RU1).
-        if self.lock().update_required.is_none() {
+        // Never reopened while a required update or the launch gate holds (RU1).
+        if !self.lock().sync_held() {
             self.media.unshut();
         }
     }
@@ -3003,9 +3018,10 @@ impl Core {
     /// network and reports what changed. TODO(sync): driven by the sync
     /// crate's push and pull instead of a command.
     pub fn sync_now(&self) -> CoreResult<()> {
-        // RU1: no sync at all while a required update is pending: nothing
-        // fetched, nothing published, no re-key, rotation or re-join.
-        if self.lock().update_required.is_some() {
+        // RU1: no sync at all while a required update is pending (or the
+        // launch gate holds): nothing fetched, nothing published, no re-key,
+        // rotation or re-join.
+        if self.lock().sync_held() {
             return Ok(());
         }
         self.announce_device_notices();
@@ -3357,9 +3373,11 @@ impl Core {
             _ => UpdateChannel::Stable,
         };
         let relay_only = relay_only_in(&self.lock().db)?;
-        let update_required =
-            self.lock().update_required.clone().map(|version| UpdateRequired { version });
-        Ok(AppInfo { version: self.app_version.clone(), update_channel: channel, relay_only, update_required })
+        let (update_required, update_hold) = {
+            let inner = self.lock();
+            (inner.update_required.clone().map(|version| UpdateRequired { version }), inner.update_hold)
+        };
+        Ok(AppInfo { version: self.app_version.clone(), update_channel: channel, relay_only, update_required, update_hold })
     }
 
     /// `setRelayOnly(on)` (GAP-6r): stored, then applied to the network. On
@@ -3770,8 +3788,14 @@ impl Core {
 
     /// `checkForUpdate` (main/core only, A2).
     pub fn check_for_update(&self) -> CoreResult<serde_json::Value> {
-        let checked = self.updates()?.check(self.ui_channel()?, self.now_secs());
+        let updates = self.updates()?;
+        let checked = updates.check(self.ui_channel()?, self.now_secs());
         self.refresh_required();
+        // "Can't check for updates", then Try again: the launch phase
+        // decides again now (it re-checks and reads the grace).
+        if self.lock().update_hold == Some(UpdateHold::Unverified) {
+            updates.wake();
+        }
         checked
     }
 
@@ -3821,6 +3845,10 @@ impl Core {
     /// Returns when `Updates::stop` is called; without updates, at once.
     pub fn run_update_loop(&self) {
         let Some(updates) = &self.updates else { return };
+        // The launch gate first (always-required-update.md §2.1), at once.
+        if self.lock().update_hold.is_some() && !self.run_launch_check(updates) {
+            return;
+        }
         if !updates.wait(crate::update::FIRST_CHECK_AFTER) {
             return;
         }
@@ -3846,9 +3874,14 @@ impl Core {
                 }
                 self.emit(events);
             }
-            // While required: check again every 15 minutes, not hourly.
+            // While required, or after a failed check (§2.2): again in 15
+            // minutes, not hourly.
             let required = self.lock().update_required.is_some();
-            let wait = if required { REQUIRED_RECHECK } else { crate::update::next_interval() };
+            let wait = if required || updates.last_round_failed() {
+                REQUIRED_RECHECK
+            } else {
+                crate::update::next_interval()
+            };
             if !updates.wait(wait) {
                 return;
             }
@@ -3860,6 +3893,9 @@ impl Core {
         if let Some(updates) = &self.updates {
             updates.stop();
         }
+        let (lock, cvar) = &self.net_gate;
+        lock.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        cvar.notify_all();
     }
 }
 
@@ -7473,9 +7509,9 @@ impl Core {
     /// is the reported member, or whose server I left is dropped, and so
     /// are rows older than 30 days. Delivery runs without the lock.
     pub fn report_tick(&self) {
-        // RU1: the network is quiet while a required update is pending; the
-        // rows stay and go out once the newer version runs.
-        if self.lock().update_required.is_some() {
+        // RU1: the network is quiet while a required update is pending (or
+        // the launch gate holds); the rows stay and go out later.
+        if self.lock().sync_held() {
             return;
         }
         let Ok((net, due)) = self.run(|inner, ports, _| {
@@ -8008,11 +8044,109 @@ mod birth_date_tests {
 pub const REQUIRED_RECHECK: Duration = Duration::from_secs(15 * 60);
 
 impl Inner {
-    /// RU1: `update-required` while a required update is pending.
+    /// RU1: `update-required` while a required update is pending, and the
+    /// same while the launch gate holds (`checking`, `unverified`).
     fn may_sign(&self) -> CoreResult<()> {
-        match self.update_required {
-            Some(_) => Err(ErrorCode::UpdateRequired.into()),
-            None => Ok(()),
+        if self.sync_held() {
+            return Err(ErrorCode::UpdateRequired.into());
+        }
+        Ok(())
+    }
+
+    /// RU1 or the launch gate: no sync, no signing, no network.
+    fn sync_held(&self) -> bool {
+        self.update_required.is_some() || self.update_hold.is_some()
+    }
+}
+
+// ---- The launch gate (docs/design/always-required-update.md §2) -------------
+//
+// Every start checks for updates before it syncs. mvs-core opens the core,
+// calls `hold_for_launch_check`, and starts the network only once
+// `wait_network_release` says so: until the check settles, nothing is
+// dialled, gossiped, relayed or signed (SL on #700). Up to date, or a failed
+// check within 7 days of the last verified one: released. A revocation: the
+// required gate (RU1), never released. A failed check past the grace, or a
+// clock behind what was seen: `unverified`, retried every 15 minutes and on
+// "Try again", released once a check verifies.
+
+impl Core {
+    /// In-app update is on (`with_updates`).
+    pub fn updates_on(&self) -> bool {
+        self.updates.is_some()
+    }
+
+    /// Holds sync for the launch check (`checking`). mvs-core calls it right
+    /// after `with_updates`; without updates there is nothing to check.
+    pub fn hold_for_launch_check(&self) {
+        if self.updates.is_none() {
+            return;
+        }
+        self.lock().update_hold = Some(UpdateHold::Checking);
+        self.net_gate.0.lock().unwrap_or_else(|p| p.into_inner()).open = false;
+    }
+
+    /// A packaged build that can't check (no update root, SL on #700): held
+    /// as `unverified` for the whole run, never released.
+    pub fn hold_unverified(&self) {
+        self.lock().update_hold = Some(UpdateHold::Unverified);
+        self.net_gate.0.lock().unwrap_or_else(|p| p.into_inner()).open = false;
+    }
+
+    /// Blocks until the network may start (true), or until the core stops
+    /// (false). At once when nothing holds it.
+    pub fn wait_network_release(&self) -> bool {
+        let (lock, cvar) = &self.net_gate;
+        let gate = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let gate = cvar.wait_while(gate, |g| !g.open && !g.stopped).unwrap_or_else(|p| p.into_inner());
+        gate.open && !gate.stopped
+    }
+
+    /// Sets the hold, emits `update.hold` when it changed, and opens the
+    /// network gate when `release`.
+    fn set_hold(&self, hold: Option<UpdateHold>, release: bool) {
+        let changed = {
+            let mut inner = self.lock();
+            let changed = inner.update_hold != hold;
+            inner.update_hold = hold;
+            changed
+        };
+        if release {
+            let (lock, cvar) = &self.net_gate;
+            lock.lock().unwrap_or_else(|p| p.into_inner()).open = true;
+            cvar.notify_all();
+        }
+        if changed {
+            self.emit(vec![Event::UpdateHold { reason: hold }]);
+        }
+    }
+
+    /// The launch phase of `run_update_loop`. False once stopped.
+    fn run_launch_check(&self, updates: &Updates) -> bool {
+        use crate::update::{LaunchVerdict, LAUNCH_CHECK_TIMEOUT};
+        loop {
+            let verdict = match self.ui_channel() {
+                Ok(channel) => updates.launch_check(channel, self.now_secs(), LAUNCH_CHECK_TIMEOUT),
+                Err(_) => LaunchVerdict::Unverified,
+            };
+            self.refresh_required();
+            match verdict {
+                LaunchVerdict::Go => {
+                    self.set_hold(None, true);
+                    return true;
+                }
+                // The required gate (RU1) takes over; the network stays down.
+                LaunchVerdict::Required => {
+                    self.set_hold(None, false);
+                    return true;
+                }
+                LaunchVerdict::Unverified => {
+                    self.set_hold(Some(UpdateHold::Unverified), false);
+                    if !updates.wait(REQUIRED_RECHECK) {
+                        return false;
+                    }
+                }
+            }
         }
     }
 }

@@ -136,6 +136,18 @@ impl ClientPolicy {
         self.revoked.contains(&v)
     }
 
+    /// Revocations from a validly signed manifest that `accept` may still
+    /// refuse (expired, or not newer): a revocation never expires (SL E2).
+    /// The channel must be this policy's. True when anything was added.
+    pub fn note_revoked(&mut self, channel: &str, revoked: &BTreeSet<Version>) -> bool {
+        if channel != self.channel {
+            return false;
+        }
+        let before = self.revoked.len();
+        self.revoked.extend(revoked.iter().copied());
+        self.revoked.len() > before
+    }
+
     pub fn revoked(&self) -> &BTreeSet<Version> {
         &self.revoked
     }

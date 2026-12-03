@@ -3329,6 +3329,11 @@ impl Core {
     /// raise does once it settles, having waited its own 30 days.
     pub fn correct_birth_date(&self, date: &str) -> CoreResult<AgeCorrectionPreview> {
         let preview = self.run(|inner, ports, events| {
+            // RU1 / the launch gate (TL and SL): refused before anything is
+            // written, for every kind. A lower date saved here could never
+            // post its claim or its Leaves, and nothing re-applies it later:
+            // the minors' protection would wait on the shell's gate alone.
+            inner.may_sign()?;
             let now = ports.clock.now_ms();
             let preview = inner.age_correction(date, now)?;
             match preview.kind {

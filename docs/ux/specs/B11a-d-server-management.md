@@ -120,7 +120,8 @@
 **מיקום (עודכן):** דף משלו בהגדרות השרת, "חשבונות שהורחקו" (`server.settings.nav.removed`), מיד אחרי "חברים", לפי [B11-server-settings.md](B11-server-settings.md). בדף "לינק הזמנה" שורה אחת עם קישור לדף הזה.
 - כשאין הרחקות: `server.removed.empty` (הדף לא מוסתר).
 - רשימה, הכי חדשים למעלה. בכל שורה: אווטאר (32px), שם ב-`<bdi>` (שורה אחת עם `…`), קוד הזהות (`Code`), ותאריך ההרחקה (`Intl.DateTimeFormat`, `dateStyle: 'medium'`). בצד ה-end: כפתור משני "ביטול ההרחקה" (`server.removed.undo`).
-- לחיצה: בלי דיאלוג, כי הפעולה הפיכה (אפשר להרחיק שוב). השורה מקבלת spinner. אחרי ההצלחה היא יורדת מהרשימה, ומופיע toast `server.removed.undone`. מי שבוטלה ההרחקה שלהם יכולים להצטרף שוב עם לינק הזמנה תקף. הם לא חוזרים אוטומטית.
+- לחיצה: בלי דיאלוג, כי הפעולה הפיכה (אפשר להרחיק שוב). השורה מקבלת spinner. אחרי ההצלחה היא יורדת מהרשימה. מי שבוטלה ההרחקה שלהם יכולים להצטרף שוב עם לינק הזמנה תקף. הם לא חוזרים אוטומטית.
+- **אחרי ביטול הרחקה (G-53r):** שורת `kick.undo.reinvite` בתוך הדף, מתחת לכותרת ומעל הרשימה (או מעל `server.removed.empty`), ולא toast, כי toast נשאר מתחת לדיאלוג ההגדרות. היא מסומנת `role="status"`, בצבע `--text-muted`, עם אייקון מידע (`aria-hidden`). היא נשארת עד שיוצאים מהדף. ביטול נוסף מכריז עליה שוב, וכשל לא משנה אותה. היא מקומית בלבד: לא רשומה, לא gossip ולא התראת מערכת. היא מחליפה את `server.removed.undone`, שהוסר, כי הוא רמז שהלינק הישן עדיין עובד.
 - כשל: בתוך השורה `error.generic` עם "לנסות שוב".
 - יותר מ-20 הרחקות: 20 ראשונות, ו"הצגת כל ה-{count}" (`server.removed.showAll`).
 - טלפון: השורה נשברת לשתיים – שם וקוד למעלה, תאריך וכפתור (ברוחב מלא, 44px) למטה.
@@ -229,7 +230,7 @@
 | `server.removed.section` | `חשבונות שהורחקו` | `Removed accounts` |
 | `server.removed.undo` | `ביטול ההרחקה` | `Undo removal` |
 | `server.removed.undoFor` | `ביטול ההרחקה של ⁨{name}⁩` | `Undo removal of ⁨{name}⁩` |
-| `server.removed.undone` | `ההרחקה בוטלה. אפשר להצטרף שוב עם לינק הזמנה.` | `Removal undone. They can join again with an invite link.` |
+| `kick.undo.reinvite` | `כדי שיחזרו לשרת, צריך לשלוח להם לינק הזמנה עדכני.` | `To bring them back, send them a current invite link.` |
 | `server.removed.showAll` | `הצגת כל ה-{count}` | `Show all {count}` |
 | `join.removed` | `החשבון הזה הורחק מהשרת, ולכן אי אפשר להצטרף. אפשר לפנות לבעלים.` | `This account was removed from the server, so it can't join. You can contact the owner.` |
 | `join.closed` | `הבעלים סגרו את השרת הזה, ולכן אי אפשר להצטרף אליו.` | `The owner closed this server, so it can't be joined.` |

@@ -324,6 +324,12 @@ async fn a_gone_peer_is_parked_and_never_holds_up_two_live_peers() {
     let (b, mut b_reserved) = node_lan("park-b", &relay, false).await;
     reserved_within(&mut a_reserved, Duration::from_secs(20)).await;
     reserved_within(&mut b_reserved, Duration::from_secs(20)).await;
+    // A dial that fails before a peer's own reservation is up never counts
+    // toward the park (the relay may be down; SL on #718), and the first
+    // reservation clears the count. So only requests from here on count
+    // (CI, run 47061754881: one peer dialled the gone peer just before its
+    // reservation came, 9 in all).
+    let before = circuits.lock().unwrap().iter().filter(|(dst, _)| *dst == gone).count();
     for record in messages(5) {
         a.append(record).await.unwrap();
     }
@@ -340,9 +346,9 @@ async fn a_gone_peer_is_parked_and_never_holds_up_two_live_peers() {
     let all = circuits.lock().unwrap().clone();
     let to_gone = all.iter().filter(|(dst, _)| *dst == gone).count();
     let live_denied = all.iter().filter(|(dst, ok)| *dst != gone && !ok).count();
-    eprintln!("in 90 s: {to_gone} circuit requests to the gone peer (both live peers together)");
-    // Each live peer: at most 4 before it parks the gone one.
-    assert!(to_gone <= 8, "{to_gone} circuit requests to a gone peer in 90 s");
+    eprintln!("in 90 s: {to_gone} circuit requests to the gone peer (both live peers together), {before} before both reserved");
+    // Each live peer: at most 4 once its reservation is up, then it parks the gone one.
+    assert!(to_gone - before <= 8, "{} circuit requests to a gone peer in 90 s after both reserved", to_gone - before);
     assert_eq!(live_denied, 0, "a circuit between the live peers was denied");
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();

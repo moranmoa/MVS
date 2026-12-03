@@ -127,3 +127,38 @@ fn refusals_rate_limit_and_no_op() {
     // The cap name is known to getUpdateNeeded; everyone here has it.
     assert!(owner.core.get_update_needed(&server.id, Some("server-meta-v1")).unwrap().is_empty());
 }
+
+/// #700 §3.2: server-meta-v1 no longer blocks: with a member whose profile
+/// post lacks it, the owner still sets an icon and a description, and
+/// `getUpdateNeeded` still names that member, for information.
+#[test]
+fn server_meta_doesnt_wait_for_members_on_older_versions() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let key = records::ServerId::from_bytes(hex::decode(&server.id).unwrap().try_into().unwrap());
+    let invite = {
+        let link = server.invite_link.trim_start_matches("mvs://join/");
+        records::RecordId::from_bytes(hex::decode(link.split('/').nth(1).unwrap()).unwrap().try_into().unwrap())
+    };
+    let control = || -> Vec<records::RecordId> {
+        world.network.fetch(key).iter().filter(|r| r.scope() == records::Scope::Control).map(|r| r.id()).collect()
+    };
+    let old = records::SigningKey::from_bytes(&[42; 32]);
+    let mut deps = control();
+    deps.push(invite);
+    deps.sort();
+    deps.dedup();
+    let join = authority::sign_control(&old, key, 1, deps, 1, &authority::Action::Join { invite }).unwrap();
+    world.network.publish(&join);
+    let text = r#"{"mvs":"mvs/profile/v1","displayName":"Old","caps":["server-lifecycle-v1"]}"#.to_owned();
+    let post = authority::sign_control(&old, key, 2, control(), 2, &authority::Action::Post { text }).unwrap();
+    world.network.publish(&post);
+    owner.core.sync_now().unwrap();
+
+    owner.core.set_server_icon(&server.id, Some(&png(16, 16))).unwrap();
+    assert_eq!(owner.core.set_server_description(&server.id, "hello").unwrap().description.as_deref(), Some("hello"));
+    let old_id = hex::encode(old.verifying_key().to_bytes());
+    assert_eq!(owner.core.get_update_needed(&server.id, Some("server-meta-v1")).unwrap(), [old_id]);
+}

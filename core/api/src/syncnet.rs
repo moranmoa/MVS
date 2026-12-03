@@ -143,12 +143,16 @@ pub struct SyncNetwork {
     reports: Mutex<Option<Receiver<VoiceSignal>>>,
     /// T8-02: invite publications members pushed, until the core takes them.
     invite_pushes: InvitePushes,
+    /// T17 marker: unknown-kind records the node reported (a member's, once
+    /// per (server, kind)), until the core takes them. In memory only.
+    unknown_records: UnknownRecords,
     /// Device link (new device): what arrived on the link.
     link_inbox: LinkInbox,
     relay: Multiaddr,
 }
 
 type InvitePushes = Arc<Mutex<Vec<(ServerId, Vec<u8>)>>>;
+type UnknownRecords = Arc<Mutex<Vec<records::UnknownRecord>>>;
 /// Device link (new device): what arrived on the link, until the core takes it.
 type LinkInbox = Arc<Mutex<Vec<DeviceLinkInbound>>>;
 /// Inbound link messages kept (sync answers at most a few per link).
@@ -170,8 +174,41 @@ fn link_peer(to: &DeviceLinkAddr) -> Result<PeerId, DeviceLinkError> {
 /// Pushed publications kept between two sync rounds; more are dropped (a
 /// member re-announces when it binds again).
 const INVITE_PUSH_QUEUE: usize = 1024;
+/// T17 marker: reports waiting for the core (the node already caps them per
+/// server; this only bounds memory if the core stops draining).
+const UNKNOWN_QUEUE: usize = 1024;
 
 impl SyncNetwork {
+    /// Tests only: a direct (non-circuit) address this node listens on, with
+    /// its peer ID, for another test node to bootstrap from. Waits up to 10 s.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn test_direct_addr(&self) -> Multiaddr {
+        use libp2p::multiaddr::Protocol;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let addrs = self.runtime.block_on(self.node.listen_addrs()).unwrap_or_default();
+            let direct = addrs.into_iter().find(|a| {
+                !a.iter().any(|p| p == Protocol::P2pCircuit)
+                    && a.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_loopback()))
+            });
+            if let Some(addr) = direct {
+                return addr.with(Protocol::P2p(self.node.peer_id()));
+            }
+            assert!(Instant::now() < deadline, "never listened directly");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Tests only (T17 marker): sends `bytes` as a record of `server`'s
+    /// control log, unchecked, as a newer version would (see
+    /// `Node::test_raw`).
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn test_raw(&self, server: ServerId, bytes: Vec<u8>, push: bool) {
+        self.node.test_raw(&log_name(server, Scope::Control), bytes, push).unwrap();
+    }
+
     /// Starts a node in `data_dir` (its `store.db` and `node.key`) that
     /// reaches peers through `relays` (see [`relay_addrs`]).
     pub fn start(
@@ -254,6 +291,8 @@ impl SyncNetwork {
         node.set_report_sink(report_tx.clone())?;
         let invite_pushes: InvitePushes = Arc::default();
         let pushes = invite_pushes.clone();
+        let unknown_records: UnknownRecords = Arc::default();
+        let unknowns = unknown_records.clone();
         let link_inbox: LinkInbox = Arc::default();
         let inbox = link_inbox.clone();
         runtime.spawn(async move {
@@ -293,6 +332,17 @@ impl SyncNetwork {
                         false
                     }
                     NodeEvent::Stored { .. } | NodeEvent::Lagged { .. } => true,
+                    // T17 marker: the core re-checks the author and flags the
+                    // server (`take_unknown_records`). Bounded: the node
+                    // reports at most MAX_UNKNOWN_KINDS_PER_SERVER per server
+                    // per run, and the queue is drained every round.
+                    NodeEvent::UnknownRecord(unknown) => {
+                        let mut queue = unknowns.lock().expect("not poisoned");
+                        if queue.len() < UNKNOWN_QUEUE {
+                            queue.push(unknown);
+                        }
+                        true
+                    }
                     // B6: my messages' send state moves on; a round re-announces.
                     NodeEvent::Sent { id } => advance(&states, id, SendState::Sent),
                     NodeEvent::Delivered { id } => advance(&states, id, SendState::Received),
@@ -336,6 +386,7 @@ impl SyncNetwork {
             media: Mutex::new(Some(media)),
             reports: Mutex::new(Some(reports)),
             invite_pushes,
+            unknown_records,
             link_inbox,
             relay: relay_copy,
         })
@@ -754,6 +805,12 @@ impl Network for SyncNetwork {
     }
     fn take_invite_publications(&self) -> Vec<(ServerId, Vec<u8>)> {
         std::mem::take(&mut *self.invite_pushes.lock().expect("not poisoned"))
+    }
+
+    /// T17 marker: what the node reported since the last call (see
+    /// `NodeEvent::UnknownRecord`).
+    fn take_unknown_records(&self) -> Vec<records::UnknownRecord> {
+        std::mem::take(&mut *self.unknown_records.lock().expect("not poisoned"))
     }
 
     fn open_server(&self, server: ServerId, secret: &[u8; 32], channels: &BTreeSet<ChannelId>) {

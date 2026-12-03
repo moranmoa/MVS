@@ -1,0 +1,13 @@
+# A small image for one live-smoke side (qa/live-smoke/run.sh, IMAGE=mvs-live-smoke):
+# Node for live.mjs, plus D-Bus and GNOME Keyring so the Linux mvs-core has
+# a Secret Service of its own. The identity lives in this container's
+# throwaway keyring, never in the host's (the core's keychain names are
+# fixed, so a core run natively on a machine with MVS installed would use
+# that machine's real identity).
+#
+#   docker build -t mvs-live-smoke qa/live-smoke
+FROM node:22-bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends dbus gnome-keyring ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home pwuser

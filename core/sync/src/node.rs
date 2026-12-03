@@ -126,9 +126,17 @@ const UNBOUND_REPROBE: Duration = Duration::from_secs(600);
 /// Most entries `empty_from` and `probed` each keep (security lead): peer IDs
 /// are free, so churned peers can't grow them; the oldest goes first.
 const MAX_T23_ENTRIES: usize = 10_000;
+/// T17 marker (SL+TL N1): kinds reported per server per run. Per server,
+/// so a member of one server can never use up another server's reports;
+/// in all at most this many times the servers opened with their secret.
+pub const MAX_UNKNOWN_KINDS_PER_SERVER: usize = 4;
 /// T17: old secrets kept per server (the newest; a rotation is rare and
 /// each is kept 7 days).
 const MAX_PREVIOUS_SECRETS: usize = 8;
+/// GAP-27: how long a closed server is kept while one of our own records
+/// of it hasn't left this device yet (a close published with no peer
+/// around); then it is purged anyway.
+const CLOSE_FLUSH_MAX: Duration = Duration::from_secs(120);
 /// How a control log's name ends (`log_name`): queued first.
 const CONTROL_SUFFIX: &str = "/control";
 /// Per-peer pull buckets remembered (also after disconnecting).
@@ -362,6 +370,14 @@ pub enum NodeEvent {
     /// Device link (new device): the signed-in device's Hello or its sealed
     /// transfer, already answered. See `device_link`.
     DeviceLink(crate::device_link::Inbound),
+    /// T17 marker (TL+SL on the update-needed fix): a validly signed record of
+    /// a kind this build doesn't know (`Record::peek_unknown`), for a server
+    /// opened with its secret, written by an author the read gate accepts as
+    /// a member, and sent by a peer bound for that server. Never stored,
+    /// forwarded or acked. At most once per (server, kind) per run, and at
+    /// most [`MAX_UNKNOWN_KINDS_PER_SERVER`] kinds per server. The author is
+    /// for the api's own membership re-check, in memory only.
+    UnknownRecord(records::UnknownRecord),
 }
 
 /// Presence on one server (M2). `online` holds bound identities (anyone
@@ -402,6 +418,7 @@ enum Command {
     Open { log: String },
     OpenServer { server: ServerId, secret: Box<ServerSecret> },
     PreviousSecrets { server: ServerId, frozen: Vec<(Handle, RecordId)> },
+    CloseServer { server: ServerId },
     OpenChannel { server: ServerId, channel: ChannelId, reply: oneshot::Sender<Result<()>> },
     State { log: String, reply: oneshot::Sender<Result<LogState>> },
     Presence { server: ServerId, reply: oneshot::Sender<PresenceState> },
@@ -427,6 +444,8 @@ enum Command {
     InboundPulls { reply: oneshot::Sender<usize> },
     #[cfg(any(test, feature = "test-util"))]
     Dial { addr: Multiaddr },
+    #[cfg(any(test, feature = "test-util"))]
+    TestRaw { log: String, bytes: Vec<u8>, push: bool },
     #[cfg(any(test, feature = "test-util"))]
     Listen { addr: Multiaddr },
     #[cfg(any(test, feature = "test-util"))]
@@ -534,6 +553,9 @@ impl WireEntry {
 enum Incoming {
     Full(Record),
     Stub(Stub),
+    /// T17 marker: a validly signed record of an unknown kind for this log
+    /// (only reported, never stored).
+    Unknown(records::UnknownRecord),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -893,7 +915,11 @@ impl Node {
             direct: HashMap::new(),
             parked: HashMap::new(),
             secrets: HashMap::new(),
+            unknown_kinds: UnknownKinds::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            test_raw: Vec::new(),
             frozen: HashMap::new(),
+            closing: HashMap::new(),
             sealing: Sealing::default(),
             stub_gate: access.stub_gate.clone().unwrap_or_else(|| Arc::new(NoStubs)),
             access,
@@ -1102,6 +1128,20 @@ impl Node {
         self.send(Command::PreviousSecrets { server, frozen })
     }
 
+    /// GAP-27 (server lifecycle): stops syncing `server` and removes it
+    /// from this device. Its topics are left, nothing of it is pulled,
+    /// served or kept in memory any more (secret, bindings, frozen handles,
+    /// presence, invite publications, parked records), and every record,
+    /// head and remembered member address of it leaves store.db and its WAL
+    /// (see [`Store::purge_server`]). Our own records of it that haven't
+    /// left this device yet are given [`CLOSE_FLUSH_MAX`] to go first; a
+    /// `Leave` the core needs delivered is held by the core's leave outbox,
+    /// which closes the server only once a member has it. Opening the
+    /// server again before then cancels the close.
+    pub fn close_server(&self, server: ServerId) -> Result<()> {
+        self.send(Command::CloseServer { server })
+    }
+
     /// Starts syncing a channel of a server opened with [`Node::open_server`].
     pub async fn open_channel(&self, server: ServerId, channel: ChannelId) -> Result<()> {
         let (reply, rx) = oneshot::channel();
@@ -1167,6 +1207,16 @@ impl Node {
     #[cfg(any(test, feature = "test-util"))]
     pub fn test_dial(&self, addr: Multiaddr) {
         self.send(Command::Dial { addr }).unwrap();
+    }
+
+    /// Tests only (T17 marker): sends `bytes` as if they were a record of the
+    /// open log `log`, unchecked, as a newer version would: added to every
+    /// pull answer for that log from now on, and with `push` also gossiped
+    /// once (sealed like the log's records).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_raw(&self, log: &str, bytes: Vec<u8>, push: bool) -> Result<()> {
+        self.send(Command::TestRaw { log: log.into(), bytes, push })
     }
 
     /// Tests: close every connection to `peer` (as a relay circuit reset does).
@@ -1720,6 +1770,32 @@ fn topic(wire: &str) -> gossipsub::IdentTopic {
     }
 }
 
+/// T17 marker: the kinds already reported this run, per server, each server
+/// capped at [`MAX_UNKNOWN_KINDS_PER_SERVER`] on its own.
+#[derive(Default)]
+struct UnknownKinds {
+    by_server: HashMap<ServerId, Vec<u16>>,
+}
+
+impl UnknownKinds {
+    /// Whether `code` in `server` would be reported: not seen yet, and the
+    /// server's own cap not reached.
+    fn may_report(&self, server: ServerId, code: u16) -> bool {
+        self.by_server
+            .get(&server)
+            .is_none_or(|kinds| !kinds.contains(&code) && kinds.len() < MAX_UNKNOWN_KINDS_PER_SERVER)
+    }
+
+    /// Notes a reported kind; how many `server` has now.
+    fn insert(&mut self, server: ServerId, code: u16) -> usize {
+        let kinds = self.by_server.entry(server).or_default();
+        if !kinds.contains(&code) {
+            kinds.push(code);
+        }
+        kinds.len()
+    }
+}
+
 /// A log of a server opened with its secret.
 struct Sealed {
     server: ServerId,
@@ -1857,10 +1933,18 @@ struct Task {
     parked: HashMap<PeerId, HashSet<ConnectionId>>,
     /// Servers opened with their secret.
     secrets: HashMap<ServerId, ServerSecret>,
+    /// T17 marker: (server, kind) pairs already reported this run.
+    unknown_kinds: UnknownKinds,
+    /// Tests only: raw bytes added to every pull answer for a log.
+    #[cfg(any(test, feature = "test-util"))]
+    test_raw: Vec<(String, Vec<u8>)>,
     /// T17 (S3/S4): an old secret's control handle (`h/<hex>`) → its server
     /// and the rotation record `R` that replaced it. Served read-only, the
     /// frozen prefix only.
     frozen: HashMap<String, (ServerId, RecordId)>,
+    /// GAP-27: servers closed while one of our own records of them hadn't
+    /// left yet, each with when it is purged anyway.
+    closing: HashMap<ServerId, Instant>,
     sealing: Sealing,
     access: Access,
     /// Our signed bindings, per server.
@@ -2208,6 +2292,7 @@ impl Task {
                 Some((identity, connection, frame)) = self.voice_in_rx.recv() => self.voice_in_frame(identity, connection, frame),
                 Some(done) = self.portmap_rx.recv() => self.on_portmap_done(done),
                 _ = soon.tick() => {
+                    self.closing_tick();
                     if self.quiet {
                         continue;
                     }
@@ -2274,6 +2359,7 @@ impl Task {
                 }
             }
             Command::OpenServer { server, secret } => {
+                self.closing.remove(&server);
                 match self.secrets.get(&server) {
                     None => {
                         self.secrets.insert(server, *secret);
@@ -2285,6 +2371,7 @@ impl Task {
                 self.refresh_remembered_ids();
             }
             Command::PreviousSecrets { server, frozen } => self.set_frozen(server, frozen),
+            Command::CloseServer { server } => self.close_server(server),
             Command::OpenChannel { server, channel, reply } => {
                 let result = if self.secrets.contains_key(&server) {
                     self.open_sealed(server, Scope::Channel(channel));
@@ -2351,6 +2438,8 @@ impl Task {
             Command::Dial { addr } => {
                 let _ = self.swarm.dial(addr);
             }
+            #[cfg(any(test, feature = "test-util"))]
+            Command::TestRaw { log, bytes, push } => self.test_raw(log, bytes, push),
             Command::LinkOpen { rv, e_new_pub, reply } => {
                 let _ = reply.send(self.link_open(rv, e_new_pub));
             }
@@ -2456,6 +2545,19 @@ impl Task {
         }
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    fn test_raw(&mut self, log: String, bytes: Vec<u8>, push: bool) {
+        if push {
+            let data = match self.sealing.get(&log) {
+                Some(s) => access::seal(&s.key, &s.handle, &bytes),
+                None => bytes.clone(),
+            };
+            let topic = topic(&self.sealing.wire(&log));
+            let _ = self.swarm.behaviour_mut().gossipsub.publish(topic, data);
+        }
+        self.test_raw.push((log, bytes));
+    }
+
     /// T17 (S5): `server` moves to `secret`. Each of its open logs keeps its
     /// local name and records, and goes by the new handle and gossip key
     /// from now on: the old topic is left (S4: nothing is published there
@@ -2494,6 +2596,84 @@ impl Task {
         // An old handle that is now the current one again isn't frozen.
         let control = self.secrets[&server].handle(Scope::Control).wire();
         self.frozen.remove(&control);
+    }
+
+    /// GAP-27: closes `server` now, or once our own records of it have left
+    /// (at most [`CLOSE_FLUSH_MAX`] from now). While quiet nothing leaves,
+    /// so there's nothing to wait for.
+    fn close_server(&mut self, server: ServerId) {
+        if !self.quiet && self.unsent_of(server) {
+            self.closing.entry(server).or_insert_with(|| Instant::now() + CLOSE_FLUSH_MAX);
+            debug!("closing a server once our own records of it have left");
+            return;
+        }
+        self.close_now(server);
+    }
+
+    /// Whether one of our own records of `server` hasn't left this device.
+    fn unsent_of(&self, server: ServerId) -> bool {
+        let prefix = format!("{server}/");
+        self.unsent
+            .iter()
+            .any(|id| self.store.log_of_id(id).ok().flatten().is_some_and(|log| log.starts_with(&prefix)))
+    }
+
+    /// Every round: closes what waited long enough, and retries a WAL wipe
+    /// a reader kept busy (GAP-27).
+    fn closing_tick(&mut self) {
+        let now = Instant::now();
+        let ready: Vec<ServerId> = self
+            .closing
+            .iter()
+            .filter(|(server, until)| self.quiet || now >= **until || !self.unsent_of(**server))
+            .map(|(server, _)| *server)
+            .collect();
+        for server in ready {
+            self.close_now(server);
+        }
+        if self.store.wipe_pending() && !self.store.retry_wipe() {
+            debug!("store: the WAL wipe is still busy");
+        }
+    }
+
+    /// GAP-27: `server` goes: its topics are left, every piece of state kept
+    /// for it is dropped, and store.db forgets it. The log names no server.
+    fn close_now(&mut self, server: ServerId) {
+        self.closing.remove(&server);
+        let prefix = format!("{server}/");
+        let mut logs: Vec<String> = self.logs.iter().filter(|log| log.starts_with(&prefix)).cloned().collect();
+        logs.sort();
+        for log in &logs {
+            let wire = self.sealing.wire(log);
+            let _ = self.swarm.behaviour_mut().gossipsub.unsubscribe(&topic(&wire));
+            self.sealing.remove(log);
+            self.logs.remove(log);
+            self.soon.remove(log);
+            self.joins_decided.remove(log);
+        }
+        self.secrets.remove(&server);
+        self.frozen.retain(|_, (s, _)| *s != server);
+        self.bound.retain(|(_, s), _| *s != server);
+        self.own_bindings.remove(&server);
+        self.probed.retain(|(_, s), _| *s != server);
+        self.empty_from.retain(|(_, log), _| !log.starts_with(&prefix));
+        self.decoding.retain(|(_, log)| !log.starts_with(&prefix));
+        self.again.retain(|(_, log)| !log.starts_with(&prefix));
+        for queued in self.queued_pulls.values_mut() {
+            queued.retain(|log| !log.starts_with(&prefix));
+        }
+        self.queued_pulls.retain(|_, queued| !queued.is_empty());
+        self.refused.forget_prefix(&prefix);
+        self.pending.drop_server(server);
+        self.pending_stubs.retain(|_, stub| stub.server() != server);
+        self.acks.retain(|(s, _)| *s != server);
+        self.invites.retain(|_, (s, _)| *s != server);
+        self.presence.forget(&server);
+        self.last_seen.remove(&server);
+        match self.store.purge_server(&server) {
+            Ok(records) => debug!(logs = logs.len(), records, wal_wiped = !self.store.wipe_pending(), "closed a server"),
+            Err(err) => warn!(%err, "purging a closed server failed"),
+        }
     }
 
     /// T17 (S3/S4): the old control handles of `server` served read-only
@@ -4495,6 +4675,8 @@ impl Task {
             }),
             _ => None,
         };
+        #[cfg(any(test, feature = "test-util"))]
+        let raw: Vec<Vec<u8>> = self.test_raw.iter().filter(|(l, _)| *l == log).map(|(_, b)| b.clone()).collect();
         let store = self.reader.clone();
         let answers = self.answers.clone();
         tokio::task::spawn_blocking(move || {
@@ -4506,6 +4688,8 @@ impl Task {
                 Some(gate) if !gate.allows(&store) => (empty_response(), Vec::new()),
                 _ => answer_with_ids(&store, &log, frozen.as_ref(), &request.have, max_bytes),
             };
+            #[cfg(any(test, feature = "test-util"))]
+            response.records.extend(raw.into_iter().map(|b| WireEntry::Full(ByteBuf::from(b))));
             member_extras(&mut response, ours, &acks, &mine, allow_lan && !relay_only, offer.as_ref(), &store);
             let _ = answers.send((peer, channel, response, max_bytes, ids, log));
         });
@@ -4589,6 +4773,30 @@ impl Task {
         let _ = self.swarm.behaviour_mut().sync.send_response(channel, response);
     }
 
+    /// T17 marker (TL+SL conditions): reports a record of an unknown kind
+    /// that `peer` sent, only if the server was opened with its secret,
+    /// `peer` is bound for it, and the read gate accepts the author as a
+    /// member (a stranger's or a forged one never counts: `peek_unknown`
+    /// already checked the signature). Once per (server, kind) per run, at
+    /// most [`MAX_UNKNOWN_KINDS_PER_SERVER`] kinds per server. The log line
+    /// has the kind and a count only.
+    fn note_unknown(&mut self, peer: PeerId, unknown: records::UnknownRecord) {
+        let server = unknown.server;
+        if self.sealing.get(&log_name(server, Scope::Control)).is_none() || !self.bound.contains_key(&(peer, server)) {
+            return;
+        }
+        if !self.unknown_kinds.may_report(server, unknown.code) {
+            return;
+        }
+        let Some(gate) = self.access.read_gate.as_ref() else { return };
+        if !gate.may_read(&unknown.author, &self.store.control_log(server)) {
+            return;
+        }
+        let kinds = self.unknown_kinds.insert(server, unknown.code);
+        debug!(code = unknown.code, kinds, "a member's record of an unknown kind");
+        self.emit(NodeEvent::UnknownRecord(unknown));
+    }
+
     /// Checks a pushed message. Accept forwards it to our mesh peers; Reject
     /// stops it here (and counts against the sender once peer scoring is on);
     /// Ignore neither forwards nor blames (a duplicate, or not judgeable yet).
@@ -4599,6 +4807,10 @@ impl Task {
         let record = match check_pushed(&self.logs, &self.sealing, message) {
             Ok(record) => record,
             Err(Refuse::Ignore) => return MessageAcceptance::Ignore,
+            Err(Refuse::Unknown(unknown)) => {
+                self.note_unknown(from, unknown);
+                return MessageAcceptance::Ignore;
+            }
             Err(Refuse::Reject) => {
                 warn!(%from, "rejected pushed record");
                 return MessageAcceptance::Reject;
@@ -4805,6 +5017,12 @@ impl Task {
             }
         }
         let (peer, log) = key.clone();
+        // GAP-27: a page that arrives after its server was closed is dropped,
+        // so nothing of a purged server is stored again.
+        if !self.logs.contains(&log) {
+            self.again.remove(&key);
+            return;
+        }
         // In page order: runs of full records in one transaction each,
         // stubs one at a time between them.
         let mut added = Vec::new();
@@ -4816,6 +5034,7 @@ impl Task {
                     self.store_run(&log, std::mem::take(&mut run), &mut added);
                     self.store_stub(stub, &mut added);
                 }
+                Incoming::Unknown(unknown) => self.note_unknown(peer, unknown),
             }
         }
         self.store_run(&log, run, &mut added);
@@ -6831,6 +7050,9 @@ fn global_v6(ip: std::net::Ipv6Addr) -> bool {
 enum Refuse {
     Ignore,
     Reject,
+    /// T17 marker: a validly signed record of an unknown kind for the topic's
+    /// log. Neither forwarded nor blamed (a newer member wrote it).
+    Unknown(records::UnknownRecord),
 }
 
 /// The record in a pushed message, if it may be ingested: the topic is a
@@ -6856,7 +7078,15 @@ fn check_pushed(open: &HashSet<String>, sealing: &Sealing, message: &gossipsub::
     if !open.contains(topic_log) {
         return Err(Refuse::Ignore);
     }
-    let record = Record::decode(&data).map_err(|_| Refuse::Reject)?;
+    let record = match Record::decode(&data) {
+        Ok(record) => record,
+        Err(_) => {
+            return Err(match Record::peek_unknown(&data) {
+                Some(unknown) if log_name(unknown.server, unknown.scope) == topic_log => Refuse::Unknown(unknown),
+                _ => Refuse::Reject,
+            })
+        }
+    };
     // Filed under the log it signed, never the topic it came on.
     if log_of(&record) != topic_log {
         return Err(Refuse::Reject);
@@ -6871,7 +7101,16 @@ fn decode_page(log: &str, page: &[WireEntry]) -> Vec<Incoming> {
     let records: Vec<Incoming> = page
         .iter()
         .filter_map(|entry| match entry {
-            WireEntry::Full(bytes) => Record::decode(bytes).ok().filter(|r| log_of(r) == log).map(Incoming::Full),
+            WireEntry::Full(bytes) => match Record::decode(bytes) {
+                Ok(record) => (log_of(&record) == log).then_some(Incoming::Full(record)),
+                // T17 marker: reported (if it passes the checks), never stored.
+                // A newer peer sends it again in every answer for this log (we
+                // can't name it in `have`): one small record per pull, and the
+                // report itself goes out once (TL N2).
+                Err(_) => Record::peek_unknown(bytes)
+                    .filter(|u| log_name(u.server, u.scope) == log)
+                    .map(Incoming::Unknown),
+            },
             WireEntry::Stub(bytes) => {
                 Stub::decode(bytes).ok().filter(|s| log_name(s.server(), s.scope()) == log).map(Incoming::Stub)
             }
@@ -6989,6 +7228,23 @@ mod tests {
     use super::*;
     use crate::testutil::{channel, message_chain, server};
     use crate::AcceptAll;
+
+    /// T17 marker (SL+TL N1): one server's junk never stops another server's
+    /// marker. Each server has its own cap; a repeat is never reported twice.
+    #[test]
+    fn one_servers_unknown_kinds_never_use_up_anothers() {
+        let (a, b) = (ServerId::from_bytes([1; 32]), ServerId::from_bytes([2; 32]));
+        let mut kinds = UnknownKinds::default();
+        for code in 0..MAX_UNKNOWN_KINDS_PER_SERVER as u16 {
+            assert!(kinds.may_report(a, 0x7000 + code));
+            kinds.insert(a, 0x7000 + code);
+        }
+        assert!(!kinds.may_report(a, 0x7fff), "server A's cap holds");
+        assert!(!kinds.may_report(a, 0x7000), "a kind is reported once");
+        assert!(kinds.may_report(b, 0x7000), "server B still reports");
+        assert_eq!(kinds.insert(b, 0x7000), 1);
+        assert!(!kinds.may_report(b, 0x7000));
+    }
 
     /// G-81 path order (#509 §2.4, decision (c)): LAN, direct, our circuit,
     /// a member's circuit last.
@@ -7545,6 +7801,16 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sync-gap4-{}-{n}-{name}", std::process::id()));
+        test_node_at(dir, listen, bootstrap, access).await
+    }
+
+    /// A test node whose data folder (store.db, node.key) is `dir`.
+    async fn test_node_at(
+        dir: PathBuf,
+        listen: Option<u16>,
+        bootstrap: Option<u16>,
+        access: Access,
+    ) -> (Node, mpsc::Receiver<NodeEvent>) {
         let _ = std::fs::remove_dir_all(&dir);
         let config = NodeConfig {
             // Nothing listens there: no relay in this test.
@@ -7909,6 +8175,76 @@ mod tests {
         }
     }
 
+    /// T17 marker (TL+SL conditions): a record of an unknown kind is reported
+    /// once per (server, kind), by push and by pull, only when a bound peer
+    /// sends it and the read gate accepts its author. A forged signature, a
+    /// stranger's record and an unbound sender raise nothing. Nothing of it
+    /// is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_members_unknown_kind_is_reported_once_by_push_and_by_pull() {
+        use crate::testutil::{genesis, newer_record, test_key};
+        let secret = ServerSecret::from_bytes([40; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        // The receiver counts only test key 1 as a member.
+        let members: Arc<dyn ReadGate> = Arc::new(OnlyReader(test_key(1).identity()));
+        let (receiver, mut events) =
+            test_node_events("t17u-receiver", None, None, Access { binder: key(0), read_gate: Some(members), stub_gate: None })
+                .await;
+        let port = port_of(&receiver).await;
+        receiver.open_server(server(), secret.clone()).unwrap();
+        receiver.append(genesis()).await.unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<records::UnknownRecord>::new()));
+        let sink = seen.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if let NodeEvent::UnknownRecord(unknown) = event {
+                    sink.lock().unwrap().push(unknown);
+                }
+            }
+        });
+        let peer = |name: &'static str, binder| {
+            let secret = secret.clone();
+            async move {
+                let access = Access { binder, read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+                let node = test_node(name, None, Some(port), access).await;
+                node.open_server(server(), secret).unwrap();
+                node
+            }
+        };
+        let control = log_name(server(), Scope::Control);
+        let sender = peer("t17u-sender", key(1)).await;
+        eventually(&sender, (1, 0), 30).await;
+        // An unbound peer (no binder) sending a member's valid record.
+        let unbound = peer("t17u-unbound", None).await;
+        unbound.test_raw(&control, newer_record(1, Scope::Control, 0x7ffd, false), true).unwrap();
+        // A bound peer sending a forged one and a stranger's (key 5).
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7fff, true), true).unwrap();
+        sender.test_raw(&control, newer_record(5, Scope::Control, 0x7fff, false), true).unwrap();
+        tokio::time::sleep(ANTI_ENTROPY * 2 + Duration::from_secs(2)).await;
+        assert_eq!(seen.lock().unwrap().len(), 0, "a forged, stranger's or unbound record was reported");
+
+        // A member's, by push (then again on every pull answer): once.
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7fff, false), true).unwrap();
+        // Another kind, by pull only.
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7ffe, false), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while seen.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "reported: {:?}", seen.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(ANTI_ENTROPY * 2).await;
+        let mut got: Vec<(ServerId, PublicKey, u16)> =
+            seen.lock().unwrap().iter().map(|u| (u.server, u.author, u.code)).collect();
+        got.sort_by_key(|g| g.2);
+        let member = test_key(1).identity();
+        assert_eq!(got, [(server(), member, 0x7ffe), (server(), member, 0x7fff)], "once per kind");
+        // Never stored.
+        assert_eq!(receiver.state(&control).await.unwrap().count, 1);
+        for node in [receiver, sender, unbound] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
     /// T17 (SL S3/S4/S5). A member that moves to the new secret keeps
     /// syncing (S5: the logs move, peers bind again). A peer still on the old
     /// secret (an offline member, or the kicked one) gets exactly the
@@ -7973,6 +8309,98 @@ mod tests {
         tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
         assert_eq!(counts(&late).await, (0, 0));
         for node in [owner, member, straggler, late] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// GAP-27: a closed server is neither stored nor served. Its records,
+    /// heads and text leave store.db and store.db-wal; a peer that asks
+    /// afterwards gets nothing; a record pushed or pulled later isn't
+    /// stored again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_server_is_neither_stored_nor_served() {
+        use crate::testutil::{genesis, message, post, post_saying, test_key};
+        let secret = ServerSecret::from_bytes([40; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let dir = std::env::temp_dir().join(format!("sync-gap27-{}-closer", std::process::id()));
+        let (closer, _events) = test_node_at(dir.clone(), None, None, access(0)).await;
+        let port = port_of(&closer).await;
+        closer.open_server(server(), secret.clone()).unwrap();
+        closer.open_channel(server(), channel()).await.unwrap();
+        let marker = b"GAP27-MARKER-a-closed-servers-text";
+        let g = genesis();
+        let said = post_saying(1, &[g.id()], marker);
+        for record in [g.clone(), said.clone(), message(0, &[], 0)] {
+            closer.append(record).await.unwrap();
+        }
+        let peer = |name: &'static str, n: u8| {
+            let secret = secret.clone();
+            async move {
+                let node = test_node(name, None, Some(port), access(n)).await;
+                node.open_server(server(), secret).unwrap();
+                node.open_channel(server(), channel()).await.unwrap();
+                node
+            }
+        };
+        // A member takes everything (so nothing of ours is unsent), then goes.
+        let member = peer("gap27-member", 1).await;
+        eventually(&member, (2, 1), 30).await;
+        member.shutdown().await.unwrap();
+
+        let on_disk = |file: &str| {
+            let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
+            bytes.windows(marker.len()).any(|w| w == marker)
+        };
+        assert!(on_disk("store.db") || on_disk("store.db-wal"), "the marker was written");
+
+        closer.close_server(server()).unwrap();
+        eventually(&closer, (0, 0), 10).await;
+        let control = log_name(server(), Scope::Control);
+        assert!(closer.heads(&control).await.unwrap().is_empty());
+        // The text is gone from the db and the WAL (no reader holds it here;
+        // a busy wipe is retried every round: the store's own test).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while on_disk("store.db") || on_disk("store.db-wal") {
+            assert!(Instant::now() < deadline, "the marker is still in store.db or its WAL");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // Nobody gets it from us now, and a record of it isn't kept again.
+        let late = peer("gap27-late", 2).await;
+        assert!(closer.append(post(2, &[said.id()])).await.is_err(), "the log isn't open");
+        tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
+        assert_eq!(counts(&late).await, (0, 0), "a closed server is not served");
+        assert_eq!(counts(&closer).await, (0, 0));
+        for node in [closer, late] {
+            node.shutdown().await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GAP-27 (TL #261): a close waits for our own records of the server
+    /// that haven't left yet (a close published with no peer around); once
+    /// a peer took them, the server is purged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_waits_for_our_unsent_records_to_leave() {
+        use crate::testutil::{genesis, test_key};
+        let secret = ServerSecret::from_bytes([41; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let closer = test_node("gap27-alone", None, None, access(0)).await;
+        let port = port_of(&closer).await;
+        closer.open_server(server(), secret.clone()).unwrap();
+        // Nobody is around: the genesis is published to no one.
+        closer.append(genesis()).await.unwrap();
+        closer.close_server(server()).unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(counts(&closer).await, (1, 0), "held while it hasn't left");
+
+        let member = test_node("gap27-taker", None, Some(port), access(1)).await;
+        member.open_server(server(), secret.clone()).unwrap();
+        eventually(&member, (1, 0), 30).await;
+        eventually(&closer, (0, 0), 10).await;
+        for node in [closer, member] {
             node.shutdown().await.unwrap();
         }
     }

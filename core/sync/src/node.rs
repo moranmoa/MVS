@@ -2736,6 +2736,8 @@ impl Task {
             Ok(records) => debug!(logs = logs.len(), records, wal_wiped = !self.store.wipe_pending(), "closed a server"),
             Err(err) => warn!(%err, "purging a closed server failed"),
         }
+        // Its members no longer count as known for the dial park (TL on #718).
+        self.refresh_remembered_ids();
     }
 
     /// T17 (S3/S4): the old control handles of `server` served read-only

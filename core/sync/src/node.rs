@@ -126,9 +126,10 @@ const UNBOUND_REPROBE: Duration = Duration::from_secs(600);
 /// Most entries `empty_from` and `probed` each keep (security lead): peer IDs
 /// are free, so churned peers can't grow them; the oldest goes first.
 const MAX_T23_ENTRIES: usize = 10_000;
-/// T17 marker: (server, kind) pairs reported per run, in all (spam can't
-/// grow the set or the events past this).
-pub const MAX_UNKNOWN_KINDS: usize = 64;
+/// T17 marker (SL+TL N1): kinds reported per server per run. Per server,
+/// so a member of one server can never use up another server's reports;
+/// in all at most this many times the servers opened with their secret.
+pub const MAX_UNKNOWN_KINDS_PER_SERVER: usize = 4;
 /// T17: old secrets kept per server (the newest; a rotation is rare and
 /// each is kept 7 days).
 const MAX_PREVIOUS_SECRETS: usize = 8;
@@ -365,8 +366,8 @@ pub enum NodeEvent {
     /// opened with its secret, written by an author the read gate accepts as
     /// a member, and sent by a peer bound for that server. Never stored,
     /// forwarded or acked. At most once per (server, kind) per run, and at
-    /// most [`MAX_UNKNOWN_KINDS`] in all. The author is for the api's own
-    /// membership re-check, in memory only.
+    /// most [`MAX_UNKNOWN_KINDS_PER_SERVER`] kinds per server. The author is
+    /// for the api's own membership re-check, in memory only.
     UnknownRecord(records::UnknownRecord),
 }
 
@@ -904,7 +905,7 @@ impl Node {
             direct: HashMap::new(),
             parked: HashMap::new(),
             secrets: HashMap::new(),
-            unknown_kinds: HashSet::new(),
+            unknown_kinds: UnknownKinds::default(),
             #[cfg(any(test, feature = "test-util"))]
             test_raw: Vec::new(),
             frozen: HashMap::new(),
@@ -1743,6 +1744,32 @@ fn topic(wire: &str) -> gossipsub::IdentTopic {
     }
 }
 
+/// T17 marker: the kinds already reported this run, per server, each server
+/// capped at [`MAX_UNKNOWN_KINDS_PER_SERVER`] on its own.
+#[derive(Default)]
+struct UnknownKinds {
+    by_server: HashMap<ServerId, Vec<u16>>,
+}
+
+impl UnknownKinds {
+    /// Whether `code` in `server` would be reported: not seen yet, and the
+    /// server's own cap not reached.
+    fn may_report(&self, server: ServerId, code: u16) -> bool {
+        self.by_server
+            .get(&server)
+            .is_none_or(|kinds| !kinds.contains(&code) && kinds.len() < MAX_UNKNOWN_KINDS_PER_SERVER)
+    }
+
+    /// Notes a reported kind; how many `server` has now.
+    fn insert(&mut self, server: ServerId, code: u16) -> usize {
+        let kinds = self.by_server.entry(server).or_default();
+        if !kinds.contains(&code) {
+            kinds.push(code);
+        }
+        kinds.len()
+    }
+}
+
 /// A log of a server opened with its secret.
 struct Sealed {
     server: ServerId,
@@ -1881,7 +1908,7 @@ struct Task {
     /// Servers opened with their secret.
     secrets: HashMap<ServerId, ServerSecret>,
     /// T17 marker: (server, kind) pairs already reported this run.
-    unknown_kinds: HashSet<(ServerId, u16)>,
+    unknown_kinds: UnknownKinds,
     /// Tests only: raw bytes added to every pull answer for a log.
     #[cfg(any(test, feature = "test-util"))]
     test_raw: Vec<(String, Vec<u8>)>,
@@ -4621,22 +4648,22 @@ impl Task {
     /// `peer` is bound for it, and the read gate accepts the author as a
     /// member (a stranger's or a forged one never counts: `peek_unknown`
     /// already checked the signature). Once per (server, kind) per run, at
-    /// most [`MAX_UNKNOWN_KINDS`]. The log line has the kind and a count only.
+    /// most [`MAX_UNKNOWN_KINDS_PER_SERVER`] kinds per server. The log line
+    /// has the kind and a count only.
     fn note_unknown(&mut self, peer: PeerId, unknown: records::UnknownRecord) {
         let server = unknown.server;
         if self.sealing.get(&log_name(server, Scope::Control)).is_none() || !self.bound.contains_key(&(peer, server)) {
             return;
         }
-        let key = (server, unknown.code);
-        if self.unknown_kinds.contains(&key) || self.unknown_kinds.len() >= MAX_UNKNOWN_KINDS {
+        if !self.unknown_kinds.may_report(server, unknown.code) {
             return;
         }
         let Some(gate) = self.access.read_gate.as_ref() else { return };
         if !gate.may_read(&unknown.author, &self.store.control_log(server)) {
             return;
         }
-        self.unknown_kinds.insert(key);
-        debug!(code = unknown.code, kinds = self.unknown_kinds.len(), "a member's record of an unknown kind");
+        let kinds = self.unknown_kinds.insert(server, unknown.code);
+        debug!(code = unknown.code, kinds, "a member's record of an unknown kind");
         self.emit(NodeEvent::UnknownRecord(unknown));
     }
 
@@ -6896,6 +6923,9 @@ fn decode_page(log: &str, page: &[WireEntry]) -> Vec<Incoming> {
             WireEntry::Full(bytes) => match Record::decode(bytes) {
                 Ok(record) => (log_of(&record) == log).then_some(Incoming::Full(record)),
                 // T17 marker: reported (if it passes the checks), never stored.
+                // A newer peer sends it again in every answer for this log (we
+                // can't name it in `have`): one small record per pull, and the
+                // report itself goes out once (TL N2).
                 Err(_) => Record::peek_unknown(bytes)
                     .filter(|u| log_name(u.server, u.scope) == log)
                     .map(Incoming::Unknown),
@@ -7017,6 +7047,23 @@ mod tests {
     use super::*;
     use crate::testutil::{channel, message_chain, server};
     use crate::AcceptAll;
+
+    /// T17 marker (SL+TL N1): one server's junk never stops another server's
+    /// marker. Each server has its own cap; a repeat is never reported twice.
+    #[test]
+    fn one_servers_unknown_kinds_never_use_up_anothers() {
+        let (a, b) = (ServerId::from_bytes([1; 32]), ServerId::from_bytes([2; 32]));
+        let mut kinds = UnknownKinds::default();
+        for code in 0..MAX_UNKNOWN_KINDS_PER_SERVER as u16 {
+            assert!(kinds.may_report(a, 0x7000 + code));
+            kinds.insert(a, 0x7000 + code);
+        }
+        assert!(!kinds.may_report(a, 0x7fff), "server A's cap holds");
+        assert!(!kinds.may_report(a, 0x7000), "a kind is reported once");
+        assert!(kinds.may_report(b, 0x7000), "server B still reports");
+        assert_eq!(kinds.insert(b, 0x7000), 1);
+        assert!(!kinds.may_report(b, 0x7000));
+    }
 
     /// G-81 path order (#509 §2.4, decision (c)): LAN, direct, our circuit,
     /// a member's circuit last.

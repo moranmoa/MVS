@@ -174,6 +174,9 @@ fn link_peer(to: &DeviceLinkAddr) -> Result<PeerId, DeviceLinkError> {
 /// Pushed publications kept between two sync rounds; more are dropped (a
 /// member re-announces when it binds again).
 const INVITE_PUSH_QUEUE: usize = 1024;
+/// T17 marker: reports waiting for the core (the node already caps them per
+/// server; this only bounds memory if the core stops draining).
+const UNKNOWN_QUEUE: usize = 1024;
 
 impl SyncNetwork {
     /// Tests only: a direct (non-circuit) address this node listens on, with
@@ -330,11 +333,12 @@ impl SyncNetwork {
                     }
                     NodeEvent::Stored { .. } | NodeEvent::Lagged { .. } => true,
                     // T17 marker: the core re-checks the author and flags the
-                    // server (`take_unknown_records`). Bounded (the node also
-                    // caps it, per (server, kind)).
+                    // server (`take_unknown_records`). Bounded: the node
+                    // reports at most MAX_UNKNOWN_KINDS_PER_SERVER per server
+                    // per run, and the queue is drained every round.
                     NodeEvent::UnknownRecord(unknown) => {
                         let mut queue = unknowns.lock().expect("not poisoned");
-                        if queue.len() < sync::MAX_UNKNOWN_KINDS {
+                        if queue.len() < UNKNOWN_QUEUE {
                             queue.push(unknown);
                         }
                         true

@@ -43,14 +43,17 @@ fn relays(world: &World, server: &ServerSummary, n: u8) -> Vec<PublicKey> {
         .collect()
 }
 
-fn presence(members: &[PublicKey], buckets: u16, covered_ms: u64) -> RelayPresence {
-    RelayPresence {
-        relays: members.iter().map(|m| RelayStat { member: *m, current: true, buckets_present: buckets }).collect(),
-        covered_ms,
-    }
+/// One server's presence (#686): every relay current, present in
+/// `present` of `observed` buckets.
+fn presence(server: &ServerSummary, members: &[PublicKey], present: u16, observed: u16) -> RelayPresence {
+    let stats = members.iter().map(|m| RelayStat { member: *m, current: true, present_observed: present }).collect();
+    RelayPresence::from([(sid(server), ServerPresence { observed_buckets: observed, relays: stats })])
 }
 
-const DAY: u64 = 24 * 3600 * 1000;
+fn sid(server: &ServerSummary) -> ServerId {
+    ServerId::from_bytes(hex::decode(&server.id).unwrap().try_into().unwrap())
+}
+
 
 fn changes(peer: &Peer, server: &ServerSummary) -> Vec<Option<RelayHealth>> {
     peer.events
@@ -78,7 +81,7 @@ fn staff_see_the_last_tick_and_members_see_nothing() {
     let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
     member.core.join_server(&server.invite_link).unwrap();
     let six = relays(&world, &server, 6);
-    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    world.network.set_relay_presence(Some(presence(&server, &six, 144, 144)));
     owner.core.sync_now().unwrap();
     member.core.sync_now().unwrap();
 
@@ -92,7 +95,7 @@ fn staff_see_the_last_tick_and_members_see_nothing() {
     assert!(changes(&member, &server).is_empty());
 
     // Relays drop to 2 within the tick: nothing moves until the next one.
-    world.network.set_relay_presence(Some(presence(&six[..2], 144, DAY)));
+    world.network.set_relay_presence(Some(presence(&server, &six[..2], 144, 144)));
     owner.core.sync_now().unwrap();
     assert_eq!(owner.core.relay_health(&server.id).unwrap(), Some(health), "the last tick's value");
     assert!(changes(&owner, &server).is_empty(), "no event between ticks");
@@ -104,7 +107,7 @@ fn staff_see_the_last_tick_and_members_see_nothing() {
 
     // The member becomes an admin: on its next round it sees its snapshot
     // (a new tick is due for it here, so that is taken now).
-    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    world.network.set_relay_presence(Some(presence(&server, &six, 144, 144)));
     owner.core.grant_role(&server.id, &member_id, Role::Admin).unwrap();
     member.core.sync_now().unwrap();
     let theirs = member.core.relay_health(&server.id).unwrap().unwrap();
@@ -119,7 +122,7 @@ fn measuring_blocks_good_and_no_data_removes_the_chip() {
     sign_up(&owner, "Owner");
     let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
     let six = relays(&world, &server, 6);
-    world.network.set_relay_presence(Some(presence(&six, 144, DAY - 1)));
+    world.network.set_relay_presence(Some(presence(&server, &six, 35, 35)));
     owner.core.sync_now().unwrap();
     let health = owner.core.relay_health(&server.id).unwrap().unwrap();
     assert_eq!((health.colour, health.measuring), (RelayColour::Fair, true), "never good while measuring");
@@ -146,18 +149,18 @@ fn a_kicked_relay_does_not_count() {
     sign_up(&owner, "Owner");
     let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
     let six = relays(&world, &server, 6);
-    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    world.network.set_relay_presence(Some(presence(&server, &six, 144, 144)));
     owner.core.sync_now().unwrap();
     assert_eq!(owner.core.relay_health(&server.id).unwrap().unwrap().colour, RelayColour::Good);
     // SL on #667: sync may keep data on exactly the staff servers' members.
-    assert_eq!(world.network.relay_scope(), six.iter().copied().collect::<BTreeSet<_>>());
+    assert_eq!(world.network.relay_scope()[&sid(&server)], six.iter().copied().collect::<BTreeSet<_>>());
     owner.core.kick_member(&server.id, &hex::encode(six[0].as_bytes())).unwrap();
     advance(&world, TICK_MS);
     owner.core.sync_now().unwrap();
     let health = owner.core.relay_health(&server.id).unwrap().unwrap();
     assert_eq!(serde_json::to_value(health).unwrap()["countBucket"], 5);
     assert_eq!(health.colour, RelayColour::Fair);
-    assert!(!world.network.relay_scope().contains(&six[0]), "the kicked member leaves the scope");
+    assert!(!world.network.relay_scope()[&sid(&server)].contains(&six[0]), "the kicked member leaves the scope");
 }
 
 /// TL on #667: when a server closes, a chip that was showing goes at once
@@ -169,7 +172,7 @@ fn a_closed_server_drops_its_chip_at_once() {
     sign_up(&owner, "Owner");
     let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
     let six = relays(&world, &server, 6);
-    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    world.network.set_relay_presence(Some(presence(&server, &six, 144, 144)));
     owner.core.sync_now().unwrap();
     assert!(owner.core.relay_health(&server.id).unwrap().is_some());
     // The relays post a profile with the caps, so the close isn't held back.
@@ -200,7 +203,7 @@ fn signing_out_clears_the_presence_log() {
     sign_up(&owner, "Owner");
     let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
     let six = relays(&world, &server, 6);
-    world.network.set_relay_presence(Some(presence(&six, 144, DAY)));
+    world.network.set_relay_presence(Some(presence(&server, &six, 144, 144)));
     owner.core.sync_now().unwrap();
     assert_eq!(world.network.relay_presence_cleared(), 0);
     owner.core.sign_out(None, true).unwrap();
@@ -217,4 +220,29 @@ fn restoring_an_identity_clears_the_presence_log() {
     let before = world.network.relay_presence_cleared();
     peer.core.restore_identity(words.split(' ').map(String::from).collect()).unwrap();
     assert_eq!(world.network.relay_presence_cleared(), before + 1);
+}
+
+/// SL on #686: the scope is set before the read, so a server I just lost
+/// staff on isn't read that tick: no snapshot, and the chip goes.
+#[test]
+fn a_server_where_i_lost_staff_is_not_read() {
+    let world = World::new();
+    let (owner, admin) = (world.peer(), world.peer());
+    sign_up(&owner, "Owner");
+    let admin_id = sign_up(&admin, "Admin");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    admin.core.join_server(&server.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    owner.core.grant_role(&server.id, &admin_id, Role::Admin).unwrap();
+    let six = relays(&world, &server, 6);
+    world.network.set_relay_presence(Some(presence(&server, &six, 144, 144)));
+    admin.core.sync_now().unwrap();
+    assert!(admin.core.relay_health(&server.id).unwrap().is_some());
+    admin.events.take();
+    owner.core.revoke_role(&server.id, &admin_id).unwrap();
+    advance(&world, TICK_MS);
+    admin.core.sync_now().unwrap();
+    assert!(!world.network.relay_scope().contains_key(&sid(&server)), "out of the scope");
+    assert_eq!(admin.core.relay_health(&server.id).unwrap(), None);
+    assert_eq!(changes(&admin, &server), [None]);
 }

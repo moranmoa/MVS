@@ -49,7 +49,7 @@ pub use dispatch::NOT_YET;
 pub use gate::MemberGate;
 pub use ports::{
     CipherError, CipherOutcome, Clock, CollectingSink, EventSink, FixedClock, GroupCipher,
-    LoopbackNetwork, Network, Opened, OpenedSecret, PendingGroupKeys, Ports, Reach, RelayPresence, RelayStat, SharedSecrets,
+    LoopbackNetwork, Network, Opened, OpenedSecret, PendingGroupKeys, Ports, Reach, RelayPresence, RelayStat, ServerPresence, SharedSecrets,
     SystemClock,
 };
 pub use rekey::{JOIN_REKEY_BURST, JOIN_REKEY_REFILL_MS};

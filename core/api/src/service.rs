@@ -4368,7 +4368,7 @@ impl Inner {
         // read, in the same tick (TL on #684): sync answers nothing until its
         // scope is first set, so the first tick after a start isn't blank.
         let presence = if due {
-            let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
+            let mut scope: BTreeMap<ServerId, BTreeSet<PublicKey>> = BTreeMap::new();
             for server in self.db.servers()? {
                 if self.db.closed_at(server)?.is_some() {
                     continue;
@@ -4376,7 +4376,8 @@ impl Inner {
                 self.load(server)?;
                 let view = self.view(server)?;
                 if view.state.role(me) >= authority::Role::Admin {
-                    scope.extend(view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)));
+                    let members = view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)).copied().collect();
+                    scope.insert(server, members);
                 }
             }
             ports.network.set_relay_presence_scope(&scope);
@@ -4398,12 +4399,13 @@ impl Inner {
             let view = self.view(server)?;
             let staff = view.state.role(me) >= authority::Role::Admin;
             let before = self.relay_health.get(&server).copied();
-            // A snapshot is taken for every server, also where I'm not staff:
-            // if I become staff between ticks I see that last tick's value
-            // at once, never a fresh computation (SL), and none leaves the
-            // core while I'm not.
+            // Sync keeps data only on staff servers (#686), so a server where
+            // I'm not staff has no snapshot: if I become staff, its chip
+            // comes on my next tick, never from a fresh computation (SL).
             if due {
-                match &presence {
+                // Only a server sync has data for (a staff server in this
+                // tick's scope): one I just lost staff on isn't read (SL).
+                match presence.as_ref().and_then(|p| p.get(&server)) {
                     Some(p) => {
                         // Current members only, kicked ones out (as may_type and relay_role).
                         let members: BTreeSet<PublicKey> =

@@ -1778,7 +1778,9 @@ impl Core {
             if inner.view(server)?.state.server_icon == icon {
                 return inner.counted_summary(&*ports.cipher, server);
             }
-            inner.cap_gate(server, model::SERVER_META_CAP)?;
+            // #700 §3.2: server-meta-v1 no longer blocks (0.7.0 is required;
+            // an older core stalls on kinds 23/24 until it updates, and says
+            // so). `getUpdateNeeded` keeps it for owners' information.
             let now = ports.clock.now_ms();
             let key = format!("{KV_ICON_SET_PREFIX}{}", model::hex_id(server.as_bytes()));
             // Only setting an image is limited: an admin must be able to
@@ -1816,7 +1818,7 @@ impl Core {
             if inner.view(server)?.state.server_description.as_deref().unwrap_or("") == text {
                 return inner.counted_summary(&*ports.cipher, server);
             }
-            inner.cap_gate(server, model::SERVER_META_CAP)?;
+            // #700 §3.2: no server-meta-v1 gate (see `set_server_icon`).
             inner.publish_control(ports, server, &Action::ServerDescription { text: text.to_owned() })?;
             let summary = inner.counted_summary(&*ports.cipher, server)?;
             events.push(Event::ServerUpdated(summary.clone()));
@@ -2028,8 +2030,8 @@ impl Core {
     /// a channel's topic; an empty one (after trimming) clears it.
     /// `bad-request` unless it is one line of at most 256 code points that
     /// passes the strict name rule; `not-found` for an unknown or deleted
-    /// channel; `not-allowed` below admin; `update-needed` until every member
-    /// reads topics. The same topic again signs nothing. Never unread, a
+    /// channel; `not-allowed` below admin. Never `update-needed` (#700 §3.2:
+    /// `getUpdateNeeded(serverId, "channel-topic-v1")` is information only). The same topic again signs nothing. Never unread, a
     /// mention or a notification: only `channel.updated`.
     pub fn set_channel_topic(&self, channel_id: &str, topic: &str) -> CoreResult<Channel> {
         let topic = authority::channel_topic(topic).ok_or(ErrorCode::BadRequest)?;
@@ -2039,10 +2041,8 @@ impl Core {
             let mut inner = self.lock();
             inner.load_mine(server)?;
             inner.lifecycle_role(server, authority::Role::Admin)?;
+            // #700 §3.2: channel-topic-v1 no longer blocks (as server-meta-v1).
             let current = inner.view(server)?.state.topics.get(&channel).cloned();
-            if current.as_deref().unwrap_or("") != topic {
-                inner.cap_gate(server, model::TOPIC_CAP)?;
-            }
             current.as_deref().unwrap_or("") == topic
         };
         if !unchanged {
@@ -2804,8 +2804,6 @@ impl Core {
     ///   11th emoji of mine on this message;
     /// - `not-found`: no such message I can see, or it is deleted;
     /// - `not-allowed`: I may not write in that channel now;
-    /// - `update-needed`: another member's version can't read reactions
-    ///   (`getUpdateNeeded(serverId, "reactions-v1")` says who);
     /// - `rate-limited`: 30 reactions of mine in this channel within a
     ///   minute.
     pub fn react(&self, message_id: &str, emoji: &str, on: bool) -> CoreResult<()> {
@@ -2822,7 +2820,8 @@ impl Core {
             if !view.state.is_member(me) || view.is_kicked(&me) || view.state.closed.is_some() {
                 return Err(ErrorCode::NotAllowed.into());
             }
-            inner.cap_gate(server, model::REACTIONS_CAP)?;
+            // #700 §3.2: reactions-v1 no longer blocks (an older core stalls
+            // the channel on kind 21 until it updates, and says so).
             let cipher = &*ports.cipher;
             let shown = inner.shown(cipher, server, channel)?;
             let live: HashSet<RecordId> =

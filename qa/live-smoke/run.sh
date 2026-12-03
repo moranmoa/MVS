@@ -109,4 +109,9 @@ for s in $SIDES; do side "$s"; done
 for s in $SIDES; do docker wait "$P-$s" >/dev/null; done
 for s in $SIDES; do docker logs "$P-$s" 2>&1 | mask > "$rv/$s.log"; done
 for s in b a; do if [ -f "$rv/$s.log" ]; then cat "$rv/$s.log"; fi; done | grep -E "core |round |FAIL"
-if [ "$rdv" != "$rv" ]; then cp "$rdv"/rows-*.json "$rv"/ 2>/dev/null || true; fi
+# Across two machines: both sides' timings here, and this side's masked log
+# in the shared folder.
+if [ "$rdv" != "$rv" ]; then
+  cp "$rdv"/rows-*.json "$rv"/ 2>/dev/null || true
+  for s in $SIDES; do cp "$rv/$s.log" "$rdv/$s.log"; done
+fi

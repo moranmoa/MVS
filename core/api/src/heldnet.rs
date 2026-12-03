@@ -148,6 +148,14 @@ impl HeldNetwork {
     }
 }
 
+/// A send while held: nothing should reach here, since may_sign and the
+/// sync paths hold first (TL on #712). Dropped, logged, and a failure in
+/// debug builds.
+fn sent_while_held(what: &str) {
+    eprintln!("mvs-core: {what} while the launch gate holds; dropped");
+    debug_assert!(false, "{what} while the launch gate holds");
+}
+
 fn copy_previous(previous: &[PreviousSecret]) -> Vec<PreviousSecret> {
     previous
         .iter()
@@ -160,7 +168,7 @@ impl Network for HeldNetwork {
         self.with(|n| n.net_counters(), |_| Default::default())
     }
     fn publish(&self, record: &Record) {
-        self.with(|n| n.publish(record), |_| ())
+        self.with(|n| n.publish(record), |_| sent_while_held("publish"))
     }
     fn fetch(&self, server: ServerId) -> Vec<Record> {
         self.with(|n| n.fetch(server), |_| Vec::new())
@@ -277,16 +285,16 @@ impl Network for HeldNetwork {
         self.with(|n| n.relay_reachable(), |_| false)
     }
     fn put_backup(&self, tag: [u8; 32], blob: &[u8]) {
-        self.with(|n| n.put_backup(tag, blob), |_| ())
+        self.with(|n| n.put_backup(tag, blob), |_| sent_while_held("put_backup"))
     }
     fn fetch_backup(&self, tag: [u8; 32]) -> Vec<Vec<u8>> {
         self.with(|n| n.fetch_backup(tag), |_| Vec::new())
     }
     fn put_backup_to(&self, tag: [u8; 32], blob: &[u8], members: &[PublicKey]) {
-        self.with(|n| n.put_backup_to(tag, blob, members), |_| ())
+        self.with(|n| n.put_backup_to(tag, blob, members), |_| sent_while_held("put_backup_to"))
     }
     fn put_notice(&self, blob: &[u8]) {
-        self.with(|n| n.put_notice(blob), |_| ())
+        self.with(|n| n.put_notice(blob), |_| sent_while_held("put_notice"))
     }
     fn fetch_notices(&self, tag_n: [u8; 32]) -> Vec<Vec<u8>> {
         self.with(|n| n.fetch_notices(tag_n), |_| Vec::new())
@@ -384,8 +392,7 @@ mod tests {
     fn nothing_goes_out_while_held_and_settings_reach_the_node_on_attach() {
         let held = HeldNetwork::new();
         let key = SigningKey::from_bytes(&[7; 32]);
-        // Held: sends go nowhere, fetches find nothing.
-        held.put_backup([1; 32], b"x");
+        // Held: fetches find nothing.
         assert!(held.fetch(server(1)).is_empty());
         assert!(!held.relay_reachable());
         // Settings are kept, newest value each.
@@ -468,13 +475,21 @@ mod tests {
         assert_eq!(spy.log().len(), MAX_HELD_PRUNES, "the cap is kept and replayed");
     }
 
+    /// TL on #712: a send while held is a bug upstream; debug builds fail.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "put_notice while the launch gate holds")]
+    fn a_send_while_held_fails_in_debug() {
+        HeldNetwork::new().put_notice(b"notice");
+    }
+
     #[test]
     fn a_lock_while_held_forgets_the_key() {
         let held = HeldNetwork::new();
         held.unlock(&SigningKey::from_bytes(&[7; 32]));
         held.lock();
         let spy = Arc::new(Spy::default());
-        held.attach(spy.clone());
+        assert!(!held.attach(spy.clone()));
         assert!(spy.log().is_empty());
     }
 
@@ -485,14 +500,14 @@ mod tests {
         held.set_relay_presence_scope(&BTreeMap::from([(server(1), BTreeSet::new())]));
         held.clear_relay_presence();
         let spy = Arc::new(Spy::default());
-        held.attach(spy.clone());
+        assert!(!held.attach(spy.clone()));
         assert_eq!(spy.log(), ["clear-presence"], "the cleared scope is not replayed");
 
         let held = HeldNetwork::new();
         held.clear_relay_presence();
         held.set_relay_presence_scope(&BTreeMap::from([(server(1), BTreeSet::new())]));
         let spy = Arc::new(Spy::default());
-        held.attach(spy.clone());
+        assert!(!held.attach(spy.clone()));
         assert_eq!(spy.log(), ["clear-presence", "scope 1"]);
     }
 }

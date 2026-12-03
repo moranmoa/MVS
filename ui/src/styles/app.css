@@ -4186,6 +4186,97 @@ input.switch:disabled {
   margin-block-start: 0.5rem;
 }
 
+/* Relay health, the staff chip in the chat header (relay-health.md §2): a 28px pill
+   right before the members button. Each state has its own icon and word. */
+.relay-health-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.relay-health {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 1.75rem;
+  padding-inline: 0.625rem;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.relay-health .rh-icon {
+  flex: none;
+}
+
+.relay-health.rh-good {
+  color: var(--success);
+}
+
+.relay-health.rh-fair {
+  color: var(--warning-text);
+  background: var(--warning-bg);
+}
+
+/* No --danger-soft fill: --danger on it is 4.43:1 in the dark theme, under AA. */
+.relay-health.rh-low {
+  color: var(--danger);
+  border-width: 2px;
+}
+
+.relay-health.rh-measuring {
+  color: var(--text-muted);
+  border-style: dashed;
+}
+
+.relay-health .rh-narrow {
+  display: none;
+}
+
+.relay-health-tip {
+  position: absolute;
+  inset-block-start: calc(100% + 0.375rem);
+  inset-inline-end: 0;
+  z-index: 30;
+  width: max-content;
+  max-width: 18rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-s);
+  background: var(--bg-elevated);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.relay-health-tip[hidden] {
+  display: none;
+}
+
+/* Under 40rem: the icon and the bare number; under 30rem: the icon only. */
+@media (max-width: 40rem) {
+  .relay-health .rh-wide {
+    display: none;
+  }
+
+  .relay-health .rh-narrow {
+    display: inline;
+  }
+}
+
+@media (max-width: 30rem) {
+  .relay-health .rh-narrow {
+    display: none;
+  }
+
+  .relay-health {
+    padding-inline: 0.375rem;
+  }
+}
+
 /* update-required.md §2/§6: the download in main's 25 % steps; the fill moves
    only without reduced motion. */
 .update-required-progress {

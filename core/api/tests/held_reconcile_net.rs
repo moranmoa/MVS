@@ -71,10 +71,13 @@ fn a_server_closed_while_held_is_purged_once_the_node_attaches() {
     drop(net);
     std::thread::sleep(Duration::from_secs(1));
 
-    // The next start, held: the reconcile is kept, and "Gone" closes.
+    // The next start, held: the core's own reconcile (both servers kept) is
+    // kept. Then "Gone" closes the way a local close reaches the network
+    // (a G-77 age purge, say): `close_server`, nothing published (a send
+    // while held fails in debug builds, #712).
     let held = Arc::new(HeldNetwork::new());
     let core = open_core(held.clone());
-    core.close_server(&gone.id).unwrap();
+    held.close_server(sid(&gone));
     assert!(stored(&sync_dir, &gone) > 0, "nothing reaches store.db while held");
 
     // The launch check releases: the node starts and attaches.

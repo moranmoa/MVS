@@ -414,7 +414,7 @@ Every app now checks for updates before it syncs (`docs/design/always-required-u
    - A re-sign is the one case where `-NotRequired` is accepted, but don't use it: a body without the revocations would let a fresh install of an old version through.
 2. Check the summary: the new `expires` date, the same version and the same `revoked` list.
 
-**Reminders:** devops' CI check warns when the live manifest is under 5 days from expiry, and again at expiry (§1, SL E3). It's only a reminder: nothing ever signs automatically, and the key stays offline.
+**Reminders:** devops' CI check warns when the live manifest is under 5 days from expiry, and again at expiry (§1, SL E3: https://github.com/moranmoa/MVS/pull/700#issuecomment-7368737237). It's only a reminder: nothing ever signs automatically, and the key stays offline.
 - The daily **update manifest expiry** workflow (`.github/workflows/manifest-expiry.yml`) checks `update-alpha` and `update-beta` separately.
 - It fails when a channel has 5 days or less left, or is expired, missing, unsigned or for the wrong channel.
 - It also warns when a channel isn't signed by the pinned root's keys (`core/updater/trust/root.json`), or serves an older version than the newest published release, which means in-app updates never offered that release.
@@ -439,7 +439,8 @@ The design is in `docs/design/required-update.md`. Use a required release when o
   - Versions older than N update through the normal banner, and nothing forces them.
 - **Every release is required** (owner, 2026-12-03; `docs/design/always-required-update.md` §1). `publish-release.ps1` acts as if `-RequireFrom <its own version>` were given:
   - It runs `manifest-body.mjs --require-from N` on each channel's body, filling `revoked` with every published (non-draft) version below N. The summary lists what is revoked before you sign: check that list.
-  - `-RequireFrom M` (M below N) revokes less.
+  - `-RequireFrom M` (M below N) revokes less. It should be rare: every version from M up to N keeps syncing without updating, so use it only when you've decided those versions are safe to leave running.
+  - The script **stops** if the live version on a channel is newer than the tag: it never publishes an older build over a newer one.
   - `-NotRequired` is refused for a new version. It's accepted only when the version is already the live one on the channel (a re-publish).
 - **To publish one:**
   1. Build and sign as usual (steps 1–4).

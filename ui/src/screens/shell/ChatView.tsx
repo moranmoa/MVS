@@ -19,6 +19,7 @@ const utf8 = new TextEncoder();
 import { MemberNames, MessageList } from './MessageList';
 import { displayName } from './MemberList';
 import { ReportDialog, type ReportRequest } from './ReportDialog';
+import { RelayHealthChip } from './RelayHealth';
 
 const NO_MEMBERS: Member[] = [];
 
@@ -182,6 +183,7 @@ export function ChatView({
             )
           ))}
         <span className="spacer" />
+        <RelayHealthChip serverId={server.id} />
         <button
           type="button"
           className={`icon-button members-button ${membersOpen ? 'pressed' : ''}`}

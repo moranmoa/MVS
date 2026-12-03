@@ -585,21 +585,17 @@ struct PendingJoin {
 /// Events collected while the lock is held, emitted after it is released.
 type Events = Vec<Event>;
 
-/// T17: whether this release writes `SecretRotation` records; reading them
-/// is always on. **It flips only together with** (Tech Lead and Security
-/// Lead on #609, T17-W1):
-/// - S3/S4, sync serving and reading the old secret's frozen prefix from the
-///   kept previous secret; without it, a member offline during a rotation is
-///   stranded on the old secret;
-/// - S5, re-issued invites with the owner notice, and the backup and LAN
-///   beacon key following the rotation;
-/// - the release that requires updating (older cores refuse kind 25).
-///
-/// The const assertion below fails the build until this is revisited.
-const WRITE_SECRET_ROTATION: bool = false;
-// Tech Lead on #609: whoever flips it ships S3/S4 and S5 in the same change
-// and removes this line there.
-const _: () = assert!(!WRITE_SECRET_ROTATION, "S3/S4 and S5 must ship with the flip");
+/// T17-W1: this release writes `SecretRotation` records; reading them is
+/// always on. On since 0.7.0, which ships everything the flip waited for
+/// (Tech Lead and Security Lead on #609):
+/// - S3/S4 (#702): sync moves to a rotated secret and serves the old one's
+///   frozen prefix, so a member offline during a rotation catches up;
+/// - S5 (#630): re-issued invites with the owner notice, and the backup and
+///   LAN beacon key following the rotation;
+/// - a required release: 0.7.0 revokes every earlier version, so a 0.6.0
+///   core (which follows the secret but can't move its sync) stops at RU1's
+///   "update required" instead of stalling silently.
+const WRITE_SECRET_ROTATION: bool = true;
 
 /// T17 (Q2, Security Lead T17-W1): how long the secret a rotation replaced
 /// stays, sealed, for reading the old secret's frozen prefix.

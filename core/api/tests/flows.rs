@@ -910,7 +910,8 @@ fn a_kick_re_keys_the_channel() {
     let carol_id = carol.core.get_identity().unwrap().unwrap().id;
     owner.events.take();
     owner.core.kick_member(&server.id, &carol_id).unwrap();
-    assert_eq!(notices(&owner), [NoticeKind::EncryptionRenewed]);
+    // T17-W1: the kick also rotates the sync secret, so new invite links.
+    assert_eq!(notices(&owner), [NoticeKind::EncryptionRenewed, NoticeKind::InvitesReissued]);
     let after = owner.core.send_message(&channel, "after", None).unwrap();
 
     guest.core.sync_now().unwrap();
@@ -950,7 +951,8 @@ fn a_kick_re_keys_the_channel() {
     // The owner reads the kick and re-keys; then the guest can write again.
     owner.events.take();
     owner.core.sync_now().unwrap();
-    assert_eq!(notices(&owner), [NoticeKind::EncryptionRenewed]);
+    // T17-W1: as a rotator the owner also rotates the sync secret for it.
+    assert_eq!(notices(&owner), [NoticeKind::InvitesReissued, NoticeKind::EncryptionRenewed]);
     guest.core.sync_now().unwrap();
     guest.core.send_message(&channel, "back", None).unwrap();
     owner.core.sync_now().unwrap();

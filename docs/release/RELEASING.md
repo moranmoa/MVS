@@ -402,6 +402,12 @@ Every app now checks for updates before it syncs (`docs/design/always-required-u
 
 **The duty:** re-sign the live release **at least every 10 days**. That leaves 4 days of slack before expiry and 11 before anyone is cut off.
 
+**Every live channel, always (SL on #712):**
+- Both `update-alpha` (the app's "stable") and `update-beta` must always hold a signed, unexpired `manifest.json`.
+- A channel with no manifest ("not found") refreshes nothing, so every app on it goes to "Can't check for updates" 7 days after its last verified check.
+- So re-sign **both** channels, which is the script's default (`-Channels alpha,beta`). Never leave one out for long.
+- Before switching anyone to a new channel, publish a manifest there first.
+
 1. Re-run the publish script for the tag that is live, with nothing else: `.\.github\scripts\publish-release.ps1 -Tag vN`.
    - It restamps the body for 14 days and keeps the release required (the same `revoked` list).
    - It signs offline as usual and uploads the new `manifest.json` to each `update-<channel>`. There's no new build.

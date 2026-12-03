@@ -874,6 +874,40 @@ legend {
   flex: 1;
 }
 
+/* launch-update-check §1: the launch check, neutral (not the warning colours), one line, no buttons.
+   The spec's --bg-secondary is the sidebar surface here. */
+.banner.update-checking {
+  background: var(--bg-sidebar);
+  color: var(--text-muted);
+  border-block-end-color: var(--border);
+}
+
+.banner.update-checking p {
+  margin: 0;
+}
+
+/* Not the .banner > span stretch. */
+.banner.update-checking > .update-checking-spinner {
+  flex: none;
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .update-checking-spinner {
+    border-block-start-color: transparent;
+    animation: update-checking-spin 0.9s linear infinite;
+  }
+}
+
+@keyframes update-checking-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
 /* #577: the required-update banner; no close, no "later". */
 .banner.update-required {
   align-items: flex-start;

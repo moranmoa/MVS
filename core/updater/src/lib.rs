@@ -23,6 +23,7 @@ mod error;
 pub mod flags;
 pub mod relays;
 mod layout;
+pub mod launch;
 pub mod launcher;
 mod manifest;
 mod policy;
@@ -39,7 +40,7 @@ pub use layout::{
     read_state_file, save_state, write_atomic, UpdateDirs, UpdateLock, APP_EXE, LAUNCHER_EXE, MAX_STATE_FILE_BYTES,
 };
 pub use manifest::{
-    is_valid_name, Artifact, ManifestBody, SignatureEntry, SignedManifest, VerifiedManifest, FORMAT,
+    is_valid_name, Artifact, FreshnessProof, ManifestBody, SignatureEntry, SignedManifest, VerifiedManifest, FORMAT,
     MAX_CLOCK_SKEW_SECS, MAX_MANIFEST_BYTES, MAX_NOTES_BYTES, MAX_NOTES_LANGUAGES, MAX_SIGNATURES, MAX_VALIDITY_SECS,
     SIGNING_CONTEXT,
 };

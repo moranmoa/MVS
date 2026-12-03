@@ -20,6 +20,7 @@ mod devicelink;
 mod db;
 mod dispatch;
 mod gate;
+pub mod heldnet;
 pub mod invite_link;
 mod model;
 pub mod netdiag;

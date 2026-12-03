@@ -217,10 +217,22 @@ try {
     await call('undoKick', { serverId: s.id, userId: bId });
     result((await call('listRemovedMembers', { serverId: s.id })).length === 0, 'undoKick empties the removed list');
     result((await code(call('undoKick', { serverId: s.id, userId: bId }))) === 'not-allowed', 'undoKick for someone not removed is not-allowed');
-    put('undone', { link: s.inviteLink });
+    // G-53r (0.7.0): since #717 a kick rotates the secret and re-issues the
+    // invite, so the owner shares the CURRENT link; the pre-kick one is sent
+    // too, for the "old link → invalid, never removed" case.
+    const current = async () => (await call('listServers')).find((x) => x.id === s.id)?.inviteLink;
+    const link1 = await current();
+    log(`invite after the kick and undo: ${link1 === s.inviteLink ? 'unchanged' : 're-issued'}`);
+    put('undone', { link: link1, old: s.inviteLink });
     const t4 = Date.now();
     const back = await until(async () => (await call('listMembers', { serverId: s.id })).some((x) => x.id === bId) || null, 180_000);
-    result(!!back, 'after the undo the member rejoins with the invite', back ? secs(t4) : 'not within 180 s');
+    result(!!back, 'G-53r.1 after the undo the member rejoins with the current invite', back ? secs(t4) : 'not within 180 s');
+    // G-53r.3: a kept kick (no undo) still ends the rejoin with "removed".
+    await take('rejoin-checked', 300_000);
+    await call('kickMember', { serverId: s.id, userId: bId });
+    put('kicked-again', { link: await current() });
+    await take('kept-kick-checked', 300_000);
+    result(!(await call('listMembers', { serverId: s.id })).some((x) => x.id === bId), 'G-53r.3 a kept kick: the member is still out after trying the current invite');
 
     // G-78 app lock, core side (this device only).
     const AL = (a) => call('setAppLock', { method: 'passcode', idleMinutes: 5, lockOnSleep: true, ...a });
@@ -327,8 +339,51 @@ try {
     const gone = await until(async () => events.some((e) => e.event === 'server.removed' && e.payload?.serverId === s.id) || !(await call('listServers')).some((x) => x.id === s.id) || null, 90_000);
     log('after the kick:', JSON.stringify({ gone: !!gone, in: secs(t5), removedEvents: events.filter((e) => e.event === 'server.removed').map((e) => e.payload) }));
     put('saw-kick');
-    const { link: again } = await take('undone', 120_000);
-    log('rejoin ->', JSON.stringify(await call('joinServer', { link: again }).catch((e) => e.message)));
+    // A join is asynchronous: joinServer may answer "searching"; the final
+    // phase then comes as join.status for that link.
+    const FINAL = ['joined', 'invalid', 'age-blocked', 'removed', 'closed'];
+    const joinOutcome = async (link, timeout = 120_000) => {
+      const from = Date.now();
+      const first = await call('joinServer', { link }).catch((e) => ({ phase: `error ${e.message}` }));
+      if (FINAL.includes(first?.phase) || String(first?.phase).startsWith('error')) return { phase: first.phase, in: secs(from) };
+      const ev = await until(async () => events.find((e) => e.at >= from && e.event === 'join.status' && e.payload?.link === link && FINAL.includes(e.payload?.phase)) || null, timeout);
+      return { phase: ev ? ev.payload.phase : `none final in ${timeout / 1000} s (last ${first?.phase})`, in: secs(from) };
+    };
+    const { link: again, old } = await take('undone', 120_000);
+    // G-53r.2: the pre-kick link after the rotation: "invalid", never "removed".
+    const oldLink = async () => {
+      if (old && old !== again) {
+        const r2 = await joinOutcome(old);
+        result(r2.phase === 'invalid', 'G-53r.2 the old invite after the rotation says "invalid", never "removed"', `${r2.phase} in ${r2.in}`);
+      } else {
+        log('G-53r.2 skipped: the kick did not re-issue the invite (old link = current link)');
+      }
+    };
+    // G-53r.1: the current link after the undo: joined, and the server is mine again.
+    const currentLink = async () => {
+      const r1 = await joinOutcome(again);
+      const back = await until(async () => (await call('listServers')).some((x) => x.id === s.id) || null, 60_000);
+      result(r1.phase === 'joined' && !!back, 'G-53r.1 after the undo I rejoin with the current invite (the server is mine again)', `${r1.phase} in ${r1.in}; listed ${!!back}`);
+    };
+    // G53_CURRENT_FIRST=1: the current link first. A failed old-link attempt
+    // purges a stale local copy, which would hide G-53r-1 (stale log).
+    if (process.env.G53_CURRENT_FIRST === '1') {
+      await currentLink();
+      await oldLink();
+    } else {
+      await oldLink();
+      await currentLink();
+    }
+    put('rejoin-checked');
+    // G-53r.3: kicked again and kept out: the current link says "removed".
+    const { link: link3 } = await take('kicked-again', 120_000);
+    const t7 = Date.now();
+    await until(async () => !(await call('listServers')).some((x) => x.id === s.id) || null, 90_000);
+    log(`kicked again: out in ${secs(t7)}`);
+    const r3 = await joinOutcome(link3);
+    result(r3.phase === 'removed', 'G-53r.3 a kept kick: the current invite says "removed"', `${r3.phase} in ${r3.in}`);
+    put('kept-kick-checked');
+    log('join events:', JSON.stringify(events.filter((e) => /^join\.|^server\.(added|removed)/.test(e.event)).slice(-12).map((e) => ({ e: e.event, p: e.payload?.phase ?? null }))));
     put('done', { failed });
   }
 } catch (e) {

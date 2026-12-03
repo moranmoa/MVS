@@ -63,7 +63,8 @@ export function TopicDialog({
       onClose();
     } catch (e) {
       const code = isCoreError(e) ? e.code : null;
-      setError(code === 'update-needed' ? 'channel.topic.updateNeeded' : code === 'bad-request' ? 'channel.topic.invalid' : 'error.generic');
+      // 0.7.0 (#706): the topic isn't gated any more; a stray update-needed is a plain error.
+      setError(code === 'bad-request' ? 'channel.topic.invalid' : 'error.generic');
       setBusy(false);
     }
   };

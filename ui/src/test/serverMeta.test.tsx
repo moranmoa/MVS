@@ -96,7 +96,7 @@ describe('the G-51 editor', () => {
     expect(within(panel).queryByText('Changes saved')).toBeNull();
   });
 
-  it('update-needed shows who is on an older version, and nothing is saved', async () => {
+  it('0.7.0 (#706): a stray update-needed is a plain error, with no "older version" list, and nothing is saved', async () => {
     const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
     core.setServerDescription = vi.fn(async () => {
       throw { code: 'update-needed' };
@@ -106,8 +106,20 @@ describe('the G-51 editor', () => {
     await act(async () => {
       fireEvent.click(within(panel).getByRole('button', { name: 'Save' }));
     });
-    await waitFor(() => expect(within(panel).getByText(/older version of MVS/)).toBeTruthy());
+    await waitFor(() => expect(within(panel).getByRole('alert').textContent).toBe('Something went wrong. Please try again.'));
+    expect(panel.textContent).not.toMatch(/older version/);
     expect(within(panel).queryByText('Changes saved')).toBeNull();
+  });
+
+  it('0.7.0 (#706): with members on an older version, the description saves', async () => {
+    const core = new MockCore({ demo: true, speed: 0, simulateActivity: false, outdatedMembers: true });
+    const panel = await openGeneral(core);
+    fireEvent.change(within(panel).getByRole('textbox', { name: 'Description' }), { target: { value: 'Hello' } });
+    await act(async () => {
+      fireEvent.click(within(panel).getByRole('button', { name: 'Save' }));
+    });
+    expect(await within(panel).findByText('Changes saved')).toBeTruthy();
+    expect(panel.textContent).not.toMatch(/older version/);
   });
 
   it('while an update is required (#577): the form is read-only, with the reason, and nothing saves', async () => {

@@ -117,7 +117,8 @@ export function MessageList({
       core.react(m.id, emoji, on).catch((e) => {
         const code = isCoreError(e) ? e.code : null;
         store.showFlash(
-          code === 'bad-request' ? 'reactions.tooMany' : code === 'update-needed' ? 'reactions.updateNeeded' : code === 'rate-limited' ? 'reactions.slowDown' : 'error.generic',
+          // 0.7.0 (#706): reactions aren't gated any more; a stray update-needed is a plain error.
+          code === 'bad-request' ? 'reactions.tooMany' : code === 'rate-limited' ? 'reactions.slowDown' : 'error.generic',
         );
       });
     },

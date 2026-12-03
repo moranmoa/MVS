@@ -6,20 +6,26 @@
 //! then [`HeldNetwork::attach`]es it. Before that nothing exists to dial or
 //! gossip: sends are dropped, fetches find nothing, and the settings the
 //! core gives the network (unlock, servers to sync, invites to serve,
-//! relay-only, member relay, port map) are kept and handed to the node, in
-//! order, when it attaches. After that every call goes straight through.
+//! relay-only, member relay, port map, the startup reconcile, prunes) are
+//! kept and handed to the node, in order, when it attaches. After that every
+//! call goes straight through.
 //!
 //! A required update or `unverified` never attaches: the node never starts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use records::{PublicKey, Record, ServerId, SigningKey};
+use records::{PublicKey, Record, RecordId, ServerId, SigningKey};
 use zeroize::Zeroizing;
 
 use crate::ports::{
     DeviceLinkAddr, DeviceLinkError, DeviceLinkInbound, Network, PreviousSecret, Reach, RelayPresence,
 };
+
+/// Prunes kept while held (B6-p, SL on #712). Past it, the rest are
+/// dropped and [`HeldNetwork::attach`] says so: the caller re-prunes every
+/// stub the core holds.
+pub const MAX_HELD_PRUNES: usize = 4096;
 
 /// What the core told the network while held, newest value each.
 #[derive(Default)]
@@ -39,6 +45,15 @@ struct Kept {
     member_relay: Option<(bool, u32, bool)>,
     port_map: Option<bool>,
     quiet: bool,
+    /// GAP-27 (TL B1 on #720): the latest startup reconcile, the identity
+    /// tag and the servers to keep. A server closed while held leaves keep,
+    /// so the replayed reconcile purges it from store.db.
+    retain: Option<([u8; 32], BTreeSet<ServerId>)>,
+    /// B6-p (SL on #712): records pruned while held. The core never asks
+    /// again (its entry is a stub already), so each is replayed on attach.
+    pruned: BTreeSet<RecordId>,
+    /// More than [`MAX_HELD_PRUNES`] came: some were dropped.
+    pruned_overflow: bool,
 }
 
 enum State {
@@ -63,10 +78,13 @@ impl HeldNetwork {
     }
 
     /// Hands the kept settings to `net`, then goes live. Once only; a
-    /// second call is ignored.
-    pub fn attach(&self, net: Arc<dyn Network>) {
+    /// second call is ignored. True when prunes overflowed while held
+    /// ([`MAX_HELD_PRUNES`]): the caller re-prunes every stub
+    /// ([`crate::Core::reprune_stubs`]).
+    #[must_use = "an overflow needs Core::reprune_stubs"]
+    pub fn attach(&self, net: Arc<dyn Network>) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let State::Held(kept) = &mut *state else { return };
+        let State::Held(kept) = &mut *state else { return false };
         let kept = std::mem::take(&mut **kept);
         if let Some(on) = kept.relay_only {
             net.set_relay_only(on);
@@ -82,6 +100,13 @@ impl HeldNetwork {
         }
         for (server, previous) in &kept.previous {
             net.set_previous_secrets(*server, previous);
+        }
+        // After the opens: sync never purges a server that is open.
+        if let Some((identity, keep)) = &kept.retain {
+            net.retain_servers(identity, keep);
+        }
+        for id in &kept.pruned {
+            net.prune(*id);
         }
         for (handle, (server, publication, announce)) in &kept.invites {
             net.serve_invite(*server, *handle, publication, *announce);
@@ -102,6 +127,7 @@ impl HeldNetwork {
             net.set_quiet();
         }
         *state = State::Live(net);
+        kept.pruned_overflow
     }
 
     pub fn is_live(&self) -> bool {
@@ -161,7 +187,16 @@ impl Network for HeldNetwork {
         self.with(|n| n.wake(), |_| ())
     }
     fn prune(&self, id: records::RecordId) {
-        self.with(|n| n.prune(id), |_| ())
+        self.with(|n| n.prune(id), |k| {
+            if k.pruned.len() < MAX_HELD_PRUNES {
+                k.pruned.insert(id);
+            } else if !k.pruned.contains(&id) {
+                k.pruned_overflow = true;
+            }
+        })
+    }
+    fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+        self.with(|n| n.retain_servers(identity, keep), |k| k.retain = Some((*identity, keep.clone())))
     }
     fn serve_invite(&self, server: ServerId, handle: [u8; 32], publication: &[u8], announce: bool) -> bool {
         self.with(
@@ -215,6 +250,9 @@ impl Network for HeldNetwork {
         self.with(|n| n.close_server(server), |k| {
             k.servers.remove(&server);
             k.previous.remove(&server);
+            if let Some((_, keep)) = &mut k.retain {
+                keep.remove(&server);
+            }
         })
     }
     fn set_relay_only(&self, on: bool) {
@@ -326,6 +364,16 @@ mod tests {
         fn clear_relay_presence(&self) {
             self.push("clear-presence".into());
         }
+        fn set_previous_secrets(&self, server: ServerId, _previous: &[PreviousSecret]) {
+            self.push(format!("previous {}", server.as_bytes()[0]));
+        }
+        fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+            let keep: Vec<u8> = keep.iter().map(|s| s.as_bytes()[0]).collect();
+            self.push(format!("retain {} {keep:?}", identity[0]));
+        }
+        fn prune(&self, id: RecordId) {
+            self.push(format!("prune {}", id.as_bytes()[0]));
+        }
     }
 
     fn server(n: u8) -> ServerId {
@@ -354,7 +402,7 @@ mod tests {
         assert!(!held.is_live());
 
         let spy = Arc::new(Spy::default());
-        held.attach(spy.clone());
+        assert!(!held.attach(spy.clone()));
         assert!(held.is_live());
         assert_eq!(
             spy.log(),
@@ -367,8 +415,57 @@ mod tests {
         assert_eq!(spy.log()[5..], ["put_backup", "fetch"]);
         // A second attach changes nothing.
         let other = Arc::new(Spy::default());
-        held.attach(other.clone());
+        assert!(!held.attach(other.clone()));
         assert!(other.log().is_empty());
+    }
+
+    /// GAP-27 (TL B1, SL 2 on #712/#720): the startup reconcile while held
+    /// reaches the node once on attach, the latest one, with the same tag,
+    /// after the servers reopen; a server closed while held left its keep
+    /// set, so the node purges it. Live: straight through.
+    #[test]
+    fn a_reconcile_while_held_is_replayed_once_after_the_opens_without_a_closed_server() {
+        let held = HeldNetwork::new();
+        held.open_server(server(1), &[9; 32], &BTreeSet::new());
+        held.open_server(server(2), &[9; 32], &BTreeSet::new());
+        held.set_previous_secrets(server(1), &[]);
+        held.retain_servers(&[5; 32], &BTreeSet::from([server(9)]));
+        held.retain_servers(&[7; 32], &BTreeSet::from([server(1), server(2), server(3)]));
+        // A G-77 age purge (or any close) while held.
+        held.close_server(server(2));
+        let spy = Arc::new(Spy::default());
+        assert!(!held.attach(spy.clone()));
+        assert_eq!(spy.log(), ["open 1 0", "previous 1", "retain 7 [1, 3]"], "once, the latest, after the opens");
+        held.retain_servers(&[7; 32], &BTreeSet::new());
+        assert_eq!(spy.log().last().unwrap(), "retain 7 []");
+    }
+
+    /// B6-p (SL on #712): a prune while held isn't lost: the core never
+    /// asks again, so each id reaches the node on attach, once, after the
+    /// servers reopen. Past the cap, attach says so.
+    #[test]
+    fn prunes_while_held_are_replayed_on_attach_and_an_overflow_is_reported() {
+        let id = |n: u8| RecordId::from_bytes([n; 32]);
+        let held = HeldNetwork::new();
+        held.prune(id(4));
+        held.open_server(server(1), &[9; 32], &BTreeSet::new());
+        held.prune(id(3));
+        held.prune(id(4));
+        let spy = Arc::new(Spy::default());
+        assert!(!held.attach(spy.clone()));
+        assert_eq!(spy.log(), ["open 1 0", "prune 3", "prune 4"]);
+        held.prune(id(5));
+        assert_eq!(spy.log().last().unwrap(), "prune 5", "live: straight through");
+
+        let held = HeldNetwork::new();
+        for n in 0..=MAX_HELD_PRUNES as u32 {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&n.to_le_bytes());
+            held.prune(RecordId::from_bytes(bytes));
+        }
+        let spy = Arc::new(Spy::default());
+        assert!(held.attach(spy.clone()), "the overflow is reported");
+        assert_eq!(spy.log().len(), MAX_HELD_PRUNES, "the cap is kept and replayed");
     }
 
     #[test]

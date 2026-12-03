@@ -289,7 +289,10 @@ fn main() -> ExitCode {
                     }
                 };
                 let _ = started.set(net.clone());
-                held.attach(net.clone());
+                // B6-p: prunes past the held cap are re-done from the stubs.
+                if held.attach(net.clone()) {
+                    core.reprune_stubs();
+                }
                 start_net_threads(core, &net, voice_p2p);
                 if let Some(hints) = net.take_hints() {
                     core.run_sync_loop(&hints, stop);

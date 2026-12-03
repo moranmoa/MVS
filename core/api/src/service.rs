@@ -3515,6 +3515,24 @@ impl Core {
         self.ports.network.close_port_map();
     }
 
+    /// B6-p (SL on #712): asks sync to prune every record the core holds a
+    /// stub for. Only after more prunes came while the network was held
+    /// than it keeps ([`crate::heldnet::MAX_HELD_PRUNES`]); sync skips one
+    /// it pruned already.
+    pub fn reprune_stubs(&self) {
+        let result = self.run(|inner, ports, _| {
+            for server in inner.db.servers()? {
+                for stub in inner.db.stubs(server)? {
+                    ports.network.prune(stub.id());
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            eprintln!("mvs-core: re-pruning after the launch hold failed: {:?}", e.code);
+        }
+    }
+
     pub fn set_port_map(&self, on: bool) -> CoreResult<MemberRelay> {
         self.run(|inner, ports, _| {
             inner.db.set(KV_PORT_MAP, if on { b"on" } else { b"off" })?;

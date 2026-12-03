@@ -862,6 +862,18 @@ fn notices(peer: &Peer) -> Vec<NoticeKind> {
         .collect()
 }
 
+/// The notices as a set (TL N1 on #717): their order within one command
+/// or round is not part of the contract.
+fn notice_set(peer: &Peer) -> Vec<String> {
+    notice_set_of(&notices(peer))
+}
+
+fn notice_set_of(kinds: &[NoticeKind]) -> Vec<String> {
+    let mut set: Vec<String> = kinds.iter().map(|k| format!("{k:?}")).collect();
+    set.sort();
+    set
+}
+
 /// M2: a kick re-keys the channel, so the kicked member can't read what
 /// comes next and the others can still write. A kick nobody re-keyed for
 /// is re-keyed by the next moderator who reads it; a plain member is told
@@ -912,7 +924,8 @@ fn a_kick_re_keys_the_channel() {
     let carol_id = carol.core.get_identity().unwrap().unwrap().id;
     owner.events.take();
     owner.core.kick_member(&server.id, &carol_id).unwrap();
-    assert_eq!(notices(&owner), [NoticeKind::EncryptionRenewed]);
+    // T17-W1: the kick also rotates the sync secret, so new invite links.
+    assert_eq!(notice_set(&owner), notice_set_of(&[NoticeKind::EncryptionRenewed, NoticeKind::InvitesReissued]));
     let after = owner.core.send_message(&channel, "after", None).unwrap();
 
     guest.core.sync_now().unwrap();
@@ -952,7 +965,8 @@ fn a_kick_re_keys_the_channel() {
     // The owner reads the kick and re-keys; then the guest can write again.
     owner.events.take();
     owner.core.sync_now().unwrap();
-    assert_eq!(notices(&owner), [NoticeKind::EncryptionRenewed]);
+    // T17-W1: as a rotator the owner also rotates the sync secret for it.
+    assert_eq!(notice_set(&owner), notice_set_of(&[NoticeKind::InvitesReissued, NoticeKind::EncryptionRenewed]));
     guest.core.sync_now().unwrap();
     guest.core.send_message(&channel, "back", None).unwrap();
     owner.core.sync_now().unwrap();

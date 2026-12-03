@@ -60,9 +60,9 @@ jobs:
         working-directory: core
       # Tests that need a test-only hook (feature `test-hooks`, never in a
       # release build): G-48 report receiver, T17 secret rotation, the T17
-      # update-needed marker over real sync.
+      # update-needed marker and a secret rotation over real sync.
       - name: api test hooks
-        run: cargo test --release --locked -p api --features test-hooks --test reports --test secret_rotation --test unknown_record_net
+        run: cargo test --release --locked -p api --features test-hooks --test reports --test secret_rotation --test unknown_record_net --test secret_rotation_net
         working-directory: core
       # The required-update chain end to end, with a throwaway test key:
       # keygen -> manifest-body --require-from -> sign -> the core goes

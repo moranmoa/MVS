@@ -647,6 +647,95 @@ fn required_update_end_to_end() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// `core_in` that keeps its data (database and secrets) across a restart,
+/// as an update does.
+fn lasting_core(world: &World, dir: &std::path::Path, host: &Host, installed: &str, secrets: Arc<identity::MemoryStore>) -> Peer {
+    let dirs = UpdateDirs::new(dir.join("install"), dir.join("state"));
+    let h = host.clone();
+    let setup = UpdateSetup {
+        dirs,
+        core_data: dir.join("data"),
+        platform: PLATFORM.into(),
+        installed: v(installed),
+        baseline: Baseline::default(),
+        root: Some(TrustRoot::single(key(1).verifying_key()).unwrap()),
+        source: Arc::new(move |channel| {
+            Ok(Box::new(Fake { host: h.clone(), channel: channel.into() }) as Box<dyn UpdateSource>)
+        }),
+    };
+    let mut peer =
+        world.peer_with(secrets, Some(dir.join("core.db")), Arc::new(api::crypto::GroupKeysCipher::locked()));
+    peer.core = peer.core.with_updates(Updates::new(setup));
+    peer
+}
+
+/// T17-W1 with 0.7.0 required (#700 §3.1): a member still on a revoked
+/// version (a 0.6.0 core follows the new secret but can't move its sync)
+/// never stalls silently through a rotation. It is told `update-required`
+/// and syncs nothing; once updated, it moves to the new secret and reads
+/// what was sent after the rotation.
+#[test]
+fn a_revoked_member_is_told_to_update_through_a_rotation_and_catches_up_after() {
+    let dir = std::env::temp_dir().join(format!("mvs-api-t17-required-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("install")).unwrap();
+    fs::write(dir.join("install").join(APP_EXE), b"base").unwrap();
+    fs::create_dir_all(dir.join("data")).unwrap();
+    let world = World::new();
+    let host = Host::default();
+    let cipher = || Arc::new(api::crypto::GroupKeysCipher::locked());
+    let owner = world.peer_with(Arc::new(identity::MemoryStore::new()), None, cipher());
+    signed_up(&owner, "Owner");
+    let leaver = world.peer_with(Arc::new(identity::MemoryStore::new()), None, cipher());
+    signed_up(&leaver, "Leaver");
+    let secrets = Arc::new(identity::MemoryStore::new());
+    let old = lasting_core(&world, &dir, &host, "1.0.0", secrets.clone());
+    signed_up(&old, "Old");
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let channel = owner.core.list_channels(&server.id).unwrap().remove(0).id;
+    for peer in [&leaver, &old] {
+        peer.core.join_server(&server.invite_link).unwrap();
+    }
+    for peer in [&owner, &leaver, &old, &owner] {
+        peer.core.sync_now().unwrap();
+    }
+    let link_of = |peer: &Peer| peer.core.list_servers().unwrap().into_iter().find(|s| s.id == server.id).unwrap().invite_link;
+    let first_link = link_of(&old);
+
+    // The release that revokes the old version is out; the old core checks.
+    host.publish(required_release("alpha", &["1.0.0"]), "alpha");
+    old.events.take();
+    call(&old, "checkForUpdate").unwrap();
+    assert_eq!(required_events(&old), [Some("1.1.0".to_string())], "told, not silent");
+
+    // A kick rotates the secret; the owner writes under it.
+    let leaver_id = leaver.core.get_identity().unwrap().unwrap().id;
+    owner.core.kick_member(&server.id, &leaver_id).unwrap();
+    owner.core.sync_now().unwrap();
+    let rotations = |kind| world.network.fetch(records::ServerId::from_bytes(hex::decode(&server.id).unwrap().try_into().unwrap())).iter().filter(|r| r.kind() == kind).count();
+    assert!(rotations(records::Kind::SecretRotation) > 0, "no rotation written");
+    assert_ne!(link_of(&owner), first_link, "the owner moved to the new secret");
+    owner.core.send_message(&channel, "after the rotation", None).unwrap();
+
+    // The old core syncs nothing and keeps saying it must update.
+    old.core.sync_now().unwrap();
+    assert_eq!(link_of(&old), first_link, "a required core moved anyway");
+    assert_eq!(old.core.get_app_info().unwrap().update_required, Some(UpdateRequired { version: Some("1.1.0".into()) }));
+
+    // Updated (same data, newer version): it follows the rotation and reads on.
+    drop(old);
+    let updated = lasting_core(&world, &dir, &host, "1.1.0", secrets);
+    assert_eq!(updated.core.get_app_info().unwrap().update_required, None);
+    updated.core.sync_now().unwrap();
+    owner.core.sync_now().unwrap();
+    updated.core.sync_now().unwrap();
+    assert_eq!(link_of(&updated), link_of(&owner), "not on the new secret");
+    let bodies: Vec<String> = updated.core.get_messages(&channel, 0, 20).unwrap().messages.into_iter().map(|m| m.body).collect();
+    assert!(bodies.iter().any(|b| b == "after the rotation"), "{bodies:?}");
+    drop(updated);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ---- The launch gate (docs/design/always-required-update.md §2) ------------
 
 fn hold_events(peer: &Peer) -> Vec<Option<UpdateHold>> {

@@ -250,6 +250,11 @@ const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// doubling to 5 min.
 const DIAL_BACKOFF_MIN: Duration = Duration::from_secs(5);
 const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// Relay circuit denials (devops, 2026-12-03): after this many failed dials
+/// in a row, a peer is parked for [`DIAL_PARK_FOR`] (a gone peer the relay's
+/// DHT still hands out). A connection clears it.
+const DIAL_PARK_AFTER: u32 = 4;
+const DIAL_PARK_FOR: Duration = Duration::from_secs(30 * 60);
 /// Addresses kept per relayed peer for a direct upgrade (F2).
 const MAX_DIRECT_CANDIDATES: usize = 8;
 
@@ -797,7 +802,7 @@ impl Node {
         }
 
         let backoff: SharedBackoff =
-            Arc::new(Mutex::new(DialBackoff::new(DIAL_BACKOFF_MIN, DIAL_BACKOFF_MAX, MAX_TRACKED_PEERS)));
+            Arc::new(Mutex::new(DialBackoff::new(DIAL_BACKOFF_MIN, DIAL_BACKOFF_MAX, MAX_TRACKED_PEERS).park(DIAL_PARK_AFTER, DIAL_PARK_FOR)));
         let relay_addrs: Vec<Multiaddr> = relays.iter().map(|r| r.addr.clone()).collect();
         let mut swarm = build_swarm(key, relay_addrs, backoff.clone(), config.allow_lan).await?;
         // Member relays: the daily count survives restarts (the Tech Lead, #395).

@@ -64,6 +64,19 @@ describe("main's real update.gate (#727)", () => {
     expect(await screen.findByText('The update check worked. You can carry on as usual.')).toBeTruthy();
   });
 
+  it('TL: a hold for a reason this UI does not know stays read-only, like checking (fail closed)', async () => {
+    const { core } = await setup();
+    emit(core, 'update.gate', { ...MAIN, active: true, reason: 'paused' } as never);
+    expect(send().title).toBe('You can do this once the update check is done.');
+    emit(core, 'update.gate', MAIN as never);
+    expect(send().title).toBe('');
+  });
+
+  it("the mock's hold is shaped as main's (#727): active, phase 'none', required false", async () => {
+    const core = new MockCore({ demo: true, speed: 0, simulateActivity: false, unverified: true });
+    expect(await core.getUpdateGate()).toMatchObject({ required: false, active: true, phase: 'none', reason: 'unverified' });
+  });
+
   it('a checking hold that ends with nothing held: no toast, everything back', async () => {
     const { core } = await setup();
     emit(core, 'update.gate', { ...MAIN, active: true, reason: 'checking' } as never);
@@ -126,6 +139,8 @@ describe('"Can\'t check for updates" (§2)', () => {
     expect(within(b).getByRole('button', { name: 'Try again' }).className).toContain('primary');
     expect(within(b).getByRole('button', { name: 'Quit' })).toBeTruthy();
     expect(within(b).getByRole('link', { name: 'Download manually' }).getAttribute('href')).toBe('https://github.com/moranmoa/MVS/releases');
+    // UX: the ⚠ triangle, not the update icon (this state never says an update exists).
+    expect(b.querySelector(':scope > svg path')?.getAttribute('d')).toBe('M12 3.5 21.5 20h-19z');
     const details = b.querySelector('details')!;
     expect(details.textContent).toMatch(/^Details\s*Last successful check: ⁨November 24, 2026⁩$/);
   });

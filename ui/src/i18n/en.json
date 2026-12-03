@@ -703,7 +703,7 @@
   "relayHealth.measuring": "Checking…",
   "relayHealth.label": "Relays in this server: {count}, {state}",
   "relayHealth.hint": "How many members can relay connections right now. The more there are, the better the server works without the MVS relay.",
-  "relayHealth.measuringHint": "This computer is still collecting data. This takes about 6 hours with MVS running.",
+  "relayHealth.measuringHint": "This computer is still collecting data. This takes about 6\u00a0hours with MVS running.",
   "relayHealth.lowHint": "You can ask members to turn on relaying in Settings.",
   "portMap.hint": "MVS will ask your router to open one port so other members can reach you. Your home IP is then visible to the members you relay for.",
   "portMap.status.asking": "Asking your router…",

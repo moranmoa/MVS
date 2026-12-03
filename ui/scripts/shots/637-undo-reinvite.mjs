@@ -2,7 +2,8 @@ import { chat, page, shot } from './lib.mjs';
 
 // ---- 0.7.0 (G-53r): 637 ----
 // The re-worded join.invalid (not valid or no longer works; nothing about why),
-// then the owner's local toast after undoing a removal: send a current invite link.
+// then the owner's inline line in Removed accounts after an undo (UX #738:
+// not a toast, which would sit under the settings dialog).
 
 export default async function run() {
   for (const lang of ['he', 'en']) {
@@ -21,15 +22,16 @@ export default async function run() {
     await p.getByRole('button', { name: 'הגדרות השרת' }).click();
     await p.getByRole('tab', { name: 'חברים' }).click();
     const panel = p.getByRole('tabpanel');
-    await panel.getByRole('button', { name: 'הרחקה מהשרת' }).nth(1).click();
-    await p.getByRole('alertdialog').getByRole('button', { name: 'הרחקה', exact: true }).click();
-    await p.getByRole('alertdialog').waitFor({ state: 'detached' });
+    // Two removed, one undone: the line sits above the row that is left.
+    for (let i = 0; i < 2; i++) {
+      await panel.getByRole('button', { name: 'הרחקה מהשרת' }).nth(1).click();
+      await p.getByRole('alertdialog').getByRole('button', { name: 'הרחקה', exact: true }).click();
+      await p.getByRole('alertdialog').waitFor({ state: 'detached' });
+    }
     await p.getByRole('tab', { name: 'חשבונות שהורחקו' }).click();
     await p.locator('.removed-accounts .removed-undo').first().click();
-    await p.locator('.toast', { hasText: 'לינק הזמנה עדכני' }).waitFor();
-    // The toasts sit under the settings dialog; close it to show them.
-    await p.keyboard.press('Escape');
-    await p.getByRole('dialog').waitFor({ state: 'detached' });
+    await p.locator('.removed-reinvite').waitFor();
+    await p.mouse.move(1, 1);
     await p.waitForTimeout(250);
     await shot(p, '637-undo-kick-reinvite-he');
     await p.close();

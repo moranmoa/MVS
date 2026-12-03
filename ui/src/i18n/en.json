@@ -295,7 +295,7 @@
   "server.removed.empty": "No removed accounts.",
   "server.removed.undo": "Undo removal",
   "server.removed.undoFor": "Undo removal of \u2068{name}\u2069",
-  "kick.undo.reinvite": "To bring them back, send them a current invite link.",
+  "kick.undo.reinvite": "Removal undone. To bring them back, send them a current invite link.",
   "server.removed.showAll": "Show all {count}",
   "reports.empty": "No reports.",
   "reports.open": "{count, plural, =0 {Reports} other {Reports (#)}}",

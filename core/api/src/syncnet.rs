@@ -852,6 +852,13 @@ impl Network for SyncNetwork {
         }
     }
 
+    /// GAP-27 (part 2): `Node::retain_servers`.
+    fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+        if let Err(e) = self.node.retain_servers(*identity, keep.clone()) {
+            eprintln!("mvs-core: sync can't reconcile its store: {e}");
+        }
+    }
+
     /// T17 (S3/S4): the node serves each old secret's frozen prefix
     /// read-only (`Node::set_previous_secrets`); it keeps only their control
     /// handles. Expired ones were already left out by the core.

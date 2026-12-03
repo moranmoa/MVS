@@ -2928,6 +2928,88 @@ fn a_keychain_that_comes_up_after_the_core_is_used() {
     assert_eq!(core.get_identity().unwrap().unwrap().id, created.identity.id);
 }
 
+/// GAP-27 part 2 (TL guard rails, SL 6/7): the core asks sync to reconcile
+/// only once its identity is open and its servers loaded, with my
+/// identity's tag and the servers I still sync (not a closed one, not one
+/// I left). Never on a fresh profile, never while the keychain is locked
+/// (it does once it unlocks), never while a restore is bringing servers
+/// back.
+#[test]
+fn the_startup_reconcile_keeps_my_servers_and_never_runs_locked_or_restoring() {
+    let world = World::new();
+    let dir = std::env::temp_dir().join(format!("api-gap27-reconcile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let calls = || world.network.retained().len();
+    let sid = |s: &ServerSummary| ServerId::from_bytes(hex::decode(&s.id).unwrap().try_into().unwrap());
+
+    // A fresh profile reconciles nothing; signing up doesn't either.
+    let secrets = Arc::new(MemoryStore::new());
+    let path = dir.join("me.db");
+    let me = world.peer_with(secrets.clone(), Some(path.clone()), Arc::new(PendingGroupKeys));
+    let identity = sign_up(&me, "Me");
+    assert_eq!(calls(), 0, "a fresh profile reconciled");
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let kept = me.core.create_server("Kept", AgeRestriction::None).unwrap();
+    let closed = me.core.create_server("Closed", AgeRestriction::None).unwrap();
+    me.core.close_server(&closed.id).unwrap();
+    let left = owner.core.create_server("Left", AgeRestriction::None).unwrap();
+    me.core.join_server(&left.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    me.core.sync_now().unwrap();
+    me.core.leave_server(&left.id).unwrap();
+    drop(me);
+
+    // A restart: one reconcile, my tag, my one synced server.
+    let me = world.peer_with(secrets.clone(), Some(path.clone()), Arc::new(PendingGroupKeys));
+    let retained = world.network.retained();
+    assert_eq!(retained.len(), 1);
+    let key = PublicKey::from_bytes(hex::decode(&identity.id).unwrap().try_into().unwrap());
+    assert_eq!(retained[0].0, store_identity_tag(&key));
+    assert_eq!(retained[0].1, BTreeSet::from([sid(&kept)]), "not the closed one, not the left one");
+    drop(me);
+
+    // Locked at start (the keychain is down): nothing; once it is up: once.
+    let keyring = Arc::new(LateKeyring { up: true.into(), inner: MemoryStore::new() });
+    let late = || {
+        Core::open(
+            Config { db_path: Some(dir.join("late.db")), app_version: "test".into() },
+            Ports {
+                secrets: keyring.clone(),
+                network: world.network.clone(),
+                events: Arc::new(CollectingSink::new()),
+                clock: world.clock.clone(),
+                cipher: Arc::new(PendingGroupKeys),
+            },
+        )
+        .expect("the core starts")
+    };
+    let core = late();
+    core.create_identity(adult()).unwrap();
+    drop(core);
+    keyring.up.store(false, std::sync::atomic::Ordering::SeqCst);
+    let before = calls();
+    let core = late();
+    assert_eq!(calls(), before, "reconciled while locked");
+    keyring.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(core.get_identity().unwrap().is_some());
+    assert_eq!(calls(), before + 1, "not reconciled once unlocked");
+    drop(core);
+
+    // A restore still bringing servers back: never.
+    let restorer = Arc::new(MemoryStore::new());
+    let path = dir.join("restore.db");
+    let peer = world.peer_with(restorer.clone(), Some(path.clone()), Arc::new(PendingGroupKeys));
+    let words = identity::RecoveryPhrase::generate().words().join(" ");
+    peer.core.restore_identity(words.split(' ').map(String::from).collect()).unwrap();
+    drop(peer);
+    let before = calls();
+    let _peer = world.peer_with(restorer, Some(path), Arc::new(PendingGroupKeys));
+    assert_eq!(calls(), before, "reconciled mid-restore");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// T8-02 piece 4: a short link joins (the envelope fetched, opened and
 /// checked), junk under its handle doesn't stop a join (C3), a forged
 /// publication is refused (C1), and the envelope stops being served when

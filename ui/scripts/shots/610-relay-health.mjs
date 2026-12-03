@@ -1,8 +1,11 @@
 import { chat, page, shot, PHONE } from './lib.mjs';
 
 // ---- Relay health, the staff chip in the chat header (docs/ux/specs/relay-health.md §6): 610–614 ----
-// The demo stub: ?relayHealth=good|fair|low&relays=0..6&measuring=1 (6 is "6+").
-// Members see nothing (owner, Q2), so there's no 615.
+// The mock core's snapshot for servers I own: ?relayHealth=good|fair|low&relays=0..6&measuring=1 (6 is "6+").
+// Members see nothing (owner, Q2), so there's no 615. The frames:
+//   610-relay-health-good-he, 611-relay-health-fair-en-dark, 612-relay-health-low-he,
+//   613-relay-health-measuring-he (tooltip open),
+//   614-relay-health-narrow-he (600px: icon + number), 614-relay-health-narrow-phone-he (phone: icon only).
 
 const BASE = '?demo=1&still=1&update=999999';
 

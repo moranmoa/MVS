@@ -5,8 +5,7 @@
 
 import { useEffect, useId, useState, type KeyboardEvent } from 'react';
 import { useIntl } from 'react-intl';
-import type { Id } from '../../core/types';
-import { cleanRelayHealth, relayHealthSource, type RelayHealth } from '../../core/relayHealth';
+import { useCore, type Id, type RelayHealth } from '../../core';
 
 type HealthState = 'good' | 'fair' | 'low' | 'measuring';
 
@@ -16,25 +15,32 @@ export function healthState(h: RelayHealth): HealthState {
   return h.measuring ? 'measuring' : h.colour;
 }
 
-/** The core's value for this server, kept current by 'relayHealth.changed'; null is no chip. */
+/**
+ * The core's last-tick snapshot for this server, kept current by
+ * 'relayHealth.changed'; null is no chip. Both come through the sanitizer.
+ * The event isn't replayed, so it asks on every mount (path B unlock remounts).
+ */
 export function useRelayHealth(serverId: Id): RelayHealth | null {
+  const core = useCore();
   const [health, setHealth] = useState<RelayHealth | null>(null);
   useEffect(() => {
-    const source = relayHealthSource();
     let live = true;
     setHealth(null);
-    source.get(serverId).then(
-      (v) => live && setHealth(cleanRelayHealth(v)),
-      () => {},
-    );
-    const off = source.on((e) => {
-      if (live && e.serverId === serverId) setHealth(cleanRelayHealth(e.health));
+    // An older core has no relayHealth: no chip.
+    Promise.resolve()
+      .then(() => core.relayHealth(serverId))
+      .then(
+        (v) => live && setHealth(v ?? null),
+        () => {},
+      );
+    const off = core.on('relayHealth.changed', (e) => {
+      if (live && e.serverId === serverId) setHealth(e.health ?? null);
     });
     return () => {
       live = false;
       off();
     };
-  }, [serverId]);
+  }, [core, serverId]);
   return health;
 }
 
@@ -60,8 +66,9 @@ function HealthIcon({ state }: { state: HealthState }) {
     case 'low':
       return (
         <svg {...common} className="rh-icon">
-          <path d="M5.2 1h5.6L15 5.2v5.6L10.8 15H5.2L1 10.8V5.2z" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" />
-          <path d="m5.6 5.6 4.8 4.8m0-4.8-4.8 4.8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          {/* UX: an octagon (a stop sign), filled, so it never reads as good's circle. */}
+          <path d="M5.1 0.5h5.8l4.6 4.6v5.8l-4.6 4.6H5.1L0.5 10.9V5.1z" fill="currentColor" />
+          <path d="m5.6 5.6 4.8 4.8m0-4.8-4.8 4.8" stroke="var(--bg-main)" strokeWidth="1.8" strokeLinecap="round" />
         </svg>
       );
     case 'measuring':
@@ -91,6 +98,13 @@ function StaffChip({ health }: { health: RelayHealth & { countBucket: NonNullabl
   const word = intl.formatMessage({ id: `relayHealth.${state}` });
   const second = state === 'measuring' ? 'relayHealth.measuringHint' : state === 'low' ? 'relayHealth.lowHint' : null;
   const open = (hover || focus) && !dismissed;
+  // WCAG 1.4.13: Escape dismisses it while only hovered too (no focus on the chip).
+  useEffect(() => {
+    if (!open) return;
+    const onDocKey = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setDismissed(true);
+    document.addEventListener('keydown', onDocKey);
+    return () => document.removeEventListener('keydown', onDocKey);
+  }, [open]);
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Escape' && open) {
       e.stopPropagation();

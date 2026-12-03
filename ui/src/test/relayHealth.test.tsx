@@ -1,11 +1,11 @@
-// Relay health, the staff chip (docs/ux/specs/relay-health.md §1, §2), against the local stub.
+// Relay health, the staff chip (docs/ux/specs/relay-health.md §1, §2), on core.relayHealth (#667).
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
 import type { Settings } from '../app/settings';
 import { MockCore } from '../core/mock';
-import { cleanRelayHealth, relayHealthStub } from '../core/relayHealth';
+import { guardCore } from '../core/sanitize';
 
 vi.mock('../voice', () => ({
   useVoiceEngine: () => ({ ready: true, speaking: {}, peerFailed: {}, setMicMuted: () => {}, inputs: [], outputs: [], setInput: () => {}, setOutput: () => {}, inputLevel: () => 0, deafened: false, setDeafened: () => {}, volumes: {}, setVolume: () => {} }),
@@ -16,22 +16,24 @@ const he: Settings = { ...en, locale: 'he' };
 const HINT = 'How many members can relay connections right now. The more there are, the better the server works without the MVS relay.';
 
 afterEach(() => {
-  relayHealthStub.reset();
   vi.restoreAllMocks();
 });
 
+/** The open server's answer is `health` (any value: it goes through the sanitizer). */
 async function setup(health: unknown, settings = en) {
-  relayHealthStub.set('*', health, false);
+  const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
   const asked: string[] = [];
-  const get = relayHealthStub.get.bind(relayHealthStub);
-  vi.spyOn(relayHealthStub, 'get').mockImplementation((id) => {
+  vi.spyOn(core, 'relayHealth').mockImplementation(async (id) => {
     asked.push(id);
-    return get(id);
+    return (core as unknown as { relayHealthBy: Map<string, unknown> }).relayHealthBy.has(id)
+      ? ((core as unknown as { relayHealthBy: Map<string, unknown> }).relayHealthBy.get(id) as never)
+      : (health as never);
   });
-  render(<App core={new MockCore({ demo: true, speed: 0, simulateActivity: false })} initialSettings={settings} />);
+  render(<App core={core} initialSettings={settings} />);
   await screen.findByRole('textbox');
   await act(async () => {});
   return {
+    core,
     asked,
     chip: () => document.querySelector<HTMLElement>('.relay-health'),
     tip: () => document.querySelector<HTMLElement>('.relay-health-tip'),
@@ -39,17 +41,28 @@ async function setup(health: unknown, settings = en) {
 }
 const again = () => {
   document.body.innerHTML = '';
-  relayHealthStub.reset();
   vi.restoreAllMocks();
 };
 
 describe('the sanitizer', () => {
-  it('known values only; good while measuring, a bad bucket or a bad colour is no chip; unknown fields ignored', () => {
-    expect(cleanRelayHealth({ countBucket: '6+', colour: 'good', measuring: false })).toEqual({ countBucket: '6+', colour: 'good', measuring: false });
-    expect(cleanRelayHealth({ countBucket: 0, colour: 'low', measuring: true })).toEqual({ countBucket: 0, colour: 'low', measuring: true });
-    expect(cleanRelayHealth({ countBucket: null, colour: 'fair', measuring: false })?.countBucket).toBeNull();
+  it('known values only; good while measuring, a bad bucket or a bad colour is no chip; unknown fields ignored', async () => {
+    const core = new MockCore({ demo: true, speed: 0, simulateActivity: false });
+    const guarded = guardCore(core);
+    const [server] = await core.listServers();
+    const cleanRelayHealth = async (h: unknown) => {
+      core.simulateRelayHealth(server.id, h, false);
+      return guarded.relayHealth(server.id);
+    };
+    const events: unknown[] = [];
+    guarded.on('relayHealth.changed', (e) => events.push(e.health));
+    core.simulateRelayHealth(server.id, { countBucket: 4, colour: 'fair', measuring: false, relays: ['alice'] });
+    core.simulateRelayHealth(server.id, { countBucket: 3, colour: 'good', measuring: true });
+    expect(events).toEqual([{ countBucket: 4, colour: 'fair', measuring: false }, null]);
+    expect(await cleanRelayHealth({ countBucket: '6+', colour: 'good', measuring: false })).toEqual({ countBucket: '6+', colour: 'good', measuring: false });
+    expect(await cleanRelayHealth({ countBucket: 0, colour: 'low', measuring: true })).toEqual({ countBucket: 0, colour: 'low', measuring: true });
+    expect((await cleanRelayHealth({ countBucket: null, colour: 'fair', measuring: false }))?.countBucket).toBeNull();
     // Unknown fields are ignored and never copied (no per-relay data can reach the UI).
-    expect(cleanRelayHealth({ countBucket: 4, colour: 'fair', measuring: false, relays: ['alice'], next: 1 })).toEqual({ countBucket: 4, colour: 'fair', measuring: false });
+    expect(await cleanRelayHealth({ countBucket: 4, colour: 'fair', measuring: false, relays: ['alice'], next: 1 })).toEqual({ countBucket: 4, colour: 'fair', measuring: false });
     for (const bad of [
       { countBucket: 3, colour: 'good', measuring: true },
       { countBucket: 6, colour: 'fair', measuring: false },
@@ -59,7 +72,7 @@ describe('the sanitizer', () => {
       { colour: 'low', measuring: false },
       null,
       'good',
-    ]) expect(cleanRelayHealth(bad), JSON.stringify(bad)).toBeNull();
+    ]) expect(await cleanRelayHealth(bad), JSON.stringify(bad)).toBeNull();
   });
 });
 
@@ -109,7 +122,7 @@ describe('the staff chip', () => {
     fireEvent.focus(c);
     expect(tip()!.hidden).toBe(false);
     expect(tip()!.getAttribute('role')).toBe('tooltip');
-    expect(tip()!.textContent).toBe(HINT + 'This computer is still collecting data. The full picture takes a day.');
+    expect(tip()!.textContent).toBe(HINT + 'This computer is still collecting data. This takes about 6 hours with MVS running.');
     fireEvent.keyDown(c, { key: 'Escape' });
     expect(tip()!.hidden).toBe(true);
     fireEvent.blur(c);
@@ -117,8 +130,23 @@ describe('the staff chip', () => {
     fireEvent.mouseEnter(c.parentElement!);
     expect(tip()!.hidden).toBe(false);
     expect(c.parentElement!.contains(tip())).toBe(true);
+    // Escape while only hovered (no focus): dismissed too (WCAG 1.4.13), and back on the next hover.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(tip()!.hidden).toBe(true);
+    fireEvent.mouseLeave(c.parentElement!);
+    fireEvent.mouseEnter(c.parentElement!);
+    expect(tip()!.hidden).toBe(false);
     fireEvent.mouseLeave(c.parentElement!);
     expect(tip()!.hidden).toBe(true);
+  });
+
+  it("UX: low's icon is an octagon, never a circle (not colour alone)", async () => {
+    const { chip } = await setup({ countBucket: 1, colour: 'low', measuring: false });
+    const svg = chip()!.querySelector('svg')!;
+    expect(svg.querySelector('circle')).toBeNull();
+    const outline = svg.querySelector('path')!.getAttribute('d')!;
+    // Eight corners: M, then seven more points before z.
+    expect(outline.match(/[MLHVhvl]/g)!.length).toBe(8);
   });
 
   it('low adds the staff hint; good has the hint only', async () => {
@@ -132,19 +160,19 @@ describe('the staff chip', () => {
   });
 
   it("relayHealth.changed for this server updates it and null removes it; another server's event doesn't touch it", async () => {
-    const { chip, asked } = await setup({ countBucket: 4, colour: 'fair', measuring: false });
+    const { chip, asked, core } = await setup({ countBucket: 4, colour: 'fair', measuring: false });
     const serverId = asked.at(-1)!;
     expect(serverId).toBeTruthy();
     await act(async () => {
-      relayHealthStub.set(`${serverId}-other`, { countBucket: 0, colour: 'low', measuring: false });
+      core.simulateRelayHealth(`${serverId}-other`, { countBucket: 0, colour: 'low', measuring: false });
     });
     expect(chip()!.className).toContain('rh-fair');
     await act(async () => {
-      relayHealthStub.set(serverId, { countBucket: 0, colour: 'low', measuring: false });
+      core.simulateRelayHealth(serverId, { countBucket: 0, colour: 'low', measuring: false });
     });
     expect(chip()!.className).toContain('rh-low');
     await act(async () => {
-      relayHealthStub.set(serverId, null);
+      core.simulateRelayHealth(serverId, null);
     });
     expect(chip()).toBeNull();
   });
@@ -189,14 +217,14 @@ describe('the chip asks on mount and after an unlock', () => {
 
   it('after a path B unlock: asked again, and the answer given while locked (no event) shows', async () => {
     const b = lockBridge();
-    const { asked, chip } = await setup({ countBucket: 3, colour: 'fair', measuring: false });
+    const { asked, chip, core } = await setup({ countBucket: 3, colour: 'fair', measuring: false });
     const serverId = asked.at(-1)!;
     const before = asked.length;
     b.emit({ enabled: true, locked: true, pending: false, path: 'B', inCall: true });
     await screen.findByRole('dialog', { name: 'MVS is locked' });
     expect(chip()).toBeNull();
     // A tick while locked: the value changes, and no event reaches the page.
-    relayHealthStub.set(serverId, { countBucket: 1, colour: 'low', measuring: false }, false);
+    core.simulateRelayHealth(serverId, { countBucket: 1, colour: 'low', measuring: false }, false);
     b.emit({ enabled: true, locked: false, pending: false, path: null });
     await screen.findByRole('textbox', { name: /^Message / });
     await act(async () => {});

@@ -686,6 +686,20 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - **Sync (S3/S4, beacon):** `open_server` is called again with the new secret, and `Network::set_previous_secrets` gets every replaced secret still within its 7 days (`PreviousSecret`: the secret, the rotation record `R` that replaced it, until when), each round. Sync freezes each old secret at `R`'s causal past plus `R` (dev-sync). The sync side (dev-sync) moves topics, handles and the LAN beacon key to the new secret and reads the old ones' frozen prefixes, read-only.
     - **An admin, with the owner away (Security Lead Q1 on #609):** rotates for a leave once it is `ADMIN_LEAVE_ROTATE_MS` (24 h) old, plus a jitter of up to `ADMIN_LEAVE_JITTER_MS` (6 h) from its key and the server. The age counts from when this core first saw the Leave (kept in its database), never the leaver's own `ts`, which a modified client could date years ahead (Tech Lead on #630).
     - Still the sync side: S3/S4 in sync (dev-sync). Writing stays off until it lands.
+- Relay health (#638, UX spec `docs/ux/specs/relay-health.md`, #663):
+  - `relayHealth(serverId)` returns `{ countBucket: 0–5 | '6+', colour: 'good' | 'fair' | 'low', measuring }` or `null`.
+    - It's `null` for anyone below admin (SL condition 1, enforced here), with no relay data (no R1, or an older sync), or before the first tick.
+    - It's always the last tick's snapshot, never a fresh computation, so reopening a server can't bypass the tick (SL).
+  - **The count:** this server's current members (not me) whose relay offer sync holds now, capped at 6+.
+  - **The states:**
+    - good: at least 6 of them at ≥95% (137 of the last 144 ten-minute buckets);
+    - low: 0–2;
+    - fair: otherwise.
+    - measuring: sync's data covers under 24 h. It blocks only good, so good shows as fair.
+  - **The fixed tick (SL):** one read of `Network::relay_presence` per wall-clock 10-minute tick (the sync side is dev-sync's; no queries, RR3), and `relayHealth.changed { serverId, health }` to the owner and admins on that tick. Low shows on the next tick too.
+  - **A visibility change** between ticks, such as a role change, sends only the last snapshot, or `health: null` to someone who lost the role. Nothing fresher.
+  - No per-relay data ever leaves the core.
+  - **Collection scope (SL on #667):** each tick, the core sets `Network::set_relay_presence_scope` to the members (not kicked, not me) of the servers where I'm staff. Sync collects and keeps presence data only for them, drops it for anyone who leaves the scope, and an empty scope means nothing at all. It also deletes its log on sign-out. A closed server's snapshot is dropped.
 - `syncNow()`: test-only until `sync` drives updates. It shouldn't ship in
   the UI.
 

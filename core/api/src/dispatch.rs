@@ -580,6 +580,10 @@ impl Core {
                 let a: AgeRestrictionArgs = args(raw)?;
                 ok(self.set_age_restriction(&a.server_id, a.age_restriction))
             }
+            "relayHealth" => {
+                let a: ServerArg = args(raw)?;
+                ok(self.relay_health(&a.server_id))
+            }
             "countAgeAffected" => {
                 let a: AgeRestrictionArgs = args(raw)?;
                 ok(self.count_age_affected(&a.server_id, a.age_restriction))

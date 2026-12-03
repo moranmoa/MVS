@@ -81,6 +81,7 @@ fn names(events: &[Event]) -> Vec<&'static str> {
             Event::ServerRestoreChanged(_) => "serverRestore.changed",
             Event::DeviceLinkState(_) => "deviceLink.state",
             Event::DeviceAdded { .. } => "account.deviceAdded",
+            Event::RelayHealthChanged { .. } => "relayHealth.changed",
         })
         .collect()
 }

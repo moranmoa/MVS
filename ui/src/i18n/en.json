@@ -298,7 +298,7 @@
   "kick.undo.reinvite": "Removal undone. To bring them back, send them a current invite link.",
   "readmit.create": "Create a single-use link for \u2068{name}\u2069",
   "readmit.createAgain": "Create a new link for \u2068{name}\u2069",
-  "readmit.hint": "Only \u2068{name}\u2069 can join with this link, once. It works until {date}.",
+  "readmit.hint": "Only \u2068{name}\u2069 can join with this link, and only once. It works until \u2068{date}\u2069.",
   "readmit.usedUp": "\u2068{name}\u2069 used the link.",
   "readmit.expired": "The link expired before it was used.",
   "readmit.revoked": "The link was revoked.",

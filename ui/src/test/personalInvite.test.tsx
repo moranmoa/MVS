@@ -72,7 +72,7 @@ describe('GAP-29: a personal invite after an undo', () => {
     const { link } = await spy.mock.results[0]!.value;
     expect(await within(panel).findByText(link)).toBeTruthy();
     expect(within(panel).getByRole('button', { name: 'Copy' })).toBeTruthy();
-    const hint = [...panel.querySelectorAll('p')].find((p) => p.textContent?.startsWith(`Only ${iso(name)} can join with this link, once. It works until `));
+    const hint = [...panel.querySelectorAll('p')].find((p) => p.textContent?.startsWith(`Only ${iso(name)} can join with this link, and only once. It works until \u2068`));
     expect(hint).toBeTruthy();
     // Never the server's own link (CONFORMANCE: createPersonalInvite).
     expect((await core.listServers()).find((s) => s.id === server.id)!.inviteLink).toBe(before);

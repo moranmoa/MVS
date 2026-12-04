@@ -236,11 +236,11 @@ fn a_member_let_back_rejoins_through_its_personal_invite() {
 }
 
 /// RA-7: the returner never reads a message from the kicked window. It
-/// fails today: the join re-key seals the channel's current epoch to the
-/// returner, and that epoch covers the kicked window (reported to the
-/// manager and SL with GAP-29 PR 2; the fix belongs to the key rotation).
+/// failed before #755's rule: the owner's LM-2 re-seal for the re-join
+/// re-sealed the kicked-window message under the current epoch (passing
+/// with the re-seal off confirmed it). The join re-key's fresh epoch was
+/// never the leak.
 #[test]
-#[ignore = "RA-7 gap: the join re-key hands the returner the kicked-window epoch"]
 fn a_returner_never_reads_the_kicked_window() {
     readmit("kicked-window", true);
 }

@@ -2304,6 +2304,148 @@ fn concurrent_edits_to_plain_re_seal_nothing_to_a_minor() {
     assert_eq!(edits_in(&world, &server), 0, "fail closed: nothing re-sealed from that channel");
 }
 
+/// The messages `author` re-sealed (the targets of its `MessageEdit`s).
+fn resealed_by(world: &World, server: ServerId, author: PublicKey) -> Vec<RecordId> {
+    world
+        .network
+        .fetch(server)
+        .into_iter()
+        .filter(|r| r.kind() == Kind::MessageEdit && r.author() == author)
+        .filter_map(|r| r.body().get(..32).map(|t| RecordId::from_bytes(t.try_into().unwrap())))
+        .collect()
+}
+
+/// The first message `author` sent at or after `at` (the test clock).
+fn message_from(world: &World, server: ServerId, author: PublicKey, at: u64) -> RecordId {
+    world
+        .network
+        .fetch(server)
+        .into_iter()
+        .filter(|r| r.kind() == Kind::Message && r.author() == author && r.ts() >= at)
+        .min_by_key(|r| r.ts())
+        .expect("a message")
+        .id()
+}
+
+/// A hand-signed `Join` of `server` by `key` through its own link, with
+/// every control record so far in its deps.
+fn signed_join(world: &World, server: &ServerSummary, key: &records::SigningKey, seq: u64, ts: u64) -> records::Record {
+    let id = server_key(server);
+    let invite = {
+        let link = server.invite_link.trim_start_matches("mvs://join/");
+        RecordId::from_bytes(hex::decode(link.split('/').nth(1).unwrap()).unwrap().try_into().unwrap())
+    };
+    let mut deps: BTreeSet<RecordId> =
+        world.network.fetch(id).iter().filter(|r| r.scope() == Scope::Control).map(|r| r.id()).collect();
+    deps.insert(invite);
+    authority::sign_control(key, id, seq, deps.into_iter().collect(), ts, &authority::Action::Join { invite }).unwrap()
+}
+
+fn now(world: &World) -> u64 {
+    *world.clock.0.lock().unwrap()
+}
+
+/// GAP-29 RA-7 (Security Lead, #755): a returner (kicked, let back with
+/// `undoKick`, joined again) never gets the LM-2 re-seal of a message from
+/// its kicked window, though it sits inside LM-2's window; a message the
+/// owner sent after the undo still is re-sealed for it. `backdate`: a
+/// modified client dates its re-join 4 min before the kicked-window message
+/// to widen the window; the rule follows the log, not `Join.ts`.
+fn a_returner_gets_no_re_seal_from_its_kicked_window(backdate: bool) {
+    let world = World::new();
+    let (owner, server, channel) = keyed_server(&world, "Back");
+    let id = server_key(&server);
+    let owner_key = PublicKey::from_bytes(hex::decode(&server.owner_id).unwrap().try_into().unwrap());
+    let returner = records::SigningKey::from_bytes(&[93; 32]);
+    let returner_id = hex::encode(returner.verifying_key().to_bytes());
+    world.network.publish(&signed_join(&world, &server, &returner, 1, now(&world)));
+    owner.core.sync_now().unwrap();
+    advance(&world, 120_000);
+
+    owner.core.kick_member(&server.id, &returner_id).unwrap();
+    let out_at = now(&world);
+    owner.core.send_message(&channel, "said while you were out", None).unwrap();
+    advance(&world, 100);
+    owner.core.undo_kick(&server.id, &returner_id).unwrap();
+    let back_at = now(&world);
+    owner.core.send_message(&channel, "after the undo", None).unwrap();
+    let ts = if backdate {
+        advance(&world, 5 * 60_000);
+        out_at - 4 * 60_000
+    } else {
+        advance(&world, 100);
+        now(&world)
+    };
+    // The re-join, before the owner has seen it.
+    world.network.publish(&signed_join(&world, &server, &returner, 2, ts));
+    for _ in 0..2 {
+        advance(&world, 100);
+        owner.core.sync_now().unwrap();
+    }
+    let resealed = resealed_by(&world, id, owner_key);
+    assert!(resealed.contains(&message_from(&world, id, owner_key, back_at)), "LM-2 still re-seals what came after the undo");
+    assert!(!resealed.contains(&message_from(&world, id, owner_key, out_at)), "never the kicked window");
+}
+
+#[test]
+fn a_returner_gets_no_re_seal_from_its_kicked_window_through_lm2() {
+    a_returner_gets_no_re_seal_from_its_kicked_window(false);
+}
+
+#[test]
+fn a_returner_with_a_backdated_join_gets_no_re_seal_from_its_kicked_window() {
+    a_returner_gets_no_re_seal_from_its_kicked_window(true);
+}
+
+/// RA-7, criteria 5 and 6 (#755): a member who wrote without having seen
+/// the owner's undo (concurrent with the lifting Unban) never re-seals that
+/// message for the returner; what it wrote after seeing the undo it does.
+/// The member keeps the kicked-window message it read.
+#[test]
+fn a_message_concurrent_with_the_undo_is_never_re_sealed_for_the_returner() {
+    let world = World::new();
+    let (owner, server, channel) = keyed_server(&world, "Race");
+    let id = server_key(&server);
+    let returner = records::SigningKey::from_bytes(&[94; 32]);
+    let returner_id = hex::encode(returner.verifying_key().to_bytes());
+    world.network.publish(&signed_join(&world, &server, &returner, 1, now(&world)));
+    let member =
+        world.peer_with(Arc::new(MemoryStore::new()), None, Arc::new(api::crypto::GroupKeysCipher::locked()));
+    let member_id = sign_up(&member, "Member").id;
+    member.core.join_server(&server.invite_link).unwrap();
+    let member_key = PublicKey::from_bytes(hex::decode(member_id).unwrap().try_into().unwrap());
+    owner.core.sync_now().unwrap();
+    member.core.sync_now().unwrap();
+    advance(&world, 120_000);
+
+    owner.core.kick_member(&server.id, &returner_id).unwrap();
+    owner.core.send_message(&channel, "said while you were out", None).unwrap();
+    advance(&world, 100);
+    member.core.sync_now().unwrap();
+    let read = |peer: &Peer| shown_messages(peer, &channel).into_iter().map(|m| m.body).collect::<Vec<_>>();
+    assert!(read(&member).iter().any(|b| b == "said while you were out"));
+
+    owner.core.undo_kick(&server.id, &returner_id).unwrap();
+    // The member hasn't seen the undo: its deps don't reach it.
+    let racing_at = now(&world);
+    member.core.send_message(&channel, "racing the undo", None).unwrap();
+    advance(&world, 100);
+    member.core.sync_now().unwrap();
+    let after_at = now(&world);
+    member.core.send_message(&channel, "after seeing the undo", None).unwrap();
+    advance(&world, 100);
+    world.network.publish(&signed_join(&world, &server, &returner, 2, now(&world)));
+    for _ in 0..3 {
+        advance(&world, 100);
+        owner.core.sync_now().unwrap();
+        member.core.sync_now().unwrap();
+    }
+    let resealed = resealed_by(&world, id, member_key);
+    assert!(resealed.contains(&message_from(&world, id, member_key, after_at)), "re-sealed once it saw the undo");
+    assert!(!resealed.contains(&message_from(&world, id, member_key, racing_at)), "never one concurrent with the undo");
+    assert!(read(&member).iter().any(|b| b == "said while you were out"), "the member keeps its history");
+}
+
 /// LM-2, the D30 bound (SL): an honest Join gets only messages from at
 /// most 60 s before it; older ones, though they don't reach the Join, stay
 /// closed. A message I edited before seeing the Join isn't re-sealed (TL).

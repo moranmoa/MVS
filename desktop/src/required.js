@@ -93,6 +93,7 @@ const NOT_READ_ONLY = Object.freeze(
     'leaveServer',
     'closeServer',
     'createInvite',
+    'createPersonalInvite',
     'revokeInvite',
     'sendMessage',
     'editMessage',

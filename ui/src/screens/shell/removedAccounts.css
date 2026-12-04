@@ -67,3 +67,16 @@
 .removed-reinvite .icon {
   flex: none;
 }
+
+/* GAP-29: the undo line and the personal invite, set apart from the rows below. */
+.removed-readmit {
+  padding-block-end: 0.75rem;
+  border-block-end: 1px solid var(--border);
+}
+.personal-invite > button {
+  justify-self: start;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}

@@ -74,6 +74,8 @@ export function createCore(search = typeof location !== 'undefined' ? location.s
     launchOutcome: params.get('launchOutcome') === 'unverified' ? 'unverified' : undefined,
     unverified: params.has('unverified'),
     unverifiedRetry: (['fail', 'ok', 'hang'] as const).find((x) => x === params.get('unverifiedRetry')),
+    // GAP-29: ?personalInviteUse=<ms>: a personal invite is used that long after it's made.
+    personalInviteUseMs: params.has('personalInviteUse') ? Number(params.get('personalInviteUse')) || 0 : undefined,
     // Relay health: ?relayHealth=good|fair|low&relays=0..6&measuring=1 (6 is "6+").
     relayHealth: relayHealthParam(params),
     requiredInCallMs: params.has('requiredInCall') ? Number(params.get('requiredInCall')) || 0 : undefined,

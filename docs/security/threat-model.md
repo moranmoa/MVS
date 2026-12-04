@@ -511,17 +511,14 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 
 **What a returner gets**
 - **RA-7, keys from now on only.** K gets the current sync secret (from the link), then the channel keys through the normal join re-key (`KeyRotation` `Add` by a moderator, GAP-26, #517). K never gets a previous sync secret, a frozen-prefix handle, or any channel epoch key from before the re-join. Messages from the kicked window are never re-sealed for K.
-  - **Open gap, P2 (found by #754's two-node test, already on 0.7.0 with any current invite after `undoKick`).** A returner reads a message sent during the kicked window (`a_returner_never_reads_the_kicked_window`, ignored).
-    - Likely cause: the LM-2 re-seal (GAP-26 (D), `reseal_server`). Each sender re-seals its own messages with `ts ≥ Join.ts − 60 s` that don't reach the Join, and a kicked-window message qualifies. The joiner sets `Join.ts`, so backdating it gets up to 10 min of each sender's kicked-window messages. It is bounded: it needs the owner's `Unban`, and it's per sender.
-    - Fix rule: for a joiner whose key has an accepted `Kick` in the log, re-seal only messages whose `auth_deps` reach the accepted `Unban` that lifted the latest kick (sent knowing K was let back). A kicked-window message, or one concurrent with that unban, is never re-sealed.
-    - If the channel epoch also leaks (the Tech Lead's call on #754), a returner's join re-key starts a **new** epoch instead of an `Add` to the current one.
-    - Acceptance:
-      - the returner can't decrypt any kicked-window message, including with a backdated `Join.ts`;
-      - members keep their history;
-      - a new joiner who was never kicked keeps the LM-2 re-send unchanged;
-      - a new epoch for a returner never wraps a previous epoch key to them;
-      - the cause is confirmed first (the test passes with re-seal off).
-    - Owner: dev-identity.
+  - **✔ Kicked-window gap, P2, fixed in #756 (78faba9).** It was found by #754's two-node test and had been on 0.7.0 with any current invite after `undoKick`: a returner read a message sent during the kicked window.
+    - Cause (confirmed by switching the re-seal off): the LM-2 re-seal (GAP-26 (D), `reseal_server`), not the channel epoch. The join re-key already rotates to a fresh epoch (`prev` is only a link), so no older epoch key reaches a returner.
+    - The rule as built: a message is re-sealed only if, for **every** accepted kick of every **current member**, its `auth_deps` reach an accepted `Unban` of that key with that kick in its past (sent knowing the key was let back).
+      - Kicked-window messages and messages concurrent with the lifting unban are never re-sealed.
+      - The rule reads the log, not the clock, so a backdated `Join.ts` changes nothing.
+      - It applies to every current returner, not only this Join's author, because a re-seal is readable by every current reader.
+    - **Residual (availability only, Tech Lead's note):** while a returner is a member, a never-kicked joiner gets a narrower LM-2 re-send. Messages from that returner's kicked window, or concurrent with its unban, are re-sealed for nobody. This matters only within LM-2's 10 minutes after an undo, and never costs confidentiality.
+    - Tests: `rejoin_net::a_returner_never_reads_the_kicked_window` (two real nodes, no longer ignored), and three `flows` tests: kicked window, backdated Join, and concurrent with the undo vs. after it.
 - **RA-8, pre-join history is the same as for any new joiner.** That is the LM-2 re-send (own messages, at most 10 min before the Join, ≤ 50 per channel) and, if the owner decides D30 option 2, its history link. There's nothing extra for a returner. K's own pre-kick copy was purged on the kick (GAP-27), and the app doesn't restore it. 18+ rules apply as for a new joiner (B7, #616).
 - **RA-9, M keeps what M still has.** M wasn't removed, so nothing was purged. After joining with the current link, M moves to the current secret. M's local history stays, and the next join re-key covers M's channels. M gets no epoch keys M wasn't already sealed for.
 

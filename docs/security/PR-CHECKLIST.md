@@ -11,9 +11,13 @@ trusted until it has been decoded, verified and authorised.**
 
 ## 1. Every PR
 
+- [ ] Changes to another owner's paths go through that owner (`docs/BOARD.md`,
+      File ownership).
 - [ ] No secrets, IPs, hostnames, `.env` files, keys or real recovery words in
       code, tests, fixtures, logs or screenshots. Test keys are generated or
       fixed-seed and named as such.
+- [ ] CI job names are unchanged: `main` requires them by name (ruleset), so a
+      renamed job silently drops a required check.
 - [ ] `cargo test --release --locked` and `cargo deny check` pass in Docker
       (`rust:1.90-bookworm`); `Cargo.lock` is committed for every binary
       (including `infra/relay`).
@@ -57,7 +61,8 @@ trusted until it has been decoded, verified and authorised.**
       several orders and gets the same result.
 - [ ] Anything decided from `ServerId` checks it against the genesis.
 - [ ] Key rotation: rotator authorised, recipients ⊆ current members, removed
-      members excluded, `set_voided` fed from authority (GAP-5).
+      members excluded, `set_accepted` fed from authority: an allow-list, so an
+      unknown or pending rotation is never used to send (GAP-5).
 
 ## 4. Network and sync (`core/sync`, `infra/relay`)
 
@@ -117,3 +122,28 @@ trusted until it has been decoded, verified and authorised.**
 - [ ] No command returns recovery words or keys, except the one-time words
       screen.
 - [ ] CSP unchanged or tightened; no `unsafe-eval`, no remote script sources.
+
+### Electron shell (B1, GAP-17)
+
+- [ ] The core sidecar is started by an absolute path from the app's
+      resources, without a shell, and talks over stdio only (no TCP port or
+      socket). Lines are capped (e.g. 1 MiB) both ways; keys and the keychain
+      stay in the sidecar.
+- [ ] Fuses: `RunAsNode`, `EnableNodeOptionsEnvironmentVariable` and
+      `EnableNodeCliInspectArguments` off; `OnlyLoadAppFromAsar` and
+      `EmbeddedAsarIntegrityValidation` on. No DevTools or remote debugging in
+      release builds.
+- [ ] Every window: `sandbox`, `contextIsolation`, no `nodeIntegration`,
+      `webSecurity` on, no `webviewTag`. Only the app's own protocol or file
+      is loaded, never remote content; CSP also sent as a header.
+- [ ] `will-navigate` is blocked and `setWindowOpenHandler` denies;
+      `setPermissionRequestHandler` denies everything (the microphone only
+      for voice, after a user action).
+- [ ] The preload exposes only `invoke(cmd, args)` and `onEvent`, never
+      `ipcRenderer`. Main checks `event.senderFrame` against the app origin,
+      `cmd` against the `CoreCommands` allow-list, and the size of `args`.
+- [ ] `shell.openExternal` only for `https:` URLs, after confirmation.
+- [ ] `mvs://` links: single-instance lock; parsed strictly in main and
+      passed only as the `joinServer` argument, never as a navigation.
+- [ ] Updates only through `core/updater` (signed manifest); Electron pinned
+      to a supported release. No crash-report upload.

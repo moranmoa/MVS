@@ -39,8 +39,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use records::{ChannelId, Record, RecordId, Scope, ServerId};
 
 use crate::{
-    apply, full_run, permitted, Action, Actor, Channel, ChannelStatus, Invite, Role, State, View,
-    Write,
+    apply, full_run, permitted, Action, Actor, Causal, Channel, ChannelStatus, Invite, Role, State,
+    View, Write,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -395,10 +395,17 @@ impl Resolver {
         if self.is_valid_close(id) {
             return Err(Fallback::Other);
         }
+        // GAP-29 RA-3: another unban of a key already unbanned can change
+        // which of its records the accepted unbans spare: re-resolve.
+        if let Some(Some(Action::Unban { target })) = self.actions.get(&id) {
+            if self.unban_targets.get(target).is_some_and(|unbans| !unbans.is_empty()) {
+                return Err(Fallback::Voids);
+            }
+        }
         let Some(action) = self.actions[&id].clone() else {
             // Never accepted; it can still be voided like any record.
             if self.removed_concurrently(&self.kick_targets, author, id)
-                || self.removed_concurrently(&self.unban_targets, author, id)
+                || self.unbanned_concurrently(author, id)
             {
                 self.excluded.insert(id);
             }
@@ -409,7 +416,7 @@ impl Resolver {
         // record: it is new, so it can't be an ancestor of anything already
         // here.
         let voided = self.removed_concurrently(&self.kick_targets, author, id)
-            || self.removed_concurrently(&self.unban_targets, author, id)
+            || self.unbanned_concurrently(author, id)
             || (action.is_privileged()
                 && self.removed_concurrently(&self.revoke_targets, author, id))
             || matches!(&action, Action::Join { invite }
@@ -1067,8 +1074,12 @@ impl Resolver {
             .filter_map(|invite| self.invite_joins.get(invite))
             .flatten()
             .copied();
-        let mut voided: Vec<RecordId> =
-            own.chain(joins).filter(|other| *other != id && !seen.contains(other)).collect();
+        let unban = matches!(self.actions.get(&id), Some(Some(Action::Unban { .. })));
+        let mut voided: Vec<RecordId> = own
+            .chain(joins)
+            .filter(|other| *other != id && !seen.contains(other))
+            .filter(|other| !unban || !self.spared_by_sibling(id, target, *other))
+            .collect();
         voided.sort_unstable();
         voided.dedup();
         voided
@@ -1089,6 +1100,32 @@ impl Resolver {
             targets.get(&author).is_some_and(|removals| {
                 removals.iter().any(|removal| !self.is_control_ancestor(*removal, &[invite]))
             })
+        })
+    }
+
+    /// GAP-29 RA-3: whether an accepted unban of `author` that the new
+    /// record `id` doesn't descend from voids it (it isn't spared).
+    fn unbanned_concurrently(&self, author: Actor, id: RecordId) -> bool {
+        let deps = self.known[&id].deps();
+        self.unban_targets.get(&author).is_some_and(|unbans| {
+            unbans.iter().any(|unban| {
+                !self.is_control_ancestor(*unban, deps) && !self.spared_by_sibling(*unban, author, id)
+            })
+        })
+    }
+
+    /// GAP-29 RA-3: whether `target`'s record `record` descends from a
+    /// sibling of the unban `unban`: another owner unban of `target` that
+    /// isn't one of its ancestors. The unban doesn't void it.
+    fn spared_by_sibling(&self, unban: RecordId, target: Actor, record: RecordId) -> bool {
+        let Some(owner) = self.state.owner else { return false };
+        let unban_deps = self.known[&unban].deps();
+        let record_deps = self.known[&record].deps();
+        self.by_author.get(&owner).into_iter().flatten().any(|other| {
+            *other != unban
+                && matches!(self.actions.get(other), Some(Some(Action::Unban { target: t })) if *t == target)
+                && !self.is_control_ancestor(*other, unban_deps)
+                && self.is_control_ancestor(*other, record_deps)
         })
     }
 
@@ -1254,6 +1291,18 @@ impl AtPosition<'_> {
         let writes = self.resolver.writes.get(&actor)?;
         let before = writes.partition_point(|w| self.resolver.pos[&w.record] < self.at);
         before.checked_sub(1).map(|i| &writes[i])
+    }
+}
+
+impl Causal for AtPosition<'_> {
+    /// While kicked, the actor's last write is the kick: nothing else about
+    /// a kicked actor is accepted.
+    fn kick_of(&self, actor: Actor) -> Option<RecordId> {
+        self.last_write(actor).filter(|w| w.kicked).map(|w| w.record)
+    }
+
+    fn saw(&self, ancestor: RecordId, record: &Record) -> bool {
+        self.resolver.is_control_ancestor(ancestor, record.deps())
     }
 }
 

@@ -246,19 +246,21 @@ fn a_kick_after_the_unban_wins_over_a_concurrent_rejoin() {
 
 /// RA-3: an unban concurrent with a second kick (two moderators kicked the
 /// key at once; the owner unbanned having seen one). The linear order
-/// settles it the same way on every node and in every delivery order: when
-/// the other kick wins, the key stays kicked and its join is refused; a
-/// join that isn't after every accepted kick never makes it a member.
+/// settles it the same way on every node and in every delivery order. The
+/// unban lifts only the kick it saw: when the other kick wins, the key stays
+/// kicked and its join is refused; a join that isn't after every accepted
+/// kick never makes it a member.
 #[test]
 fn an_unban_racing_a_kick_settles_the_same_in_every_order() {
     let mut outcomes = std::collections::BTreeSet::new();
-    for variant in 0..12 {
+    for variant in 0..64 {
         let (mut records, heads) = founded(&[1, 2, 3]);
         let mod2 = rec(0, 2, heads, Action::Grant { target: actor(2), role: Role::Moderator });
         let mod3 = rec(0, 3, vec![mod2.id()], Action::Grant { target: actor(3), role: Role::Moderator });
-        let kick_a = rec(2, 1, vec![mod3.id()], Action::kick(actor(1)));
-        let kick_b = rec_ts(3, 1, vec![mod3.id()], variant, Action::kick(actor(1)));
-        let unban = rec(0, 4, vec![kick_a.id()], Action::Unban { target: actor(1) });
+        // Each of the three gets its own run of IDs.
+        let kick_a = rec_ts(2, 1, vec![mod3.id()], variant % 4, Action::kick(actor(1)));
+        let kick_b = rec_ts(3, 1, vec![mod3.id()], variant / 4 % 4, Action::kick(actor(1)));
+        let unban = rec_ts(0, 4, vec![kick_a.id()], variant / 16, Action::Unban { target: actor(1) });
         let link = personal_24h(0, 5, vec![unban.id()], 1);
         let rejoin = join(1, 1, vec![], &link);
         records.extend([mod2, mod3, kick_a, kick_b.clone(), unban.clone(), link, rejoin.clone()]);
@@ -307,4 +309,71 @@ fn a_join_signed_while_kicked_never_counts_after_a_concurrent_unban() {
         assert!(state.accepted.contains(&after.id()) && state.is_member(actor(1)), "variant {variant}");
     }
     assert_eq!(first.len(), 2, "both ID orders covered");
+}
+
+/// RA-3 (SL on #750): an unban counts only for a kick it saw. A stale owner
+/// device's unban, concurrent with the kick, is refused in every order, and
+/// voids nothing: the kicked moderator's post, its invite and the join
+/// through it, all seen by the kick, stand.
+#[test]
+fn an_unban_concurrent_with_the_kick_is_refused_and_voids_nothing() {
+    let mut orders = std::collections::BTreeSet::new();
+    // `saw_all`: the stale unban saw everything but the kick, so the two
+    // race on ID; otherwise it saw only the grant (K's records are
+    // concurrent with it).
+    for (variant, saw_all) in (0..48).map(|v| (v, v % 2 == 0)) {
+        let (mut records, heads) = founded(&[1]);
+        let moderator = rec(0, 2, heads, Action::Grant { target: actor(1), role: Role::Moderator });
+        let post = rec(1, 1, vec![moderator.id()], Action::Post { text: "before".into() });
+        let link = rec(1, 2, vec![post.id()], Action::Invite { expires_ms: 0, max_uses: 0, for_key: None });
+        let guest = join(5, 0, vec![], &link);
+        let kick = rec(0, 3, vec![guest.id()], Action::kick(actor(1)));
+        let seen = if saw_all { guest.id() } else { moderator.id() };
+        let stale = rec_ts(0, 3, vec![seen], variant + 1, Action::Unban { target: actor(1) });
+        records.extend([moderator, post.clone(), link.clone(), guest.clone(), kick.clone(), stale.clone()]);
+        let state = all_orders(&records);
+        assert!(!state.accepted.contains(&stale.id()), "variant {variant}: an unban that never saw the kick");
+        assert!(state.kicked.contains(&actor(1)) && state.removed[&actor(1)] == kick.id());
+        for kept in [&post, &link, &guest] {
+            assert!(state.accepted.contains(&kept.id()), "variant {variant}");
+        }
+        assert!(state.is_member(actor(5)));
+        if saw_all {
+            orders.insert(stale.id() < kick.id());
+        }
+    }
+    assert_eq!(orders.len(), 2, "both ID orders covered");
+}
+
+/// RA-3 (SL on #750), two owner devices: the owner unbans on one device, the
+/// key rejoins and posts, and is kicked again; a second, stale device then
+/// unbans the first kick too. In every order and either ID order of the two
+/// unbans: the second kick stands, and the rejoin and the post between it
+/// and the rejoin stay accepted. A sibling unban spares records that
+/// descend from the other.
+#[test]
+fn a_stale_second_unban_never_undoes_a_rekick_or_wipes_the_rejoin() {
+    let mut orders = std::collections::BTreeSet::new();
+    for variant in 0..12 {
+        let (mut records, heads) = founded(&[1]);
+        let kick1 = rec(0, 2, heads, Action::kick(actor(1)));
+        let unban1 = rec(0, 3, vec![kick1.id()], Action::Unban { target: actor(1) });
+        let link = personal_24h(0, 4, vec![unban1.id()], 1);
+        let rejoin = join(1, 1, vec![], &link);
+        let post = rec(1, 2, vec![rejoin.id()], Action::Post { text: "back".into() });
+        let kick2 = rec(0, 5, vec![post.id()], Action::kick(actor(1)));
+        let unban2 = rec_ts(0, 3, vec![kick1.id()], variant + 1, Action::Unban { target: actor(1) });
+        records.extend([kick1, unban1.clone(), link, rejoin.clone(), post.clone(), kick2.clone(), unban2.clone()]);
+        let state = all_orders(&records);
+        assert!(state.kicked.contains(&actor(1)), "variant {variant}: the re-kick was undone");
+        assert_eq!(state.removed[&actor(1)], kick2.id(), "variant {variant}");
+        assert!(state.accepted.contains(&kick2.id()), "variant {variant}");
+        assert!(state.accepted.contains(&rejoin.id()), "variant {variant}: the rejoin was wiped");
+        assert!(state.accepted.contains(&post.id()), "variant {variant}: the post was wiped");
+        // Exactly one of the two unbans lifted the first kick.
+        let unbans = [&unban1, &unban2].iter().filter(|u| state.accepted.contains(&u.id())).count();
+        assert_eq!(unbans, 1, "variant {variant}");
+        orders.insert(unban2.id() < unban1.id());
+    }
+    assert_eq!(orders.len(), 2, "both ID orders covered");
 }

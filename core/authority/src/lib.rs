@@ -41,8 +41,12 @@
 //!   owner unbanned can join again.
 //! - Only the owner unbans a kicked key. It doesn't make them a member: they
 //!   join again through an invite, by a join that descends from the unban.
-//!   The unban voids the key's records concurrent with it (GAP-29 RA-3), so
-//!   a join signed while kicked never counts, whatever the linear order. When two kicks of the same
+//!   GAP-29 RA-3: an unban counts only for a kick it saw (the key's current
+//!   kick is one of its ancestors), and it voids the key's records
+//!   concurrent with it, so a join signed while kicked never counts,
+//!   whatever the linear order. It spares the key's records that descend
+//!   from a sibling: another owner unban of the key that isn't one of its
+//!   ancestors (a second owner device undoing the same kick). When two kicks of the same
 //!   target are concurrent, only the first in linear order is accepted (the
 //!   target is already kicked by the second), so only its voids apply.
 //! - Channels: only the owner creates, renames and deletes them (ש-10),
@@ -1130,7 +1134,73 @@ enum ChannelStatus {
     Deleted,
 }
 
-fn permitted(view: &impl View, record: &Record, action: &Action) -> bool {
+/// What `permitted` needs beyond the state: whether a record saw a kick.
+trait Causal {
+    /// The accepted kick that removed `actor`, while it stands.
+    fn kick_of(&self, actor: Actor) -> Option<RecordId>;
+    /// Whether `ancestor` is a causal ancestor of `record`.
+    fn saw(&self, ancestor: RecordId, record: &Record) -> bool;
+}
+
+/// The reference fold's view at position `at`: the state so far, and the
+/// graph for ancestry.
+struct FoldView<'g, 'a> {
+    state: &'g State,
+    graph: &'g Graph<'a>,
+    at: usize,
+}
+
+impl View for FoldView<'_, '_> {
+    fn owner(&self) -> Option<Actor> {
+        self.state.owner()
+    }
+    fn assigned_role(&self, actor: Actor) -> Role {
+        self.state.assigned_role(actor)
+    }
+    fn is_kicked(&self, actor: Actor) -> bool {
+        View::is_kicked(self.state, actor)
+    }
+    fn has_joined(&self, actor: Actor) -> bool {
+        self.state.has_joined(actor)
+    }
+    fn invite(&self, id: RecordId) -> Option<Invite> {
+        self.state.invite(id)
+    }
+    fn channel(&self, id: ChannelId) -> ChannelStatus {
+        self.state.channel(id)
+    }
+    fn has_channels(&self) -> bool {
+        self.state.has_channels()
+    }
+    fn is_adult(&self, actor: Actor) -> bool {
+        self.state.is_adult(actor)
+    }
+}
+
+impl Causal for FoldView<'_, '_> {
+    fn kick_of(&self, actor: Actor) -> Option<RecordId> {
+        self.state.removed.get(&actor).copied()
+    }
+
+    /// Walks back from the record at `at`; ancestors come earlier in the
+    /// linear order. Only unbans ask, so this stays rare.
+    fn saw(&self, ancestor: RecordId, _record: &Record) -> bool {
+        let mut seen = vec![false; self.at];
+        let mut stack = self.graph.deps[self.at].clone();
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            if self.graph.records[i].id() == ancestor {
+                return true;
+            }
+            stack.extend_from_slice(&self.graph.deps[i]);
+        }
+        false
+    }
+}
+
+fn permitted(view: &(impl View + Causal), record: &Record, action: &Action) -> bool {
     let author = record.author();
     if view.is_kicked(author) {
         return false;
@@ -1191,8 +1261,14 @@ fn permitted(view: &impl View, record: &Record, action: &Action) -> bool {
                         && (invite.expires_ms == 0 || record.ts() <= invite.expires_ms)
                 })
         }
-        // Undoing a kick is the owner's alone (spec B11, ש-4).
-        Action::Unban { target } => author_role == Role::Owner && view.is_kicked(*target),
+        // Undoing a kick is the owner's alone (spec B11, ש-4), and only a
+        // kick it saw (GAP-29 RA-3): an unban concurrent with the kick, from
+        // a stale owner device, would void the key's records the kick had
+        // seen.
+        Action::Unban { target } => {
+            author_role == Role::Owner
+                && view.kick_of(*target).is_some_and(|kick| view.saw(kick, record))
+        }
         // In the MVP only the owner manages channels (ש-10), and a channel ID
         // is created once.
         Action::ChannelCreate { channel, .. } => {
@@ -1717,7 +1793,8 @@ impl<'a> Graph<'a> {
             let Some(action) = &self.actions[i] else {
                 continue;
             };
-            if !permitted(&pass.state, record, action) {
+            let view = FoldView { state: &pass.state, graph: self, at: i };
+            if !permitted(&view, record, action) {
                 continue;
             }
             pass.state.accepted.insert(record.id());
@@ -1743,22 +1820,22 @@ impl<'a> Graph<'a> {
                 | Action::ServerAgeLimit { .. }
                 | Action::ServerClose => continue,
                 Action::RevokeInvite { invite } => {
-                    pass.voided.extend(self.voids_of(i));
+                    pass.voided.extend(self.voids_of(i, pass.state.owner));
                     pass.revoked_invites.push(*invite);
                     continue;
                 }
                 Action::Genesis => pass.genesis = Some(record.id()),
                 Action::Grant { .. } | Action::Join { .. } | Action::Leave { .. } => {}
                 Action::Unban { target } => {
-                    pass.voided.extend(self.voids_of(i));
+                    pass.voided.extend(self.voids_of(i, pass.state.owner));
                     pass.unban_targets.push((*target, record.id()));
                 }
                 Action::Revoke { target, .. } => {
-                    pass.voided.extend(self.voids_of(i));
+                    pass.voided.extend(self.voids_of(i, pass.state.owner));
                     pass.revoke_targets.push((*target, record.id()));
                 }
                 Action::Kick { target, .. } => {
-                    pass.voided.extend(self.voids_of(i));
+                    pass.voided.extend(self.voids_of(i, pass.state.owner));
                     pass.kick_targets.push((*target, record.id()));
                     pass.first_kicks.entry(*target).or_insert(i);
                 }
@@ -1779,7 +1856,8 @@ impl<'a> Graph<'a> {
     /// through that invite. Cached per record;
     /// what it voids is read from the record itself, so the cache key says
     /// everything.
-    fn voids_of(&self, removal: usize) -> Vec<usize> {
+    /// `owner`: the server's owner, whose sibling unbans an unban spares.
+    fn voids_of(&self, removal: usize, owner: Option<Actor>) -> Vec<usize> {
         // `inviter`: whose invites stop admitting; `named`: one invite.
         let (own, privileged_only, inviter, named) = match &self.actions[removal] {
             Some(Action::Revoke { target, .. }) => {
@@ -1815,9 +1893,28 @@ impl<'a> Graph<'a> {
                     stack.extend_from_slice(&self.children[i]);
                 }
             }
+            // GAP-29 RA-3: an unban spares the key's records that descend
+            // from a sibling: another owner unban of the key, not one of its
+            // ancestors (a second owner device's undo of the same kick).
+            let mut spared = vec![false; self.records.len()];
+            if let Some(Action::Unban { target }) = &self.actions[removal] {
+                let siblings = owner.and_then(|owner| self.by_author.get(&owner)).into_iter();
+                let siblings = siblings.flatten().copied().filter(|&j| {
+                    j != removal
+                        && !seen.get(j).copied().unwrap_or(false)
+                        && matches!(&self.actions[j], Some(Action::Unban { target: t }) if t == target)
+                });
+                let mut stack: Vec<usize> = siblings.collect();
+                while let Some(i) = stack.pop() {
+                    if !std::mem::replace(&mut spared[i], true) {
+                        stack.extend_from_slice(&self.children[i]);
+                    }
+                }
+            }
             let own = own.into_iter().flatten().copied().filter(|&i| {
                 (!privileged_only || self.actions[i].as_ref().is_some_and(Action::is_privileged))
                     && !below[i]
+                    && !spared[i]
             });
             // The removed actor's invites signed knowing the removal (after a
             // new grant) keep working.

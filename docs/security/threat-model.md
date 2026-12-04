@@ -511,6 +511,17 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 
 **What a returner gets**
 - **RA-7, keys from now on only.** K gets the current sync secret (from the link), then the channel keys through the normal join re-key (`KeyRotation` `Add` by a moderator, GAP-26, #517). K never gets a previous sync secret, a frozen-prefix handle, or any channel epoch key from before the re-join. Messages from the kicked window are never re-sealed for K.
+  - **Open gap, P2 (found by #754's two-node test, already on 0.7.0 with any current invite after `undoKick`).** A returner reads a message sent during the kicked window (`a_returner_never_reads_the_kicked_window`, ignored).
+    - Likely cause: the LM-2 re-seal (GAP-26 (D), `reseal_server`). Each sender re-seals its own messages with `ts ≥ Join.ts − 60 s` that don't reach the Join, and a kicked-window message qualifies. The joiner sets `Join.ts`, so backdating it gets up to 10 min of each sender's kicked-window messages. It is bounded: it needs the owner's `Unban`, and it's per sender.
+    - Fix rule: for a joiner whose key has an accepted `Kick` in the log, re-seal only messages whose `auth_deps` reach the accepted `Unban` that lifted the latest kick (sent knowing K was let back). A kicked-window message, or one concurrent with that unban, is never re-sealed.
+    - If the channel epoch also leaks (the Tech Lead's call on #754), a returner's join re-key starts a **new** epoch instead of an `Add` to the current one.
+    - Acceptance:
+      - the returner can't decrypt any kicked-window message, including with a backdated `Join.ts`;
+      - members keep their history;
+      - a new joiner who was never kicked keeps the LM-2 re-send unchanged;
+      - a new epoch for a returner never wraps a previous epoch key to them;
+      - the cause is confirmed first (the test passes with re-seal off).
+    - Owner: dev-identity.
 - **RA-8, pre-join history is the same as for any new joiner.** That is the LM-2 re-send (own messages, at most 10 min before the Join, ≤ 50 per channel) and, if the owner decides D30 option 2, its history link. There's nothing extra for a returner. K's own pre-kick copy was purged on the kick (GAP-27), and the app doesn't restore it. 18+ rules apply as for a new joiner (B7, #616).
 - **RA-9, M keeps what M still has.** M wasn't removed, so nothing was purged. After joining with the current link, M moves to the current secret. M's local history stays, and the next join re-key covers M's channels. M gets no epoch keys M wasn't already sealed for.
 
@@ -534,7 +545,7 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 - If no moderator is online after K re-joins, K waits for channel keys (GAP-26 availability residual).
 - `for_key` is in clear in the control log. Anyone who can read the log (members, and anyone holding the current secret) sees that a personal invite exists for that key, so they can tell K is being let back. That's acceptable: the `Unban` already says so in the same log (GAP-15, control-log metadata).
 - The 72 h cap on a personal invite is measured from the invite's author-chosen `ts`, and a join's `ts` is the joiner's to set (GAP-25, the soft expiry from the B4 sign-off). So the expiry is a client default plus an authority sanity bound, not a hard deadline. The binding to `for_key` and the single use are hard.
-- A sibling unban (RA-3 rule 2) is any owner `Unban` of K that isn't an ancestor, including a refused one or one undoing an earlier kick. If K holds such a stale owner unban and signs records on top of it while kicked, those records are spared once the owner's real unban for the current kick is accepted. The result matches the owner's intent (the owner did unban), so this isn't a way in. Tightening, a 0.7.x nit: count only a sibling that saw the same kick this unban undoes.
+- A sibling unban (RA-3 rule 2) is any owner `Unban` of K that isn't an ancestor, including a refused one or one undoing an earlier kick. If K holds such a stale owner unban and signs records on top of it while kicked, those records are spared once the owner's real unban for the current kick is accepted. This was a real hole, not just the owner's intent: a join signed during a **later** kick could count on top of a stale unban of an older kick. Fixed in #754: a sibling counts only if it saw the kick this unban lifts.
 
 ## How to keep this current
 

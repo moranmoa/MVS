@@ -655,3 +655,150 @@ fn a_skipped_rotation_never_stops_the_real_one_after_a_kick() {
         assert_eq!(report["secretRotationsIgnored"], 1);
     }
 }
+
+/// 0.7.x follow-up (TL on #742): the accepted control heads of `id`.
+fn control_heads(world: &World, id: ServerId) -> Vec<records::RecordId> {
+    let all = world.network.fetch(id);
+    let state = authority::resolve(id, &all);
+    let referenced: std::collections::BTreeSet<_> =
+        all.iter().filter(|r| state.accepted.contains(&r.id())).flat_map(|r| r.deps().to_vec()).collect();
+    let mut heads: Vec<_> =
+        all.iter().filter(|r| state.accepted.contains(&r.id()) && !referenced.contains(&r.id())).map(Record::id).collect();
+    heads.sort();
+    heads
+}
+
+/// A raw key (a modified client) joins `server` through its first invite.
+fn raw_member(world: &World, owner: &Peer, server: &ServerSummary, seed: u8) -> (records::SigningKey, PublicKey) {
+    let id = server_key(server);
+    let signer = records::SigningKey::from_bytes(&[seed; 32]);
+    let public = PublicKey::from_bytes(signer.verifying_key().to_bytes());
+    let invite = {
+        let link = server.invite_link.trim_start_matches("mvs://join/");
+        records::RecordId::from_bytes(hex::decode(link.split('/').nth(1).unwrap()).unwrap().try_into().unwrap())
+    };
+    let mut deps = control_heads(world, id);
+    deps.push(invite);
+    deps.sort();
+    deps.dedup();
+    let join = authority::sign_control(&signer, id, 1, deps, 1, &authority::Action::Join { invite }).unwrap();
+    world.network.publish(&join);
+    owner.core.sync_now().unwrap();
+    (signer, public)
+}
+
+/// Signs a complete epoch-0 rotation by `signer` for `recipients`, naming
+/// `replaces`; returns its parts and the secret it seals.
+fn signed_rotation(
+    world: &World,
+    id: ServerId,
+    signer: &records::SigningKey,
+    first_seq: u64,
+    recipients: &std::collections::BTreeSet<PublicKey>,
+    replaces: [u8; 32],
+) -> (Vec<Record>, [u8; 32]) {
+    let author = PublicKey::from_bytes(signer.verifying_key().to_bytes());
+    let (bodies, secret) =
+        groupkeys::Rotation::create_secret(id, author, 0, None, recipients, &mut rand_core::OsRng).unwrap();
+    let mut parts = Vec::new();
+    for (n, body) in bodies.iter().enumerate() {
+        let (rotation, rest) = body.split_at(32);
+        let action = authority::Action::SecretRotation {
+            rotation: records::RecordId::from_bytes(rotation.try_into().unwrap()),
+            part: rest[0],
+            parts: rest[1],
+            sealed: rest[2..].to_vec(),
+            replaces,
+        };
+        let seq = first_seq + n as u64;
+        let part = authority::sign_control(signer, id, seq, control_heads(world, id), seq, &action).unwrap();
+        world.network.publish(&part);
+        parts.push(part);
+    }
+    (parts, *secret.as_bytes())
+}
+
+fn link_secret(link: &str) -> [u8; 32] {
+    hex::decode(link.trim_start_matches("mvs://join/").split('/').nth(2).unwrap()).unwrap().try_into().unwrap()
+}
+
+fn ignored_count(peer: &Peer) -> serde_json::Value {
+    let report: serde_json::Value = serde_json::from_str(&peer.core.export_diagnostics().unwrap()).unwrap();
+    report["secretRotationsIgnored"].clone()
+}
+
+/// 0.7.x follow-up (TL on #742, manager): a rotation that leaves out the
+/// owner, signed by a plain member or by a moderator demoted before it, is
+/// refused by authority. Nobody moves, nothing is counted as skipped (it
+/// never counted at all), and the owner keeps the current secret.
+#[test]
+fn a_rotation_leaving_out_the_owner_by_a_member_or_a_demoted_moderator_counts_for_nothing() {
+    let world = World::new();
+    let [(owner, _, owner_id), (alice, _, _), _] = team(&world);
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let id = server_key(&server);
+    alice.core.join_server(&server.invite_link).unwrap();
+    let (member, _) = raw_member(&world, &owner, &server, 70);
+    let (demoted, demoted_key) = raw_member(&world, &owner, &server, 71);
+    owner.core.grant_role(&server.id, &hex::encode(demoted_key.as_bytes()), Role::Moderator).unwrap();
+    owner.core.revoke_role(&server.id, &hex::encode(demoted_key.as_bytes())).unwrap();
+    alice.core.sync_now().unwrap();
+    let before = link(&owner, &server);
+    // The right `replaces` even: only who signs is wrong.
+    let replaces = *sync::ServerSecret::from_bytes(link_secret(&before)).handle(sync::Scope::Control).as_bytes();
+    let mut without_owner = authority::resolve(id, &world.network.fetch(id)).members;
+    assert!(without_owner.remove(&key(&owner_id)));
+
+    let (by_member, _) = signed_rotation(&world, id, &member, 2, &without_owner, replaces);
+    let (by_demoted, _) = signed_rotation(&world, id, &demoted, 2, &without_owner, replaces);
+    let state = authority::resolve(id, &world.network.fetch(id));
+    for part in by_member.iter().chain(&by_demoted) {
+        assert!(!state.secret_rotations.contains(&part.id()), "authority took a part from a non-rotator");
+    }
+
+    for _ in 0..2 {
+        owner.core.sync_now().unwrap();
+        alice.core.sync_now().unwrap();
+    }
+    assert_eq!(link(&owner, &server), before, "the owner left the current secret");
+    assert_eq!(link(&alice, &server), before, "Alice left the current secret");
+    assert!(rotations(&world, &server).iter().all(|r| r.author() != key(&owner_id)), "nothing to rotate for");
+    assert_eq!(ignored_count(&owner), 0);
+    assert_eq!(ignored_count(&alice), 0);
+}
+
+/// 0.7.x follow-up (TL on #742, manager): a moderator's complete rotation
+/// that leaves out the owner and names a secret nobody held. Alice skips it
+/// and counts it; the owner (not sealed in, so nothing to judge) rotates for
+/// the member it leaves out (S2 `Add`); both end on the owner's secret,
+/// never the forged one.
+#[test]
+fn a_moderators_rotation_leaving_out_the_owner_with_a_junk_replaces_moves_nobody_to_it() {
+    let world = World::new();
+    let [(owner, _, owner_id), (alice, _, _), _] = team(&world);
+    let server = owner.core.create_server("Team", AgeRestriction::None).unwrap();
+    let id = server_key(&server);
+    alice.core.join_server(&server.invite_link).unwrap();
+    let (mallory, mallory_key) = raw_member(&world, &owner, &server, 72);
+    owner.core.grant_role(&server.id, &hex::encode(mallory_key.as_bytes()), Role::Moderator).unwrap();
+    alice.core.sync_now().unwrap();
+    let before = link(&owner, &server);
+    let mut without_owner = authority::resolve(id, &world.network.fetch(id)).members;
+    assert!(without_owner.remove(&key(&owner_id)));
+
+    let (parts, forged) = signed_rotation(&world, id, &mallory, 2, &without_owner, [0x5B; 32]);
+    let state = authority::resolve(id, &world.network.fetch(id));
+    assert!(parts.iter().all(|p| state.secret_rotations.contains(&p.id())), "a moderator's parts are accepted");
+
+    alice.core.sync_now().unwrap();
+    assert_eq!(link(&alice, &server), before, "Alice moved to the forged rotation");
+    for _ in 0..3 {
+        owner.core.sync_now().unwrap();
+        alice.core.sync_now().unwrap();
+    }
+    let owners = link(&owner, &server);
+    assert_ne!(link_secret(&owners), forged, "the owner is on the forged secret");
+    assert_eq!(link(&alice, &server), owners, "Alice and the owner part ways");
+    assert_ne!(link_secret(&link(&alice, &server)), forged);
+    assert_eq!(ignored_count(&alice), 1);
+}

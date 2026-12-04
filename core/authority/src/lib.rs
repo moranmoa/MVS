@@ -1712,8 +1712,11 @@ struct Graph<'a> {
     /// accepts it. Only removals need to know their ancestors, so a log full
     /// of posts costs no ancestry memory.
     /// Keyed by the record and, for an unban, the kick it lifted.
-    voids: RefCell<HashMap<(usize, Option<RecordId>), Vec<usize>>>,
+    voids: RefCell<HashMap<VoidsKey, Vec<usize>>>,
 }
+
+/// A removal's position and, for an unban, the kick it lifted.
+type VoidsKey = (usize, Option<RecordId>);
 
 struct Pass {
     state: State,

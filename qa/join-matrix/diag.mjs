@@ -74,7 +74,8 @@ const call = (cmd, a = {}) =>
   });
 
 // ---- the rules (core/api/src/netdiag.rs, QA's NC-1 conditions) ----------
-const TOP = ['app', 'exportedAtMs', 'hasIdentity', 'network', 'servers', 'storageBytes'];
+// secretRotationsIgnored: a count since #742 (G-53r-2, SL), CONFORMANCE.md.
+const TOP = ['app', 'exportedAtMs', 'hasIdentity', 'network', 'secretRotationsIgnored', 'servers', 'storageBytes'];
 const PURPOSES = ['join', 'sync', 'call'];
 const PATHS = ['direct-lan', 'direct-holepunch', 'direct-public', 'member-relay', 'our-relay', 'none'];
 const BUCKETS = ['0', '1-5', '6-20', '21-100', '>100'];
@@ -103,6 +104,8 @@ function checkFile(text, me) {
   if (extra.length) problems.push(`unexpected top-level keys: ${extra.join(', ')}`);
   if (d.exportedAtMs % 60_000 !== 0) problems.push('exportedAtMs is not rounded to the minute');
   if (d.storageBytes % (1024 * 1024) !== 0) problems.push('storageBytes is not rounded to the MiB');
+  if ('secretRotationsIgnored' in d && !(Number.isSafeInteger(d.secretRotationsIgnored) && d.secretRotationsIgnored >= 0))
+    problems.push('secretRotationsIgnored is not a count');
   const net = d.network ?? {};
   const netExtra = Object.keys(net).filter((k) => !['connections', 'reachability'].includes(k));
   if (netExtra.length) problems.push(`unexpected network keys: ${netExtra.join(', ')}`);

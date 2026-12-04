@@ -696,7 +696,7 @@ mod adult_rule_tests {
             let mut resolver = Resolver::new(server);
             resolver.insert(genesis.clone());
             let mut w = World { resolver, server, keys, seq: vec![1, 0, 0], head: genesis.id() };
-            let invite = w.control(0, Action::Invite { expires_ms: 0, max_uses: 0 });
+            let invite = w.control(0, Action::Invite { expires_ms: 0, max_uses: 0, for_key: None });
             for n in 1..3 {
                 w.control(n, Action::Join { invite });
             }

@@ -58,6 +58,9 @@ fn random_action(rng: &mut StdRng, author: u8, invites: &[RecordId], rich: bool)
         5 => Action::Invite {
             expires_ms: *[0, 30, 60].choose(rng).unwrap(),
             max_uses: rng.gen_range(0..3),
+            // GAP-29: sometimes personal, for a random key (accepted only
+            // when single-use and not yet expired at its ts).
+            for_key: rng.gen_bool(0.3).then(|| actor(rng.gen_range(0..ACTORS))),
         },
         6 | 7 if !invites.is_empty() => {
             let invite = *invites.choose(rng).unwrap();

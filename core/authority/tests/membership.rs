@@ -33,7 +33,7 @@ fn all_orders(records: &[Record]) -> State {
 }
 
 fn invite(author: u8, seq: u64, deps: Vec<RecordId>, expires_ms: u64, max_uses: u32) -> Record {
-    rec(author, seq, deps, Action::Invite { expires_ms, max_uses })
+    rec(author, seq, deps, Action::Invite { expires_ms, max_uses, for_key: None })
 }
 
 fn join(author: u8, seq: u64, invite: &Record) -> Record {
@@ -352,7 +352,8 @@ fn hostile_membership_bodies_are_never_accepted() {
 fn membership_bodies_round_trip() {
     let g = genesis();
     let actions = [
-        Action::Invite { expires_ms: u64::MAX, max_uses: u32::MAX },
+        Action::Invite { expires_ms: u64::MAX, max_uses: u32::MAX, for_key: None },
+        Action::Invite { expires_ms: 7, max_uses: 1, for_key: Some(actor(3)) },
         Action::RevokeInvite { invite: g.id() },
         Action::Join { invite: g.id() },
     ];

@@ -176,7 +176,7 @@ pub(crate) fn invite_link(server: ServerId, invite: RecordId, secret: &[u8; 32])
 
 /// The first invite a new server gets: no expiry, no use limit.
 /// TODO(ui): invites with expiry and use limits, and revoking them.
-pub(crate) const FIRST_INVITE: Action = Action::Invite { expires_ms: 0, max_uses: 0 };
+pub(crate) const FIRST_INVITE: Action = Action::Invite { expires_ms: 0, max_uses: 0, for_key: None };
 
 /// Server lifecycle (#229): what a profile post says this version can read.
 /// Old versions ignore the field (`ProfileBody` takes unknown fields).
@@ -638,7 +638,9 @@ impl<'a> ServerView<'a> {
             .filter(|r| r.kind() == Kind::Invite)
             .filter_map(|r| {
                 let invite = self.state.invites.get(&r.id())?;
+                // A personal invite (GAP-29) never goes in the server link.
                 let open = !invite.revoked
+                    && invite.for_key.is_none()
                     && !self.is_kicked(&invite.author)
                     && (invite.max_uses == 0 || invite.uses < invite.max_uses);
                 // TODO(ui): compare `expires_ms` with now once invites expire.

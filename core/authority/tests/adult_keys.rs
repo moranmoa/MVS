@@ -88,7 +88,7 @@ fn adult_at_is_the_latest_accepted_claim_before_the_position() {
     let (mut records, heads) = founded(&[1]);
     let yes = rec(1, 1, heads.clone(), Action::AgeClaim { adult: true });
     let no = rec(1, 2, vec![yes.id()], Action::AgeClaim { adult: false });
-    let later = rec(0, 2, vec![no.id()], Action::Invite { expires_ms: 0, max_uses: 0 });
+    let later = rec(0, 2, vec![no.id()], Action::Invite { expires_ms: 0, max_uses: 0, for_key: None });
     records.extend([yes.clone(), no.clone(), later.clone()]);
     let r = resolver(&records);
     assert_eq!(r.adult_at(actor(1), &heads), Ok(false), "before any claim");

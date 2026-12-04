@@ -3010,6 +3010,65 @@ fn the_startup_reconcile_keeps_my_servers_and_never_runs_locked_or_restoring() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// GAP-29 RA-5 (#748): a personal invite admits only its key. Anyone else
+/// gets the plain `invalid` and uses nothing; while the kick stands its own
+/// key gets `removed`; after the owner's undo it joins, once.
+#[test]
+fn a_personal_invite_admits_only_its_key_and_only_once() {
+    let world = World::new();
+    let owner = world.peer();
+    sign_up(&owner, "Owner");
+    let server = owner.core.create_server("Personal", AgeRestriction::None).unwrap();
+    let (guest, other) = (world.peer(), world.peer());
+    let guest_id = sign_up(&guest, "Guest").id;
+    sign_up(&other, "Other");
+    guest.core.join_server(&server.invite_link).unwrap();
+    owner.core.sync_now().unwrap();
+    owner.core.kick_member(&server.id, &guest_id).unwrap();
+    guest.core.sync_now().unwrap();
+    assert!(guest.core.list_servers().unwrap().is_empty());
+
+    // The test clock ticks a millisecond on every read: a second's margin.
+    const HOUR: u64 = 3_600_000;
+    let now = *world.clock.0.lock().unwrap();
+    for expires in [Some(now), Some(now + 72 * HOUR + 1_000)] {
+        assert!(owner.core.create_personal_invite(&server.id, &guest_id, expires).is_err());
+    }
+    let made = owner.core.create_personal_invite(&server.id, &guest_id, None).unwrap();
+    assert_eq!(made.max_uses, Some(1));
+    let expires = made.expires_at.unwrap();
+    assert!(expires > now + 24 * HOUR && expires < now + 24 * HOUR + 1_000, "24 h by default");
+    // Not the server's link.
+    let summary = owner.core.list_servers().unwrap().into_iter().find(|s| s.id == server.id).unwrap();
+    assert!(!summary.invite_link.contains(&made.id));
+
+    let status = |peer: &Peer, link: &str| {
+        peer.events.take();
+        peer.core.join_server(link).unwrap();
+        peer.events.take().into_iter().rev().find_map(|e| match e {
+            Event::JoinStatus(status) => Some(status),
+            _ => None,
+        })
+    };
+    let joined = |peer: &Peer| peer.core.list_servers().unwrap().iter().any(|s| s.id == server.id);
+    for link in [&made.short_link, &made.link] {
+        assert!(matches!(status(&other, link), Some(JoinStatus::Invalid { .. })), "another key");
+        assert!(!joined(&other));
+    }
+    assert!(matches!(status(&guest, &made.short_link), Some(JoinStatus::Removed { .. })));
+
+    owner.core.undo_kick(&server.id, &guest_id).unwrap();
+    assert!(matches!(status(&guest, &made.short_link), Some(JoinStatus::Joined { .. })));
+    assert!(joined(&guest));
+    owner.core.sync_now().unwrap();
+    let listed = owner.core.list_invites(&server.id).unwrap();
+    assert_eq!(listed.iter().find(|i| i.id == made.id).unwrap().uses, 1, "one use, the guest's");
+
+    // Used up: nobody else gets in through it.
+    assert!(!matches!(status(&other, &made.link), Some(JoinStatus::Joined { .. })));
+    assert!(!joined(&other));
+}
+
 /// T8-02 piece 4: a short link joins (the envelope fetched, opened and
 /// checked), junk under its handle doesn't stop a join (C3), a forged
 /// publication is refused (C1), and the envelope stops being served when

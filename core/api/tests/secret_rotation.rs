@@ -798,6 +798,8 @@ fn a_moderators_rotation_leaving_out_the_owner_with_a_junk_replaces_moves_nobody
     }
     let owners = link(&owner, &server);
     assert_ne!(link_secret(&owners), forged, "the owner is on the forged secret");
+    // The owner rotated again (S2 Add) and didn't just stay where it was.
+    assert_ne!(link_secret(&owners), link_secret(&before), "the owner never rotated again");
     assert_eq!(link(&alice, &server), owners, "Alice and the owner part ways");
     assert_ne!(link_secret(&link(&alice, &server)), forged);
     assert_eq!(ignored_count(&alice), 1);

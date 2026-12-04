@@ -21,6 +21,9 @@
 //!   that names an invite and depends on it. Moderators and above sign
 //!   invites. A join is accepted while the invite is unrevoked, has uses left
 //!   (counted in linear order), hasn't expired and its author isn't kicked.
+//!   A personal invite (`for_key`, GAP-29 RA-5) admits only that key: a
+//!   join by any other key is refused and uses nothing. It is accepted only
+//!   single-use and expiring within 72 h of its `ts`.
 //!   A kick ends membership and blocks rejoining. Posts and grants need a
 //!   member. An invite is revoked by its author or by someone ranked above
 //!   them, and the revoke voids every join through it that isn't one of its
@@ -37,7 +40,9 @@
 //!   the state there, so a re-granted moderator acts again, and a key the
 //!   owner unbanned can join again.
 //! - Only the owner unbans a kicked key. It doesn't make them a member: they
-//!   join again through an invite. When two kicks of the same
+//!   join again through an invite, by a join that descends from the unban.
+//!   The unban voids the key's records concurrent with it (GAP-29 RA-3), so
+//!   a join signed while kicked never counts, whatever the linear order. When two kicks of the same
 //!   target are concurrent, only the first in linear order is accepted (the
 //!   target is already kicked by the second), so only its voids apply.
 //! - Channels: only the owner creates, renames and deletes them (ש-10),
@@ -123,10 +128,13 @@ pub enum Action {
         text: String,
     },
     /// `expires_ms`: last join `ts` accepted, 0 for never. `max_uses`: 0 for
-    /// unlimited.
+    /// unlimited. `for_key` (GAP-29 RA-5): a personal invite, which admits
+    /// only that key. It must be single-use and expire within
+    /// [`PERSONAL_INVITE_MAX_MS`] of the invite's `ts`.
     Invite {
         expires_ms: u64,
         max_uses: u32,
+        for_key: Option<Actor>,
     },
     /// The record must also list `invite` in its deps.
     RevokeInvite {
@@ -290,9 +298,14 @@ impl Action {
                 body
             }
             Action::Post { text } => text.as_bytes().to_vec(),
-            Action::Invite { expires_ms, max_uses } => {
-                [&expires_ms.to_le_bytes()[..], &max_uses.to_le_bytes()].concat()
-            }
+            // No presence byte: a 12-byte body is an open invite, so an
+            // open invite's bytes and ID are what they were before `for_key`.
+            Action::Invite { expires_ms, max_uses, for_key } => [
+                &expires_ms.to_le_bytes()[..],
+                &max_uses.to_le_bytes(),
+                for_key.as_ref().map_or(&[][..], |key| key.as_bytes()),
+            ]
+            .concat(),
             Action::RevokeInvite { invite } | Action::Join { invite } => invite.as_bytes().to_vec(),
             Action::ChannelCreate { channel, adult, name }
             | Action::ChannelEdit { channel, adult, name } => {
@@ -352,10 +365,17 @@ impl Action {
             }
             Kind::Post => Some(Action::Post { text: String::from_utf8(body.to_vec()).ok()? }),
             Kind::Invite => {
-                let (expires, uses) = body.split_at_checked(8)?;
+                // By length: 12 bytes is open, 44 is personal, else refused.
+                let (expires, rest) = body.split_at_checked(8)?;
+                let (uses, for_key) = rest.split_at_checked(4)?;
+                let for_key = match for_key.len() {
+                    0 => None,
+                    _ => Some(key(for_key)?),
+                };
                 Some(Action::Invite {
                     expires_ms: u64::from_le_bytes(expires.try_into().ok()?),
                     max_uses: u32::from_le_bytes(uses.try_into().ok()?),
+                    for_key,
                 })
             }
             Kind::RevokeInvite => Some(Action::RevokeInvite { invite: id(body)? }),
@@ -604,6 +624,10 @@ impl Cut {
         heads.windows(2).all(|pair| pair[0] < pair[1]).then_some(Cut(heads))
     }
 }
+
+/// GAP-29 RA-5: a personal invite (`for_key`) expires at most this long
+/// after its own `ts` (72 h). Clients default to 24 h.
+pub const PERSONAL_INVITE_MAX_MS: u64 = 72 * 60 * 60 * 1000;
 
 /// Most Unicode code points in a channel name, the same limit as the UI.
 pub const MAX_CHANNEL_NAME: usize = 32;
@@ -1013,6 +1037,8 @@ pub struct Invite {
     pub expires_ms: u64,
     /// 0 for unlimited.
     pub max_uses: u32,
+    /// A personal invite: only this key joins through it (GAP-29 RA-5).
+    pub for_key: Option<Actor>,
     /// Accepted joins through it.
     pub uses: u32,
     pub revoked: bool,
@@ -1137,7 +1163,14 @@ fn permitted(view: &impl View, record: &Record, action: &Action) -> bool {
                 && !view.is_kicked(*target)
         }
         Action::Post { .. } => view.is_member(author),
-        Action::Invite { .. } => author_role >= Role::Moderator,
+        // A personal invite is single-use and short-lived (GAP-29 RA-5).
+        Action::Invite { expires_ms, max_uses, for_key } => {
+            author_role >= Role::Moderator
+                && (for_key.is_none()
+                    || (*max_uses == 1
+                        && *expires_ms > record.ts()
+                        && *expires_ms - record.ts() <= PERSONAL_INVITE_MAX_MS))
+        }
         Action::RevokeInvite { invite } => {
             record.deps().contains(invite)
                 && view.invite(*invite).is_some_and(|invite| {
@@ -1151,6 +1184,9 @@ fn permitted(view: &impl View, record: &Record, action: &Action) -> bool {
                 && view.invite(*invite).is_some_and(|invite| {
                     !invite.revoked
                         && !view.is_kicked(invite.author)
+                        // Refused before it counts a use: a leaked personal
+                        // link can't be burnt by another key (RA-5).
+                        && invite.for_key.is_none_or(|key| key == author)
                         && (invite.max_uses == 0 || invite.uses < invite.max_uses)
                         && (invite.expires_ms == 0 || record.ts() <= invite.expires_ms)
                 })
@@ -1370,13 +1406,14 @@ fn apply_channel(state: &mut State, record: &Record, action: &Action) {
 /// the linear-order fold reaches it.
 fn apply_invite(state: &mut State, record: &Record, action: &Action) {
     match action {
-        Action::Invite { expires_ms, max_uses } => {
+        Action::Invite { expires_ms, max_uses, for_key } => {
             state.invites.insert(
                 record.id(),
                 Invite {
                     author: record.author(),
                     expires_ms: *expires_ms,
                     max_uses: *max_uses,
+                    for_key: *for_key,
                     uses: 0,
                     revoked: false,
                 },
@@ -1413,6 +1450,8 @@ struct Run {
     /// Kicks and revokes accepted in any pass, by target.
     kick_targets: HashMap<Actor, Vec<RecordId>>,
     revoke_targets: HashMap<Actor, Vec<RecordId>>,
+    /// Unbans accepted in any pass, by target (GAP-29 RA-3).
+    unban_targets: HashMap<Actor, Vec<RecordId>>,
     /// Invites with a revoke-invite accepted in any pass.
     revoked_invites: HashSet<RecordId>,
     /// Actors whose role history differs between passes: some pass accepted
@@ -1490,13 +1529,16 @@ fn resolve_set(by_id: &HashMap<RecordId, &Record>, order: Vec<RecordId>) -> Run 
     let mut excluded = vec![false; order.len()];
     let mut kick_targets: HashMap<Actor, Vec<RecordId>> = HashMap::new();
     let mut revoke_targets: HashMap<Actor, Vec<RecordId>> = HashMap::new();
+    let mut unban_targets: HashMap<Actor, Vec<RecordId>> = HashMap::new();
     let mut revoked_invites = HashSet::new();
     let mut earlier_passes: Vec<(BTreeSet<usize>, HashMap<Actor, usize>)> = Vec::new();
     loop {
         let pass = graph.fold(&excluded);
-        for (targets, removals) in
-            [(&mut kick_targets, pass.kick_targets), (&mut revoke_targets, pass.revoke_targets)]
-        {
+        for (targets, removals) in [
+            (&mut kick_targets, pass.kick_targets),
+            (&mut revoke_targets, pass.revoke_targets),
+            (&mut unban_targets, pass.unban_targets),
+        ] {
             for (target, removal) in removals {
                 let ids = targets.entry(target).or_default();
                 if !ids.contains(&removal) {
@@ -1546,6 +1588,7 @@ fn resolve_set(by_id: &HashMap<RecordId, &Record>, order: Vec<RecordId>) -> Run 
                 excluded,
                 kick_targets,
                 revoke_targets,
+                unban_targets,
                 revoked_invites,
                 unsettled,
                 owner_unsettled,
@@ -1615,6 +1658,8 @@ struct Pass {
     /// Accepted kicks and revokes: (target, record).
     kick_targets: Vec<(Actor, RecordId)>,
     revoke_targets: Vec<(Actor, RecordId)>,
+    /// Accepted unbans: (target, record).
+    unban_targets: Vec<(Actor, RecordId)>,
     revoked_invites: Vec<RecordId>,
     /// Position of the first accepted kick of each kicked actor.
     first_kicks: HashMap<Actor, usize>,
@@ -1659,6 +1704,7 @@ impl<'a> Graph<'a> {
             settled: BTreeSet::new(),
             kick_targets: Vec::new(),
             revoke_targets: Vec::new(),
+            unban_targets: Vec::new(),
             revoked_invites: Vec::new(),
             first_kicks: HashMap::new(),
             writes: HashMap::new(),
@@ -1702,10 +1748,11 @@ impl<'a> Graph<'a> {
                     continue;
                 }
                 Action::Genesis => pass.genesis = Some(record.id()),
-                Action::Grant { .. }
-                | Action::Join { .. }
-                | Action::Unban { .. }
-                | Action::Leave { .. } => {}
+                Action::Grant { .. } | Action::Join { .. } | Action::Leave { .. } => {}
+                Action::Unban { target } => {
+                    pass.voided.extend(self.voids_of(i));
+                    pass.unban_targets.push((*target, record.id()));
+                }
                 Action::Revoke { target, .. } => {
                     pass.voided.extend(self.voids_of(i));
                     pass.revoke_targets.push((*target, record.id()));
@@ -1724,11 +1771,12 @@ impl<'a> Graph<'a> {
         pass
     }
 
-    /// What the accepted removal or revoke-invite at `removal` voids, of the
-    /// records it hadn't seen: for a kick, all the target's records; for a
-    /// revoke, the target's privileged ones; for both, the joins through
-    /// the target's invites (a removed moderator's links stop working); for
-    /// a revoke-invite, the joins through that invite. Cached per record;
+    /// What the accepted removal, unban or revoke-invite at `removal` voids,
+    /// of the records it hadn't seen: for a kick or an unban, all the target's
+    /// records; for a revoke, the target's privileged ones; for a kick or a
+    /// revoke, the joins through the target's invites (a removed
+    /// moderator's links stop working); for a revoke-invite, the joins
+    /// through that invite. Cached per record;
     /// what it voids is read from the record itself, so the cache key says
     /// everything.
     fn voids_of(&self, removal: usize) -> Vec<usize> {
@@ -1740,6 +1788,10 @@ impl<'a> Graph<'a> {
             Some(Action::Kick { target, .. }) => {
                 (self.by_author.get(target), false, Some(*target), None)
             }
+            // GAP-29 RA-3: the key's records that didn't see the unban were
+            // signed while kicked, or before the kick (voided by it already).
+            // Unlike a kick, joins by others through its invites stay.
+            Some(Action::Unban { target }) => (self.by_author.get(target), false, None, None),
             Some(Action::RevokeInvite { invite }) => (None, false, None, Some(*invite)),
             _ => return Vec::new(),
         };

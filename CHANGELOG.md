@@ -10,6 +10,31 @@ New sections must not contain a `---` line: the release scripts still read
 it as the old Hebrew/English split.
 Never put the relay domain or any IP address here.
 
+## [0.7.0] - 2026-12-04
+
+### New
+- **Every release is required:** from now on, every new version of MVS is a required update. On launch, MVS checks for an update before it connects, and a short "Checking for updates…" bar shows while it does. If an update is waiting, the required-update banner appears as in 0.6.0.
+- **"Can't check for updates":** if MVS hasn't been able to check for a new version for over a week, it switches to read-only and tells you why. You can still read everything on your computer. Try again checks again, and Details shows when the last check succeeded. It clears as soon as a check succeeds.
+- **A clearer update banner:** the required-update banner shows the download's progress and a "What's new" link, and offers "Download manually" if the automatic download fails.
+- **Removed members lose access:** when an owner or admin removes someone, or a member leaves, the server moves to a new secret, so that person can no longer read new messages. Every invite link from before that stops working for everyone, so share the server's current invite link.
+- **Rejoining after an undone removal:** if an owner undoes a removal, the person can join again with a current invite link. The owner is told to send one ("Removal undone. To bring them back, send them a current invite link."). An invite link from before the removal no longer works and says the link isn't valid.
+- **Relay health for owners and admins:** a small chip in the chat header shows how many members can relay right now and whether the server works well without the MVS relay (Steady, Partial, Weak or Checking…). Uptime only counts the time this computer was running and connected. Other members see nothing.
+- **Port mapping in Diagnostics:** Settings → Diagnostics shows a "Port mapping" row with its current state.
+- Channel topics, reactions, server icons and descriptions, renaming a server and closing a server no longer ask other members to update first.
+
+### Fixed
+- Joining a server and receiving its keys could take a long time. Joins now ask for the server's data at once, the local database writes faster, and a member who can't be reached is retried less often, so joins and key delivery are faster.
+- A closed server's data could stay on your computer. MVS now deletes it when the server is closed, and removes any leftovers at startup.
+- A member whose app was too old to read some of a server's data wasn't told to update over the internet. Fixed.
+- The prompt before opening a link now uses the app's language (Hebrew or English).
+- A microphone that started late in a call could stay silent if the first retry failed. MVS now retries once more.
+- A birth-date correction is now refused while your account is held or an update is required, before anything is saved.
+
+### Known
+- If you start MVS for the first time with no internet, it opens normally. The "Can't check for updates" banner appears only after 7 days without a successful check.
+- A group that only uses a local network with no internet access becomes read-only after 7 days without a check, until updates can be served by other members (planned).
+- Calls across the internet without a server are still switched off while they're tested. Calls work between people on the same network.
+
 ## [0.6.0] - 2026-12-02
 
 ### New

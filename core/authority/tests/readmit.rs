@@ -377,3 +377,34 @@ fn a_stale_second_unban_never_undoes_a_rekick_or_wipes_the_rejoin() {
     }
     assert_eq!(orders.len(), 2, "both ID orders covered");
 }
+
+/// RA-3 (SL nit on #750): a sibling spares only if it saw the kick this
+/// unban lifts. A stale owner unban of an older kick doesn't make a join the
+/// key signed during a later kick count, in either ID order.
+#[test]
+fn an_older_stale_unban_never_spares_a_join_signed_during_a_later_kick() {
+    let mut orders = std::collections::BTreeSet::new();
+    for variant in 0..24 {
+        let (mut records, heads) = founded(&[1]);
+        let open = |seq, deps| rec(0, seq, deps, Action::Invite { expires_ms: 0, max_uses: 0, for_key: None });
+        let kick0 = rec(0, 2, heads, Action::kick(actor(1)));
+        let unban_a = rec(0, 3, vec![kick0.id()], Action::Unban { target: actor(1) });
+        // A second owner device, stale: it never sees anything after kick0.
+        let unban_b = rec_ts(0, 3, vec![kick0.id()], 1, Action::Unban { target: actor(1) });
+        let link0 = open(4, vec![unban_a.id()]);
+        let rejoin = join(1, 1, vec![], &link0);
+        let kick1 = rec(0, 5, vec![rejoin.id()], Action::kick(actor(1)));
+        let link1 = open(6, vec![kick1.id()]);
+        // Signed while kicked by kick1, on top of the stale unban.
+        let early = join_at(1, 2, vec![rejoin.id(), unban_b.id()], T0 + 2 + variant, &link1);
+        let unban1 = rec_ts(0, 7, vec![link1.id()], variant, Action::Unban { target: actor(1) });
+        records.extend([kick0, unban_a, unban_b, link0, rejoin.clone(), kick1, link1, early.clone(), unban1.clone()]);
+        let state = all_orders(&records);
+        assert!(state.accepted.contains(&rejoin.id()), "variant {variant}");
+        assert!(state.accepted.contains(&unban1.id()), "variant {variant}");
+        assert!(!state.accepted.contains(&early.id()), "variant {variant}: a join signed while kicked counted");
+        assert!(!state.is_member(actor(1)), "variant {variant}");
+        orders.insert(early.id() < unban1.id());
+    }
+    assert_eq!(orders.len(), 2, "both ID orders covered");
+}

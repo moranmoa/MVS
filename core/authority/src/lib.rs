@@ -1185,18 +1185,7 @@ impl Causal for FoldView<'_, '_> {
     /// Walks back from the record at `at`; ancestors come earlier in the
     /// linear order. Only unbans ask, so this stays rare.
     fn saw(&self, ancestor: RecordId, _record: &Record) -> bool {
-        let mut seen = vec![false; self.at];
-        let mut stack = self.graph.deps[self.at].clone();
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            if self.graph.records[i].id() == ancestor {
-                return true;
-            }
-            stack.extend_from_slice(&self.graph.deps[i]);
-        }
-        false
+        self.graph.saw(self.at, ancestor)
     }
 }
 
@@ -1722,8 +1711,12 @@ struct Graph<'a> {
     /// What each accepted removal voids, worked out the first time a pass
     /// accepts it. Only removals need to know their ancestors, so a log full
     /// of posts costs no ancestry memory.
-    voids: RefCell<HashMap<usize, Vec<usize>>>,
+    /// Keyed by the record and, for an unban, the kick it lifted.
+    voids: RefCell<HashMap<VoidsKey, Vec<usize>>>,
 }
+
+/// A removal's position and, for an unban, the kick it lifted.
+type VoidsKey = (usize, Option<RecordId>);
 
 struct Pass {
     state: State,
@@ -1820,22 +1813,24 @@ impl<'a> Graph<'a> {
                 | Action::ServerAgeLimit { .. }
                 | Action::ServerClose => continue,
                 Action::RevokeInvite { invite } => {
-                    pass.voided.extend(self.voids_of(i, pass.state.owner));
+                    pass.voided.extend(self.voids_of(i, pass.state.owner, None));
                     pass.revoked_invites.push(*invite);
                     continue;
                 }
                 Action::Genesis => pass.genesis = Some(record.id()),
                 Action::Grant { .. } | Action::Join { .. } | Action::Leave { .. } => {}
                 Action::Unban { target } => {
-                    pass.voided.extend(self.voids_of(i, pass.state.owner));
+                    // The kick it lifts: still the key's current one here.
+                    let lifted = pass.state.removed.get(target).copied();
+                    pass.voided.extend(self.voids_of(i, pass.state.owner, lifted));
                     pass.unban_targets.push((*target, record.id()));
                 }
                 Action::Revoke { target, .. } => {
-                    pass.voided.extend(self.voids_of(i, pass.state.owner));
+                    pass.voided.extend(self.voids_of(i, pass.state.owner, None));
                     pass.revoke_targets.push((*target, record.id()));
                 }
                 Action::Kick { target, .. } => {
-                    pass.voided.extend(self.voids_of(i, pass.state.owner));
+                    pass.voided.extend(self.voids_of(i, pass.state.owner, None));
                     pass.kick_targets.push((*target, record.id()));
                     pass.first_kicks.entry(*target).or_insert(i);
                 }
@@ -1856,8 +1851,9 @@ impl<'a> Graph<'a> {
     /// through that invite. Cached per record;
     /// what it voids is read from the record itself, so the cache key says
     /// everything.
-    /// `owner`: the server's owner, whose sibling unbans an unban spares.
-    fn voids_of(&self, removal: usize, owner: Option<Actor>) -> Vec<usize> {
+    /// `owner`: the server's owner, whose sibling unbans an unban spares;
+    /// `lifted`: for an unban, the kick it lifts.
+    fn voids_of(&self, removal: usize, owner: Option<Actor>, lifted: Option<RecordId>) -> Vec<usize> {
         // `inviter`: whose invites stop admitting; `named`: one invite.
         let (own, privileged_only, inviter, named) = match &self.actions[removal] {
             Some(Action::Revoke { target, .. }) => {
@@ -1874,7 +1870,7 @@ impl<'a> Graph<'a> {
             _ => return Vec::new(),
         };
         let mut voids = self.voids.borrow_mut();
-        let voided = voids.entry(removal).or_insert_with(|| {
+        let voided = voids.entry((removal, lifted)).or_insert_with(|| {
             // Ancestors come earlier in the linear order.
             let mut seen = vec![false; removal];
             let mut stack = self.deps[removal].clone();
@@ -1894,8 +1890,12 @@ impl<'a> Graph<'a> {
                 }
             }
             // GAP-29 RA-3: an unban spares the key's records that descend
-            // from a sibling: another owner unban of the key, not one of its
-            // ancestors (a second owner device's undo of the same kick).
+            // from a sibling: another owner unban of the key that saw the
+            // kick this one lifts and isn't one of its ancestors (a second
+            // owner device's undo of the same kick). The sibling counts
+            // whether or not it was accepted: when two such unbans race, the
+            // one that loses was still the owner's undo, and K's records
+            // after it were signed knowing it.
             let mut spared = vec![false; self.records.len()];
             if let Some(Action::Unban { target }) = &self.actions[removal] {
                 let siblings = owner.and_then(|owner| self.by_author.get(&owner)).into_iter();
@@ -1903,6 +1903,7 @@ impl<'a> Graph<'a> {
                     j != removal
                         && !seen.get(j).copied().unwrap_or(false)
                         && matches!(&self.actions[j], Some(Action::Unban { target: t }) if t == target)
+                        && lifted.is_some_and(|kick| self.saw(j, kick))
                 });
                 let mut stack: Vec<usize> = siblings.collect();
                 while let Some(i) = stack.pop() {
@@ -1937,6 +1938,23 @@ impl<'a> Graph<'a> {
             voided
         });
         voided.clone()
+    }
+
+    /// Whether the record `ancestor` is a causal ancestor of the record at
+    /// position `at`; ancestors come earlier in the linear order.
+    fn saw(&self, at: usize, ancestor: RecordId) -> bool {
+        let mut seen = vec![false; at];
+        let mut stack = self.deps[at].clone();
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            if self.records[i].id() == ancestor {
+                return true;
+            }
+            stack.extend_from_slice(&self.deps[i]);
+        }
+        false
     }
 
     /// Positions of the invites `author` signed.

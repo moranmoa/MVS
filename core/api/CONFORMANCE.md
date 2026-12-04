@@ -526,6 +526,14 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     join through it is accepted (ms since epoch). An absent `expiresMs` means
     never, and `bad-request` if it isn't in the future. An absent `maxUses`
     or 0 means unlimited.
+  - `createPersonalInvite(serverId, userId, input?: { expiresMs?: number })`
+    (GAP-29 RA-5, re-admission) returns the same shape as `createInvite`, with
+    `maxUses: 1`. Only the key `userId` can join through it; anyone else
+    gets the plain `invalid` and uses nothing. `expiresMs` defaults to 24 h
+    from now; `bad-request` if it isn't in the future or is more than 72 h
+    away, or if `userId` isn't a key. It is never the server's own link.
+    While the key is kicked it still gets `removed`: the owner's
+    `undoKick` comes first.
   - `listInvites(serverId)` returns
     `{ id, createdBy, expiresAt?, maxUses, uses, revoked }[]`, oldest first,
     revoked ones included. `maxUses` 0 is unlimited.

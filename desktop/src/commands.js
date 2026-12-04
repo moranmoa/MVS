@@ -42,6 +42,8 @@ const COMMANDS = Object.freeze({
   closeServer: ['serverId'],
   getUpdateNeeded: ['serverId', 'cap'],
   createInvite: ['serverId', 'input'],
+  // GAP-29 RA-5: a single-use invite for one key (re-admission)
+  createPersonalInvite: ['serverId', 'userId', 'input'],
   listInvites: ['serverId'],
   revokeInvite: ['serverId', 'inviteId'],
   // Messages

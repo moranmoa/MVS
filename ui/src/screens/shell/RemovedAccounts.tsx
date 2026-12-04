@@ -5,9 +5,12 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FormattedDate, FormattedMessage, useIntl } from 'react-intl';
+import { useAppStore } from '../../app/App';
+import { useStore } from '../../app/store';
 import { useCore, useCoreEvent, type Id, type RemovedMember, type ServerSummary } from '../../core';
 import { Avatar, Code, Name } from '../../components/common';
 import { InfoIcon } from '../../components/icons';
+import { PersonalInvite } from './PersonalInvite';
 import './removedAccounts.css';
 
 /** At most this many rows until "Show all". */
@@ -20,13 +23,16 @@ const nameOf = (r: RemovedMember) => r.displayName || r.shortCode;
 export function RemovedAccounts({ server }: { server: ServerSummary }) {
   const core = useCore();
   const intl = useIntl();
+  const store = useAppStore();
+  const isOwner = useStore(store, (s) => !!s.identity && s.identity.id === server.ownerId);
   const [list, setList] = useState<RemovedMember[] | null>(null);
   const [all, setAll] = useState(false);
   const [busy, setBusy] = useState<ReadonlySet<Id>>(new Set());
   const [failed, setFailed] = useState<Id | null>(null);
-  // G-53r: after an undo, how many so far (0: none). The line stays until the
-  // panel is left; each undo remounts it, so a screen reader hears it again.
-  const [reinvite, setReinvite] = useState(0);
+  // G-53r: after an undo, how many so far (0: none) and whose. The line stays
+  // until the panel is left; each undo remounts it, so a screen reader hears it
+  // again. GAP-29: with it, the owner's personal invite for that account.
+  const [reinvite, setReinvite] = useState<{ n: number; who: RemovedMember } | null>(null);
   const inFlight = useRef(new Set<Id>());
   const rows = useRef<HTMLUListElement>(null);
   const section = useRef<HTMLDivElement>(null);
@@ -41,7 +47,7 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
   useEffect(() => {
     setList(null);
     setAll(false);
-    setReinvite(0);
+    setReinvite(null);
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [server.id]);
@@ -86,7 +92,7 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
       setList((l) => (l ?? []).filter((x) => x.id !== r.id));
       // G-53r: the old link may be rotated by now, so the owner sends a current one.
       // Inline, not a toast: toasts sit under the settings dialog (UX, #738).
-      setReinvite((n) => n + 1);
+      setReinvite((x) => ({ n: (x?.n ?? 0) + 1, who: r }));
     } catch {
       setFailed(r.id);
     } finally {
@@ -102,11 +108,14 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
   if (!list) return null;
   return (
     <div ref={section} className="stack-tight removed-accounts">
-      {reinvite > 0 && (
-        <p key={reinvite} className="removed-reinvite small" role="status">
-          <InfoIcon />
-          <FormattedMessage id="kick.undo.reinvite" />
-        </p>
+      {reinvite && (
+        <div key={reinvite.n} className="removed-readmit stack-tight">
+          <p className="removed-reinvite small" role="status">
+            <InfoIcon />
+            <FormattedMessage id="kick.undo.reinvite" />
+          </p>
+          {isOwner && <PersonalInvite serverId={server.id} userId={reinvite.who.id} name={nameOf(reinvite.who)} />}
+        </div>
       )}
       {list.length === 0 && (
         <p className="muted">

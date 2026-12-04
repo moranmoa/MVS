@@ -169,6 +169,14 @@ export interface CoreCommands {
    * not in the future); `maxUses` absent or 0 = unlimited. Fires `server.updated`.
    */
   createInvite(serverId: Id, input?: { expiresMs?: number; maxUses?: number }): Promise<CreatedInvite>;
+  /**
+   * GAP-29 RA-5 (re-admission, core #750/#754): a single-use invite only the key
+   * `userId` can join through (anyone else gets `invalid`). `expiresMs`
+   * defaults to 24 h from now, at most 72 h (`bad-request` beyond, in the past,
+   * or for a `userId` that isn't a key). Never the server's own link. Fires
+   * `server.updated`. The link is a bearer credential: shown and copied, never logged (RA-11).
+   */
+  createPersonalInvite(serverId: Id, userId: Id, input?: { expiresMs?: number }): Promise<CreatedInvite>;
   /** Oldest first, revoked ones included. */
   listInvites(serverId: Id): Promise<Invite[]>;
   /** The invite's author or someone ranked above; `not-found` if unknown or already revoked. Fires `server.updated`. */

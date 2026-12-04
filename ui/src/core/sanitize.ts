@@ -890,6 +890,7 @@ export function guardCore(core: CoreApi): CoreApi {
     setServerDescription: wrap(core.setServerDescription, cleanServer),
     getUpdateNeeded: wrap(core.getUpdateNeeded, (l) => (Array.isArray(l) ? l.filter((x): x is string => typeof x === 'string').map(id) : [])),
     createInvite: wrap(core.createInvite, (r) => ({ ...r, id: id(r.id), link: cleanLink(r.link), expiresAt: when(r.expiresAt) })),
+    createPersonalInvite: wrap(core.createPersonalInvite, (r) => ({ ...r, id: id(r.id), link: cleanLink(r.link), expiresAt: when(r.expiresAt), maxUses: 1 })),
     listInvites: wrap(core.listInvites, (l) => l.map(cleanInvite)),
     listBlocked: wrap(core.listBlocked, cleanBlockedList),
     listReports: wrap(core.listReports, cleanReports),

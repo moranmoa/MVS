@@ -76,6 +76,8 @@ export interface MockOptions {
   updateRolledBack?: boolean;
   /** G-52: shortly after start, a server I'm in is removed for its new 18+ limit (screenshots). */
   ageRemoved?: boolean;
+  /** GAP-29: a personal invite is used this many ms after it's made (screenshots, demo); never by default. */
+  personalInviteUseMs?: number;
   /** Relay health (#663): the staff chip's value for servers I own (screenshots); none by default. */
   relayHealth?: RelayHealth;
   /** #577: a required update is pending from the start, in this banner state (screenshots). */
@@ -266,7 +268,7 @@ export class MockCore implements CoreApi {
   private listeners = new Map<CoreEventName, Set<(p: unknown) => void>>();
   private servers = new Map<Id, ServerState>();
   // Invites per server, made on first use from the server's current link.
-  private invites = new Map<Id, (Invite & { link: string })[]>();
+  private invites = new Map<Id, (Invite & { link: string; forKey?: Id })[]>();
   private channelIndex = new Map<Id, ChannelState>();
   private identity: Identity | null = null;
   private words: string[] = [];
@@ -1225,7 +1227,7 @@ export class MockCore implements CoreApi {
     this.pendingJoins.delete(link.trim());
   }
 
-  private invitesOf(serverId: Id): (Invite & { link: string })[] {
+  private invitesOf(serverId: Id): (Invite & { link: string; forKey?: Id })[] {
     const s = this.servers.get(serverId);
     if (!s) throw err({ code: 'not-found' });
     if (s.summary.ownerId !== this.identity?.id) throw err({ code: 'not-allowed' });
@@ -1242,7 +1244,8 @@ export class MockCore implements CoreApi {
   /** The server's link names the newest open invite (empty once none is left). */
   private relink(serverId: Id): void {
     const s = this.servers.get(serverId)!;
-    const open = this.invitesOf(serverId).filter((i) => !i.revoked);
+    // GAP-29: a personal invite is never the server's own link.
+    const open = this.invitesOf(serverId).filter((i) => !i.revoked && !i.forKey);
     s.summary = { ...s.summary, inviteLink: open[open.length - 1]?.link ?? '' };
     this.emit('server.updated', s.summary);
   }
@@ -1258,8 +1261,32 @@ export class MockCore implements CoreApi {
     return { id, link, expiresAt: input?.expiresMs, maxUses: input?.maxUses };
   }
 
+  /** GAP-29 RA-5: as the core: single use, for that key only, 24 h by default and 72 h at most. */
+  async createPersonalInvite(serverId: Id, userId: Id, input?: { expiresMs?: number }): Promise<CreatedInvite> {
+    const list = this.invitesOf(serverId);
+    const now = Date.now();
+    const expiresAt = input?.expiresMs ?? now + 24 * 3600_000;
+    if (expiresAt <= now || expiresAt > now + 72 * 3600_000) throw err({ code: 'bad-request' });
+    // A key: 64 hex, or the demo's short member ids.
+    if (!/^[0-9a-f]{64}$/.test(userId) && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(userId)) throw err({ code: 'bad-request' });
+    await this.wait(150);
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const link = `mvs://join/${serverId.slice(2)}-${id.slice(0, 8)}`;
+    const inv = { id, createdBy: this.identity!.id, expiresAt, maxUses: 1, uses: 0, revoked: false, link, forKey: userId };
+    list.push(inv);
+    this.relink(serverId);
+    const useMs = this.options.personalInviteUseMs;
+    if (useMs !== undefined) {
+      setTimeout(() => {
+        inv.uses = 1;
+        this.emit('server.updated', this.servers.get(serverId)!.summary);
+      }, useMs);
+    }
+    return { id, link, expiresAt, maxUses: 1 };
+  }
+
   async listInvites(serverId: Id): Promise<Invite[]> {
-    return this.invitesOf(serverId).map(({ link: _link, ...i }) => i);
+    return this.invitesOf(serverId).map(({ link: _link, forKey: _forKey, ...i }) => i);
   }
 
   async revokeInvite(serverId: Id, inviteId: Id): Promise<void> {

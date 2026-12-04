@@ -224,3 +224,59 @@ fn a_member_let_back_rejoins_with_its_old_invite() {
     assert!(!world.member_in());
     assert!(world.rejoin(&world.current_link(), 90), "the current invite after the undo said removed");
 }
+
+/// GAP-29 RA-12 (#748), two real nodes. While the kick stands, the owner's
+/// personal invite for the member answers `removed`, like any current
+/// invite. After the undo it lets the member back once, and the member reads
+/// what's sent from then on (the join re-key). Its first invite is still
+/// `invalid` afterwards.
+#[test]
+fn a_member_let_back_rejoins_through_its_personal_invite() {
+    readmit("personal", false);
+}
+
+/// RA-7: the returner never reads a message from the kicked window. It
+/// fails today: the join re-key seals the channel's current epoch to the
+/// returner, and that epoch covers the kicked window (reported to the
+/// manager and SL with GAP-29 PR 2; the fix belongs to the key rotation).
+#[test]
+#[ignore = "RA-7 gap: the join re-key hands the returner the kicked-window epoch"]
+fn a_returner_never_reads_the_kicked_window() {
+    readmit("kicked-window", true);
+}
+
+fn readmit(tag: &str, check_kicked_window: bool) {
+    let world = World::new(tag);
+    let channel = world.owner.core.list_channels(&world.server.id).unwrap()[0].id.clone();
+    world.kick();
+    world.owner.core.send_message(&channel, "said while you were out", None).unwrap();
+    let personal = world.owner.core.create_personal_invite(&world.server.id, &world.member_id, None).unwrap();
+    let kept = world.final_status(&personal.short_link, 90);
+    assert!(matches!(kept, JoinStatus::Removed { .. }), "a kept kick, the personal invite: {kept:?}");
+    assert!(!world.member_in());
+
+    world.undo_kick();
+    assert!(world.rejoin(&personal.short_link, 90), "the personal invite after the undo");
+    let uses = || {
+        let listed = world.owner.core.list_invites(&world.server.id).unwrap();
+        listed.iter().find(|i| i.id == personal.id).unwrap().uses
+    };
+    world.rounds_until("the owner to count the use", 60, || uses() == 1);
+
+    world.owner.core.send_message(&channel, "welcome back", None).unwrap();
+    let bodies = || -> Vec<String> {
+        world.member.core.get_messages(&channel, 0, 50).map(|p| p.messages.into_iter().map(|m| m.body).collect()).unwrap_or_default()
+    };
+    world.rounds_until("the member to read a message sent after its rejoin", 90, || {
+        bodies().iter().any(|b| b == "welcome back")
+    });
+    if check_kicked_window {
+        assert!(!bodies().iter().any(|b| b == "said while you were out"), "RA-7: the member read the kicked window");
+    }
+
+    // The old link stays dead after all of this (RA-4, RA-10).
+    world.member.core.leave_server(&world.server.id).unwrap();
+    world.rounds_until("the member to leave", 60, || !world.member_in());
+    let old = world.final_status(&world.first_link, 90);
+    assert!(matches!(old, JoinStatus::Invalid { .. }), "the first invite after the re-admission: {old:?}");
+}

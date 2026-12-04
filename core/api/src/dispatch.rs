@@ -281,6 +281,21 @@ struct CreateInviteInput {
     max_uses: Option<u32>,
 }
 
+/// GAP-29 RA-5: `createPersonalInvite`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonalInviteInput {
+    expires_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonalInviteArgs {
+    server_id: String,
+    user_id: String,
+    input: Option<PersonalInviteInput>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateInviteArgs {
@@ -627,6 +642,11 @@ impl Core {
                 let a: CreateInviteArgs = args(raw)?;
                 let input = a.input.unwrap_or_default();
                 ok(self.create_invite(&a.server_id, input.expires_ms, input.max_uses))
+            }
+            "createPersonalInvite" => {
+                let a: PersonalInviteArgs = args(raw)?;
+                let input = a.input.unwrap_or_default();
+                ok(self.create_personal_invite(&a.server_id, &a.user_id, input.expires_ms))
             }
             "listInvites" => ok(self.list_invites(&args::<ServerArg>(raw)?.server_id)),
             "revokeInvite" => {

@@ -1116,15 +1116,19 @@ impl Resolver {
 
     /// GAP-29 RA-3: whether `target`'s record `record` descends from a
     /// sibling of the unban `unban`: another owner unban of `target` that
-    /// isn't one of its ancestors. The unban doesn't void it.
+    /// saw the kick `unban` lifts and isn't one of its ancestors, accepted
+    /// or not (see `voids_of`). The unban doesn't void it.
     fn spared_by_sibling(&self, unban: RecordId, target: Actor, record: RecordId) -> bool {
         let Some(owner) = self.state.owner else { return false };
+        // The kick it lifts: the key's current kick just before it.
+        let Some(lifted) = self.at(self.pos[&unban]).kick_of(target) else { return false };
         let unban_deps = self.known[&unban].deps();
         let record_deps = self.known[&record].deps();
         self.by_author.get(&owner).into_iter().flatten().any(|other| {
             *other != unban
                 && matches!(self.actions.get(other), Some(Some(Action::Unban { target: t })) if *t == target)
                 && !self.is_control_ancestor(*other, unban_deps)
+                && self.is_control_ancestor(lifted, self.known[other].deps())
                 && self.is_control_ancestor(*other, record_deps)
         })
     }

@@ -492,6 +492,11 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 - **RA-1, only the owner un-kicks.** `Unban` stays owner-only, and only for a target that is kicked in the view (`authority` today: `author_role == Owner && is_kicked`). An admin's or moderator's invite never gets K past a standing kick. K's `Join` stays refused while kicked, whichever invite K uses.
 - **RA-2, `Unban` only lifts the bar.** It doesn't make K a member, doesn't add K as a rotation recipient (S2 recipients stay "the members"), and doesn't trigger a rotation. K becomes a member only through an accepted `Join` after the `Unban`.
 - **RA-3, a re-kick wins in authority order.** A `Kick` of K concurrent with or after the `Unban` is settled by the existing linear order for privileged actions, the same on every node. A `Join` by K that isn't causally after an accepted `Unban` with no later `Kick` is refused. Test: `Unban` ∥ `Kick` in both delivery orders gives the same state, and if the `Kick` wins, K's `Join` is refused.
+  - **The unban must see the kick it undoes (#750 review).** An `Unban` is accepted only if the target's kick that is current at its position is a causal ancestor of it. An unban that never saw that kick (for example, from a stale second owner device) is refused. It must never undo a later kick or void earlier records.
+  - **An accepted `Unban` voids K's records concurrent with it,** as a kick does (#750). These are records K signed while kicked, or concurrent with the kick (already voided by it). That's how a `Join` signed while kicked never counts, whatever the linear order. K's pre-kick records are ancestors of the kick, and so of the unban, and are never voided. Unlike a kick, it doesn't void joins by others through K's invites.
+  - Tests:
+    - an unban concurrent with the kick is refused, and none of K's pre-kick posts or invites are voided;
+    - two owner devices (unban₁ on A, then rejoin and kick₂; a stale unban₂ on B): kick₂ stands in every delivery order, and K's posts between the rejoin and kick₂ survive.
 
 **The re-admit invite**
 - **RA-4, the current secret only.** A re-admit link is an ordinary invite link (v0 or short link) under the server's current secret. A link under any replaced secret is `invalid` (G-53r), never re-enabled.
@@ -527,6 +532,7 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 - A personal link sent to the wrong person can't be used by them (RA-5), but it does reveal the server's current secret to them. Single-use and expiry don't take back a secret that's already been read, and only the next rotation does (a kick or leave). This matches today's invites.
 - If no moderator is online after K re-joins, K waits for channel keys (GAP-26 availability residual).
 - `for_key` is in clear in the control log. Anyone who can read the log (members, and anyone holding the current secret) sees that a personal invite exists for that key, so they can tell K is being let back. That's acceptable: the `Unban` already says so in the same log (GAP-15, control-log metadata).
+- The 72 h cap on a personal invite is measured from the invite's author-chosen `ts`, and a join's `ts` is the joiner's to set (GAP-25, the soft expiry from the B4 sign-off). So the expiry is a client default plus an authority sanity bound, not a hard deadline. The binding to `for_key` and the single use are hard.
 
 ## How to keep this current
 

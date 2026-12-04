@@ -495,7 +495,12 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 
 **The re-admit invite**
 - **RA-4, the current secret only.** A re-admit link is an ordinary invite link (v0 or short link) under the server's current secret. A link under any replaced secret is `invalid` (G-53r), never re-enabled.
-- **RA-5, personal and single-use for K.** The invite the owner sends with an undo (the `kick.undo.reinvite` line, #738) is created with `max_uses = 1` and a short expiry (at most 72 h, default 24 h). It is also bound to K's identity key: a new optional `for: PublicKey` on `Invite` (or a separate kind, the TL's choice), and authority accepts a `Join` through it only from that key. A forwarded or leaked link then admits nobody else. For M, any current invite works (M is a member: "a member I still am needs none" beyond the secret), but the UI still offers a personal single-use link.
+- **RA-5, personal and single-use for K.** The invite the owner sends with an undo (the `kick.undo.reinvite` line, #738) is created with `max_uses = 1` and a short expiry (at most 72 h, default 24 h). It is also bound to K's identity key: an optional `for_key` on `Invite` (Tech Lead decision on #748, not a new kind, so it reuses `max_uses`, expiry, `RevokeInvite` and use counting). Authority accepts a `Join` through it only from that key.
+  - Encoding: the body is decoded by length: 12 bytes → `None`, 44 bytes → `Some(key)`, anything else is refused. There is no presence byte, so record IDs stay canonical and old invites still decode. A KAT pins it.
+  - A `Join` refused for the wrong key never consumes a use, even when it is concurrent with K's. A forwarded or leaked link admits nobody else and can't be burnt by someone else.
+  - Anyone who may create an invite today may create a personal one. No new role is needed.
+  - The personal link is the UI default, not a rule: after the owner's `Unban`, **any** current invite admits K (RA-1 still keeps every invite from working while K is kicked).
+  - For M, any current invite works (M is a member: "a member I still am needs none" beyond the secret). The UI still offers a personal single-use link.
 - **RA-6, spent links go away.** Once a personal invite is used, or it expires, the app shows it as spent, and the owner can revoke it (`RevokeInvite`, which voids concurrent joins). Each use is visible to the owner in the members list.
 
 **What a returner gets**
@@ -508,7 +513,8 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 - **RA-11, no secrets in logs or events.** No secret, handle, invite token, or `for` key goes in logs, events or diagnostics. The owner's undo notice is local UI only and never goes into a record, gossip message or notification.
 - **RA-12, tests (two real nodes, like `rejoin_net`).**
   - undo, then a personal current invite → K joined, with channel keys from the join re-key, and K can't decrypt one message sent during the kicked window;
-  - the same link used by another key → `invalid`, and K can still use it afterwards;
+  - the same link used by another key → `invalid`, no use consumed (also when concurrent with K's join), and K can still use it afterwards;
+  - `for_key` decode: 12 bytes → `None`, 44 bytes → `Some`, any other length refused (KAT);
   - the link used twice → the second use is refused;
   - an expired link → `invalid`;
   - `Unban` ∥ `Kick` → RA-3 in both orders;
@@ -520,6 +526,7 @@ There is no re-seal over the old handle and no history hand-over. The way back i
 - K must get the link out of band (the owner shares it). That's intended: a server with no central service has no channel to K.
 - A personal link sent to the wrong person can't be used by them (RA-5), but it does reveal the server's current secret to them. Single-use and expiry don't take back a secret that's already been read, and only the next rotation does (a kick or leave). This matches today's invites.
 - If no moderator is online after K re-joins, K waits for channel keys (GAP-26 availability residual).
+- `for_key` is in clear in the control log. Anyone who can read the log (members, and anyone holding the current secret) sees that a personal invite exists for that key, so they can tell K is being let back. That's acceptable: the `Unban` already says so in the same log (GAP-15, control-log metadata).
 
 ## How to keep this current
 

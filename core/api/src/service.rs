@@ -5906,6 +5906,42 @@ impl Inner {
                 Some(Some(lowering)) => log.resolver.reaches(lowering, r.auth_deps()),
                 Some(None) => false,
             };
+            // RA-7 (GAP-29, sec-lead #755): a returner (a member with an
+            // accepted Kick) never gets a message from its kicked window. A
+            // re-seal is sealed for every reader whose key is in place, not
+            // only this joiner, so the rule covers every returner who is a
+            // member now, whoever's Join this is: for each accepted kick of
+            // one, the message's deps reach an accepted Unban of that key with
+            // that kick in its past (sent knowing it was let back). A message
+            // from the kicked window, or concurrent with the lifting Unban,
+            // never qualifies, whatever `Join.ts` claims. With no returner
+            // among the members, nothing changes.
+            let mut kicks: Vec<(PublicKey, RecordId)> = Vec::new();
+            let mut unbans: Vec<(PublicKey, RecordId)> = Vec::new();
+            for e in log.records.iter().filter(|e| view.state.accepted.contains(&e.id())) {
+                match Action::from_record(e) {
+                    Some(Action::Kick { target, .. }) if view.state.members.contains(&target) => {
+                        kicks.push((target, e.id()))
+                    }
+                    Some(Action::Unban { target }) if view.state.members.contains(&target) => {
+                        unbans.push((target, e.id()))
+                    }
+                    _ => {}
+                }
+            }
+            let lifted_by: Vec<Vec<RecordId>> = kicks
+                .iter()
+                .map(|(key, kick)| {
+                    unbans
+                        .iter()
+                        .filter(|(of, unban)| of == key && log.resolver.reaches(*kick, &[*unban]))
+                        .map(|(_, unban)| *unban)
+                        .collect()
+                })
+                .collect();
+            let after_unban = |r: &Record| {
+                lifted_by.iter().all(|lifts| lifts.iter().any(|u| log.resolver.reaches(*u, r.auth_deps())))
+            };
             let mut by_channel: BTreeMap<ChannelId, Vec<(RecordId, u64)>> = BTreeMap::new();
             for r in &log.channel {
                 let Scope::Channel(channel) = r.scope() else { continue };
@@ -5917,7 +5953,8 @@ impl Inner {
                     && !touched.contains(&r.id())
                     && !log.resolver.reaches(join, r.auth_deps())
                     && after_plain(r, channel)
-                    && after_lowering(r);
+                    && after_lowering(r)
+                    && after_unban(r);
                 if fits && channel_readers(&view, channel).contains(&joiner) {
                     by_channel.entry(channel).or_default().push((r.id(), r.ts()));
                 }

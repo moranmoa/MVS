@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 
 use crate::access::{KeyBinder, MemberReadGate, MemberStubGate, NoticeKey};
 use crate::gate::MemberGate;
-use crate::ports::{DeviceLinkAddr, DeviceLinkError, DeviceLinkInbound, Network, Reach};
+use crate::ports::{DeviceLinkAddr, DeviceLinkError, DeviceLinkInbound, Network, PreviousSecret, Reach};
 use crate::types::SendState;
 use crate::voice::VoiceNet;
 use crate::Core;
@@ -114,12 +114,17 @@ fn advance(states: &SendStates, id: RecordId, to: SendState) -> bool {
     true
 }
 
+/// An opened server: its secret's tag ([`secret_tag`]) and its open channels.
+type OpenedServer = ([u8; 32], BTreeSet<ChannelId>);
+
 pub struct SyncNetwork {
     runtime: Runtime,
     node: Node,
     store: PathBuf,
-    /// Servers opened members-only (GAP-4), with the channels opened.
-    opened: Mutex<HashMap<ServerId, BTreeSet<ChannelId>>>,
+    /// Servers opened members-only (GAP-4), with a tag of the secret they
+    /// were opened with (T17: a new one moves the server) and the channels
+    /// opened.
+    opened: Mutex<HashMap<ServerId, OpenedServer>>,
     /// Servers fetched at least once (the first fetch waits for the pull).
     fetched: Mutex<HashSet<ServerId>>,
     binder: Arc<KeyBinder>,
@@ -138,12 +143,16 @@ pub struct SyncNetwork {
     reports: Mutex<Option<Receiver<VoiceSignal>>>,
     /// T8-02: invite publications members pushed, until the core takes them.
     invite_pushes: InvitePushes,
+    /// T17 marker: unknown-kind records the node reported (a member's, once
+    /// per (server, kind)), until the core takes them. In memory only.
+    unknown_records: UnknownRecords,
     /// Device link (new device): what arrived on the link.
     link_inbox: LinkInbox,
     relay: Multiaddr,
 }
 
 type InvitePushes = Arc<Mutex<Vec<(ServerId, Vec<u8>)>>>;
+type UnknownRecords = Arc<Mutex<Vec<records::UnknownRecord>>>;
 /// Device link (new device): what arrived on the link, until the core takes it.
 type LinkInbox = Arc<Mutex<Vec<DeviceLinkInbound>>>;
 /// Inbound link messages kept (sync answers at most a few per link).
@@ -165,8 +174,41 @@ fn link_peer(to: &DeviceLinkAddr) -> Result<PeerId, DeviceLinkError> {
 /// Pushed publications kept between two sync rounds; more are dropped (a
 /// member re-announces when it binds again).
 const INVITE_PUSH_QUEUE: usize = 1024;
+/// T17 marker: reports waiting for the core (the node already caps them per
+/// server; this only bounds memory if the core stops draining).
+const UNKNOWN_QUEUE: usize = 1024;
 
 impl SyncNetwork {
+    /// Tests only: a direct (non-circuit) address this node listens on, with
+    /// its peer ID, for another test node to bootstrap from. Waits up to 10 s.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn test_direct_addr(&self) -> Multiaddr {
+        use libp2p::multiaddr::Protocol;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let addrs = self.runtime.block_on(self.node.listen_addrs()).unwrap_or_default();
+            let direct = addrs.into_iter().find(|a| {
+                !a.iter().any(|p| p == Protocol::P2pCircuit)
+                    && a.iter().any(|p| matches!(p, Protocol::Ip4(ip) if ip.is_loopback()))
+            });
+            if let Some(addr) = direct {
+                return addr.with(Protocol::P2p(self.node.peer_id()));
+            }
+            assert!(Instant::now() < deadline, "never listened directly");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Tests only (T17 marker): sends `bytes` as a record of `server`'s
+    /// control log, unchecked, as a newer version would (see
+    /// `Node::test_raw`).
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn test_raw(&self, server: ServerId, bytes: Vec<u8>, push: bool) {
+        self.node.test_raw(&log_name(server, Scope::Control), bytes, push).unwrap();
+    }
+
     /// Starts a node in `data_dir` (its `store.db` and `node.key`) that
     /// reaches peers through `relays` (see [`relay_addrs`]).
     pub fn start(
@@ -249,6 +291,8 @@ impl SyncNetwork {
         node.set_report_sink(report_tx.clone())?;
         let invite_pushes: InvitePushes = Arc::default();
         let pushes = invite_pushes.clone();
+        let unknown_records: UnknownRecords = Arc::default();
+        let unknowns = unknown_records.clone();
         let link_inbox: LinkInbox = Arc::default();
         let inbox = link_inbox.clone();
         runtime.spawn(async move {
@@ -288,6 +332,17 @@ impl SyncNetwork {
                         false
                     }
                     NodeEvent::Stored { .. } | NodeEvent::Lagged { .. } => true,
+                    // T17 marker: the core re-checks the author and flags the
+                    // server (`take_unknown_records`). Bounded: the node
+                    // reports at most MAX_UNKNOWN_KINDS_PER_SERVER per server
+                    // per run, and the queue is drained every round.
+                    NodeEvent::UnknownRecord(unknown) => {
+                        let mut queue = unknowns.lock().expect("not poisoned");
+                        if queue.len() < UNKNOWN_QUEUE {
+                            queue.push(unknown);
+                        }
+                        true
+                    }
                     // B6: my messages' send state moves on; a round re-announces.
                     NodeEvent::Sent { id } => advance(&states, id, SendState::Sent),
                     NodeEvent::Delivered { id } => advance(&states, id, SendState::Received),
@@ -331,6 +386,7 @@ impl SyncNetwork {
             media: Mutex::new(Some(media)),
             reports: Mutex::new(Some(reports)),
             invite_pushes,
+            unknown_records,
             link_inbox,
             relay: relay_copy,
         })
@@ -618,11 +674,24 @@ impl Network for SyncNetwork {
             records = self.read(&log);
         }
         // And every channel opened for it.
-        let channels = self.opened.lock().expect("not poisoned").get(&server).cloned();
+        let channels = self.opened.lock().expect("not poisoned").get(&server).map(|(_, c)| c.clone());
         for channel in channels.unwrap_or_default() {
             records.extend(self.read(&log_name(server, Scope::Channel(channel))));
         }
         records
+    }
+
+    /// G-53r: a rejoin must not judge from this device's own copy alone (a
+    /// kick it holds, an undo it missed): the node asks peers for the whole
+    /// control log and waits, up to [`FIRST_FETCH_WAIT`], until a peer that
+    /// holds the server answered. Then the merged log is read.
+    fn fetch_fresh(&self, server: ServerId) -> (Vec<Record>, bool) {
+        self.fetched.lock().expect("not poisoned").insert(server);
+        let fresh = self
+            .runtime
+            .block_on(async { tokio::time::timeout(FIRST_FETCH_WAIT, self.node.fresh_pull(server)).await });
+        let confirmed = matches!(fresh, Ok(Ok(())));
+        (self.fetch(server), confirmed)
     }
 
     fn unlock(&self, key: &records::SigningKey) {
@@ -751,18 +820,25 @@ impl Network for SyncNetwork {
         std::mem::take(&mut *self.invite_pushes.lock().expect("not poisoned"))
     }
 
+    /// T17 marker: what the node reported since the last call (see
+    /// `NodeEvent::UnknownRecord`).
+    fn take_unknown_records(&self) -> Vec<records::UnknownRecord> {
+        std::mem::take(&mut *self.unknown_records.lock().expect("not poisoned"))
+    }
+
     fn open_server(&self, server: ServerId, secret: &[u8; 32], channels: &BTreeSet<ChannelId>) {
         let mut opened = self.opened.lock().expect("not poisoned");
-        let have = match opened.get_mut(&server) {
-            Some(have) => have,
-            None => {
-                if let Err(e) = self.node.open_server(server, ServerSecret::from_bytes(*secret)) {
-                    eprintln!("mvs-core: sync can't open a server: {e}");
-                    return;
-                }
-                opened.entry(server).or_default()
+        let tag = secret_tag(secret);
+        // New, or (T17, S5) a new secret: the node opens or moves the server
+        // (its open channels move with it).
+        if opened.get(&server).is_none_or(|(had, _)| *had != tag) {
+            if let Err(e) = self.node.open_server(server, ServerSecret::from_bytes(*secret)) {
+                eprintln!("mvs-core: sync can't open a server: {e}");
+                return;
             }
-        };
+            opened.entry(server).or_default().0 = tag;
+        }
+        let Some((_, have)) = opened.get_mut(&server) else { return };
         for channel in channels {
             if have.contains(channel) {
                 continue;
@@ -776,16 +852,42 @@ impl Network for SyncNetwork {
         }
     }
 
-    /// Forgets that `server` is open here. TODO(server lifecycle, piece 3,
-    /// dev-sync): `Node::close_server` unsubscribes its topics and drops its
-    /// pending records; until then the node keeps its logs open (the core
-    /// no longer reads them). It MUST flush our own unsent records first
-    /// (the Tech Lead, #261): a dropped `Leave` keeps us in everyone's
-    /// member list and nobody re-keys. The core only closes a left server
-    /// after its `Leave` was delivered (the leave outbox).
+    /// GAP-27: stops syncing `server` and removes it from store.db
+    /// (`Node::close_server`: topics left, per-server state dropped,
+    /// records, heads and remembered members purged, the WAL truncated).
+    /// Our own records of it that haven't left yet get a short while to go
+    /// first (the Tech Lead, #261); a `Leave` is covered by the core's leave
+    /// outbox, which closes a left server only once a member has it.
     fn close_server(&self, server: ServerId) {
         self.opened.lock().expect("not poisoned").remove(&server);
+        // G-53r: opened again later, it is new to this process again.
+        self.fetched.lock().expect("not poisoned").remove(&server);
+        if let Err(e) = self.node.close_server(server) {
+            eprintln!("mvs-core: sync can't close a server: {e}");
+        }
     }
+
+    /// GAP-27 (part 2): `Node::retain_servers`.
+    fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+        if let Err(e) = self.node.retain_servers(*identity, keep.clone()) {
+            eprintln!("mvs-core: sync can't reconcile its store: {e}");
+        }
+    }
+
+    /// T17 (S3/S4): the node serves each old secret's frozen prefix
+    /// read-only (`Node::set_previous_secrets`); it keeps only their control
+    /// handles. Expired ones were already left out by the core.
+    fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
+        let previous = previous.iter().map(|p| (ServerSecret::from_bytes(*p.secret), p.replaced_by)).collect();
+        if let Err(e) = self.node.set_previous_secrets(server, previous) {
+            eprintln!("mvs-core: sync can't keep a rotated secret: {e}");
+        }
+    }
+}
+
+/// A tag of a server secret, to notice a new one without keeping a copy.
+fn secret_tag(secret: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("mvs/syncnet/secret-tag/v1", secret)
 }
 
 #[cfg(test)]

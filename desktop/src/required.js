@@ -130,6 +130,33 @@ function cleanRequired(v) {
   return { version };
 }
 
+/**
+ * The launch gate's hold, from getAppInfo ({ updateHold,
+ * updateLastVerifiedAt }) or update.hold ({ reason, lastVerifiedAt }):
+ * { reason: 'checking' | 'unverified', lastVerifiedAt: ms | null }, null when
+ * nothing holds, or undefined for anything else (ignored). lastVerifiedAt is
+ * kept only with 'unverified', and only as a whole, non-negative ms count.
+ */
+function cleanHold(v) {
+  if (!v || typeof v !== 'object') return undefined;
+  const has = (k) => Object.prototype.hasOwnProperty.call(v, k);
+  let r;
+  let at;
+  if (has('reason')) {
+    r = v.reason;
+    at = v.lastVerifiedAt;
+  } else if (has('updateHold')) {
+    r = v.updateHold;
+    at = v.updateLastVerifiedAt;
+  } else {
+    return undefined;
+  }
+  if (r === null) return null;
+  if (r !== 'checking' && r !== 'unverified') return undefined;
+  const ok = r === 'unverified' && Number.isSafeInteger(at) && at >= 0;
+  return { reason: r, lastVerifiedAt: ok ? at : null };
+}
+
 /** The core's update.progress percent: a 25 % step, or null (stopped). Anything else: undefined (ignored). */
 function cleanPercent(payload) {
   if (payload === null) return null;
@@ -148,16 +175,27 @@ function cleanPercent(payload) {
  * (the banner says so: update.required.callEnded). `downloadPercent` (0.7.0,
  * UX spec §2/§6): the payload download in 25 % steps from the core's
  * update.progress, null when no download is running (none yet, failed, or
- * staged: update.ready then says the update is ready).
+ * staged: update.ready then says the update is ready). It follows every
+ * payload download, optional ones too, not only while required: an optional
+ * download also sends update.gate with phase 'none' and a percent, so a
+ * banner that only cares about the required case checks `phase` first.
  */
 function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
   let required = null; // { version } once set; never cleared in this process
   let endedCall = false;
   let downloadPercent = null;
+  // 0.7.0 launch gate (#712): the core holds sync while it checks, or when no
+  // check has worked for 7 days. Cleared when the core says so.
+  let hold = null; // { reason: 'checking' | 'unverified', lastVerifiedAt }
 
-  const active = () => !!required;
-  /** 'none' | 'gated'. */
+  // update.hold events seen; a getAppInfo answer sent before the latest one is stale (SL nit, #727).
+  let holdEvents = 0;
+
+  const active = () => !!required || !!hold;
+  /** 'none' | 'gated': the required case only (a hold shows as active + reason). */
   const phase = () => (required ? 'gated' : 'none');
+  /** 'required' wins over a hold; null when nothing holds the app. */
+  const reason = () => (required ? 'required' : hold ? hold.reason : null);
   const state = () => ({
     required: !!required,
     version: required ? required.version : null,
@@ -165,8 +203,12 @@ function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
     phase: phase(),
     endedCall,
     downloadPercent,
+    reason: reason(),
+    // The banner's Details: only with 'unverified' (and never under 'required').
+    lastVerifiedAt: !required && hold && hold.reason === 'unverified' ? hold.lastVerifiedAt : null,
   });
   const changed = () => onChange(state());
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
   /** A call still running under a required update ends now. True if it ended one. */
   const endRunningCall = () => {
@@ -196,6 +238,33 @@ function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
       changed();
       return true;
     },
+    /** Take before sending getAppInfo; pass to setHold with its answer. */
+    holdMark() {
+      return holdEvents;
+    },
+    /**
+     * The launch gate (#712, #714): getAppInfo's { updateHold,
+     * updateLastVerifiedAt } or update.hold's { reason, lastVerifiedAt }, as
+     * cleanHold reads them. A hold never ends a call (sync isn't up while it
+     * holds, so there is none to end); it only keeps the page read-only. True
+     * if the state changed.
+     *
+     * `asked` (getAppInfo only): holdMark() taken before that request was
+     * sent. An update.hold that came after it is newer than the answer (the
+     * answer resolves a tick after the event line behind it), so the answer's
+     * hold is dropped (SL nit, #727). Events pass no `asked`.
+     */
+    setHold(payload, asked) {
+      const next = cleanHold(payload);
+      if (next === undefined) return false;
+      if (asked === undefined) holdEvents++;
+      else if (asked !== holdEvents) return false;
+      const before = state();
+      hold = next;
+      if (same(before, state())) return false;
+      changed();
+      return true;
+    },
     /**
      * The core's update.progress ({ version, percent }), or null once the
      * update is staged (update.ready). Only a 25 % step or null counts; a
@@ -216,9 +285,14 @@ function createRequiredGate({ inCall, endCall, onChange = () => {} }) {
     get active() {
       return active();
     },
-    /** May the page send this core command now? Not required: anything. Required: reads and the update. */
+    /**
+     * May the page send this core command now? Nothing holding: anything.
+     * Required, checking or unverified: reads and the update (the core
+     * refuses the rest with update-required anyway; the page's controls say
+     * why instead).
+     */
     allows(cmd) {
-      if (!required) return true;
+      if (!active()) return true;
       return READ_ONLY.has(cmd) || UPDATE.has(cmd);
     },
   };
@@ -249,4 +323,4 @@ function createCheckThrottle({ run, now = Date.now, every = CHECK_EVERY_MS }) {
   };
 }
 
-module.exports = { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, cleanPercent, createRequiredGate, createCheckThrottle };
+module.exports = { READ_ONLY, UPDATE, NOT_READ_ONLY, CHECK_EVERY_MS, cleanRequired, cleanHold, cleanPercent, createRequiredGate, createCheckThrottle };

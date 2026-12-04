@@ -509,6 +509,27 @@ pub struct AppInfo {
     /// (RU1) for the rest of the process.
     #[serde(default)]
     pub update_required: Option<UpdateRequired>,
+    /// The launch gate (`docs/design/always-required-update.md` §2):
+    /// `checking` while the first update check of this start runs,
+    /// `unverified` when it failed and the last verified check is more than
+    /// 7 days old (or the clock went back). While set, the core signs and
+    /// syncs nothing, as for a required update; `null` otherwise.
+    #[serde(default)]
+    pub update_hold: Option<UpdateHold>,
+    /// With `updateHold: "unverified"`: when the last verified check was
+    /// (ms), for the banner's Details. `null` otherwise.
+    #[serde(default)]
+    pub update_last_verified_at: Option<u64>,
+}
+
+/// Why the launch gate holds sync (`AppInfo.updateHold`, `update.hold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateHold {
+    /// The launch check is running (at most `LAUNCH_CHECK_TIMEOUT`).
+    Checking,
+    /// "Can't check for updates": nothing says an update exists.
+    Unverified,
 }
 
 /// `AppInfo.updateRequired` and `update.required`.
@@ -648,6 +669,12 @@ pub enum Event {
     /// A required update turned on (or the version on offer changed).
     #[serde(rename = "update.required")]
     UpdateRequired(UpdateRequired),
+    /// The launch gate changed: `checking`, `unverified`, or `null` once
+    /// sync may start.
+    /// `lastVerifiedAt` (ms): the last verified check, only with
+    /// `unverified` (the banner's Details); `null` otherwise.
+    #[serde(rename = "update.hold", rename_all = "camelCase")]
+    UpdateHold { reason: Option<UpdateHold>, last_verified_at: Option<u64> },
     /// Voice: my call changed (join, leave, mute, timeout). After a leave,
     /// or a refusal by a full call, its participants are empty.
     #[serde(rename = "call.state")]

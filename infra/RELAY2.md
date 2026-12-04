@@ -73,22 +73,63 @@ variables, never in git):
 
 (`/ip4/<public ip>/...` works the same if there is no DNS name.)
 
+## Adding relay-2 to the alpha build's static list
+
+**Not cleared yet.** Q10 condition (Tech Lead): latency numbers with relay-2
+in the path pass on two networks, measured in the approved live round. That's
+not before 2026-12-04 05:00Z, and the second network is the owner's laptop or a
+phone hotspot. Steps 1–5 start only after that.
+
+The client side is ready, because multi-relay parts A–C (#409, #448, #477)
+take a relay list and a bootstrap list (see "What the client needs"). After
+the measurement, what's left is configuration, nothing in git:
+
+1. **Router (owner):** 4011/tcp and 4011/udp forwarded to this PC (above).
+   Confirm it from outside in the live measurement.
+2. **A public hostname for relay-2 (owner, Q10):** a DNS name that points at
+   the public IP. Never the private domain, never a bare IP in the build.
+3. **Repository variables (owner or manager only).** List entries are
+   separated by commas, and each one is pinned by `/p2p/`:
+
+   ```text
+   MVS_RELAY_ADDRS     = /dns4/<relay-1 host>/tcp/443/wss/p2p/<relay-1 id>,
+                         /dns4/<relay-2 host>/tcp/4011/p2p/<relay-2 id>
+   MVS_RELAY_TCP_ADDRS = /dns4/<relay-1 tcp host>/tcp/4001/p2p/<relay-1 id>,
+                         /dns4/<relay-1 tcp host>/udp/4001/quic-v1/p2p/<relay-1 id>,
+                         /dns4/<relay-2 host>/tcp/4011/p2p/<relay-2 id>,
+                         /dns4/<relay-2 host>/udp/4011/quic-v1/p2p/<relay-2 id>
+   ```
+
+   - The lists take precedence over `MVS_RELAY_ADDR` and
+     `MVS_RELAY_TCP_ADDR`, which stay as the fallback.
+   - Relay-1's wss entry stays first: it becomes `relay`, the default
+     route.
+   - Every relay needs at least one bootstrap entry, and every bootstrap
+     entry must belong to a listed relay, or the build fails.
+4. **Check before a tag:** run the release workflow by hand
+   (workflow_dispatch). Its "check relay variables" job runs the same
+   `write-relay-config.mjs` as the tag build and prints counts only (here
+   "2 relays configured", "4 bootstrap address(es) configured").
+5. **The next tag build** carries both relays. Live relay config changes
+   (PEER_RELAYS, compose) still go only from main, with the manager's OK.
+
 ## What the client needs
 
-- **A bootstrap list, not one address.** The build-time config
-  (`write-relay-config.mjs` → `mvs-config.json`) has one `relay` (wss) and a
-  `bootstrap` array, but the release workflow fills `bootstrap` from a single
-  repository variable (`MVS_RELAY_TCP_ADDR`). To ship relay-2, the variable
-  and the script must take a comma-separated list (relay-1 TCP, relay-2 TCP,
-  and each relay's `/quic-v1`), each entry checked and pinned by `/p2p/`.
-  That's a small devops PR when the owner wants relay-2 in a release.
-- **Device link:** device-link (#398) dials through our own relay and ignores
-  the QR's circuit, so two devices on different relays wouldn't meet. Fix
-  that before clients are spread over two relays (Tech Lead, 2026-11-17).
-- **Backups:** each relay keeps its own mailbox and puts provider records only
-  in its own DHT store (provider republishing is off, see README "Backup
-  mailbox"). With two relays, clients must write to both, or republishing must
-  come back on (GAP-9).
+The earlier caveats are closed by multi-relay part B (#477; checked by the
+Tech Lead on main, 2026-12-03):
+
+- **Every listed relay is a relay of ours.** `syncnet.rs` passes relays 2..n
+  as `more_relays`. `Node::new` dials each one and keeps a circuit reservation
+  on each (`discover` → `listen_on_circuit(i)`).
+- **Device link (#398): closed.** `link_request` dials `circuits_to(peer)`, a
+  circuit through each relay of ours that we're connected to. Two devices on
+  different relays meet through whichever relay both hold.
+- **Backups (GAP-9): closed for clients.** `put_backup` writes to
+  `relays_connected()`, which is every connected relay's mailbox. The fetch
+  asks each connected peer, relays included. Provider republishing can stay
+  off.
+- **Residual (not a blocker):** a client that reaches only one relay writes
+  only to that one, the same as when a relay is down today.
 
 ## Limits of "the same PC"
 

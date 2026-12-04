@@ -152,6 +152,20 @@ export const AlertIcon = (p: IconProps) => (
     <path d="M12 8v5M12 16.5v.01" />
   </Icon>
 );
+/** ⓘ: neutral information (G-53r: the reinvite line in Removed accounts). */
+export const InfoIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 11v5M12 7.5v.01" />
+  </Icon>
+);
+/** ⚠: a warning that names no action (launch-update-check §2: "Can't check for updates"). */
+export const WarningIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M12 3.5 21.5 20h-19z" />
+    <path d="M12 10v4.5M12 17.5v.01" />
+  </Icon>
+);
 export const RefreshIcon = (p: IconProps) => (
   <Icon {...p}>
     <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" />

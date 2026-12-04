@@ -34,6 +34,29 @@ use crate::voice::{self, VoiceNet};
 use updater::client::UpdateEvent;
 
 const DEFAULT_STORAGE_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Latency (TL plan, 2026-12-03): a sync round phase that holds the core
+/// lock longer than this is logged (debug, `mvs::lock`).
+const SYNC_LOCK_SLOW_MS: u64 = 500;
+/// Latency: a step inside `run` (the member relay check) logged when it
+/// holds the lock longer than this.
+const SLOW_LOCK_STEP_MS: u64 = 250;
+
+/// Logs, on drop, a sync round phase that held the core lock for longer
+/// than [`SYNC_LOCK_SLOW_MS`]. Durations only.
+struct LockHold {
+    phase: &'static str,
+    since: std::time::Instant,
+}
+
+impl Drop for LockHold {
+    fn drop(&mut self) {
+        let held_ms = self.since.elapsed().as_millis() as u64;
+        if held_ms > SYNC_LOCK_SLOW_MS {
+            tracing::debug!(target: "mvs::lock", phase = self.phase, held_ms, "sync round held the core lock");
+        }
+    }
+}
 const KV_STORAGE_LIMIT: &str = "storage-limit";
 const KV_UPDATE_CHANNEL: &str = "update-channel";
 /// GAP-6r: `[1]` while relay-only is on. Per device, not per identity: it's
@@ -404,6 +427,14 @@ struct Inner {
     /// this version, for the rest of the process. Inside, the newer version
     /// on offer. While set, the core signs nothing and syncs nothing.
     update_required: Option<Option<String>>,
+    /// The launch gate (always-required-update.md §2): `Some` while the
+    /// launch check runs or past its grace. Held like RU1: nothing signed,
+    /// nothing synced, and the network not even started.
+    update_hold: Option<UpdateHold>,
+    /// G-53r-2 (TL, SL): rotations this core didn't move to because their
+    /// `replaces` named no secret it held before them. Their count is in
+    /// `exportDiagnostics`; nothing else about them is kept or logged.
+    rotations_ignored: HashSet<RecordId>,
     /// G-48: delivers report boxes (sync); `None` without a network.
     report_net: Option<Arc<dyn crate::report::ReportNet>>,
     /// G-48: reports kept per server ([`MAX_STORED_REPORTS`]; lower only in
@@ -538,6 +569,15 @@ pub struct Core {
     /// G-78: app-lock attempts run one at a time, so the counter can't be
     /// raced past its delay.
     app_lock_gate: Mutex<()>,
+    /// The launch gate's hand to mvs-core: whether the network may start.
+    net_gate: (Mutex<NetGate>, std::sync::Condvar),
+}
+
+/// [`Core::wait_network_release`]'s state.
+#[derive(Clone, Copy)]
+struct NetGate {
+    open: bool,
+    stopped: bool,
 }
 
 /// G-91: a restore's progress. The backup is fetched until found (with
@@ -585,21 +625,17 @@ struct PendingJoin {
 /// Events collected while the lock is held, emitted after it is released.
 type Events = Vec<Event>;
 
-/// T17: whether this release writes `SecretRotation` records; reading them
-/// is always on. **It flips only together with** (Tech Lead and Security
-/// Lead on #609, T17-W1):
-/// - S3/S4, sync serving and reading the old secret's frozen prefix from the
-///   kept previous secret; without it, a member offline during a rotation is
-///   stranded on the old secret;
-/// - S5, re-issued invites with the owner notice, and the backup and LAN
-///   beacon key following the rotation;
-/// - the release that requires updating (older cores refuse kind 25).
-///
-/// The const assertion below fails the build until this is revisited.
-const WRITE_SECRET_ROTATION: bool = false;
-// Tech Lead on #609: whoever flips it ships S3/S4 and S5 in the same change
-// and removes this line there.
-const _: () = assert!(!WRITE_SECRET_ROTATION, "S3/S4 and S5 must ship with the flip");
+/// T17-W1: this release writes `SecretRotation` records; reading them is
+/// always on. On since 0.7.0, which ships everything the flip waited for
+/// (Tech Lead and Security Lead on #609):
+/// - S3/S4 (#702): sync moves to a rotated secret and serves the old one's
+///   frozen prefix, so a member offline during a rotation catches up;
+/// - S5 (#630): re-issued invites with the owner notice, and the backup and
+///   LAN beacon key following the rotation;
+/// - a required release: 0.7.0 revokes every earlier version, so a 0.6.0
+///   core (which follows the secret but can't move its sync) stops at RU1's
+///   "update required" instead of stalling silently.
+const WRITE_SECRET_ROTATION: bool = true;
 
 /// T17 (Q2, Security Lead T17-W1): how long the secret a rotation replaced
 /// stays, sealed, for reading the old secret's frozen prefix.
@@ -611,6 +647,69 @@ pub const ADMIN_LEAVE_ROTATE_MS: u64 = 24 * 60 * 60 * 1000;
 /// T17: the most an admin waits on top, from a hash of its key and the
 /// server, so several admins rarely rotate at once.
 pub const ADMIN_LEAVE_JITTER_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// G-53r-2: the control-log handle of a server's sync secret (what a
+/// `SecretRotation` names in `replaces`). Never logged.
+fn control_handle(secret: &[u8; 32]) -> [u8; 32] {
+    *sync::ServerSecret::from_bytes(*secret).handle(sync::Scope::Control).as_bytes()
+}
+
+/// G-53r-2: one rotation's (author, rotation ID), its `replaces`, and its
+/// parts.
+type RotationGroup = ((PublicKey, RecordId), [u8; 32], Vec<Record>);
+
+/// G-53r-2 (TL, SL conditions 1 and 2): whether this link's secret, by its
+/// control handle, was rotated away for `me`. Then the link no longer works
+/// for me, whatever the log says about a kick: the kick and undo logic only
+/// judge a log under the current secret.
+/// - Only authority-accepted parts count (`secret_rotations`: a forged or
+///   voided part never does), in complete rotations that open, grouped by
+///   (author, rotation) as `current_secret_rotation` does.
+/// - Only the current chain counts: the latest complete rotation in linear
+///   order (the one members move to) and the ones it names as `prev`, back
+///   to epoch 0. A concurrent rotation that lost names nothing current.
+/// - Rotated away: a rotation on that chain names `handle` in `replaces`,
+///   and the latest one isn't sealed for me. If it is, I move to it once in
+///   (a restore from an older backup, a member offline through it).
+/// - A withheld rotation leaves no evidence, and the old secret still opens
+///   nothing current.
+fn rotated_away(view: &ServerView, cipher: &dyn GroupCipher, me: &PublicKey, handle: &[u8; 32]) -> bool {
+    let by_id: HashMap<RecordId, &Record> = view.records.iter().map(|r| (r.id(), r)).collect();
+    // (author, rotation) -> its `replaces` and parts, ordered by where each
+    // group's latest part sits in linear order.
+    let mut groups: Vec<RotationGroup> = Vec::new();
+    for record in view.state.secret_rotations.iter().filter_map(|id| by_id.get(id)) {
+        let Some(Action::SecretRotation { rotation, replaces, .. }) = Action::from_record(record) else { continue };
+        let key = (record.author(), rotation);
+        match groups.iter().position(|(k, _, _)| *k == key) {
+            Some(at) => {
+                let mut group = groups.remove(at);
+                group.2.push((*record).clone());
+                groups.push(group);
+            }
+            None => groups.push((key, replaces, vec![(*record).clone()])),
+        }
+    }
+    let opened: Vec<(crate::ports::OpenedSecret, [u8; 32])> = groups
+        .iter()
+        .filter_map(|(_, replaces, parts)| cipher.open_secret(view.id, parts).ok().map(|o| (o, *replaces)))
+        .collect();
+    let Some((latest, _)) = opened.last() else { return false };
+    if latest.recipients.contains(me) {
+        return false;
+    }
+    // The chain, from the latest back through `prev` (bounded: each step is
+    // a different rotation).
+    let mut at = opened.last();
+    for _ in 0..opened.len() {
+        let Some((rotation, replaces)) = at else { break };
+        if replaces == handle {
+            return true;
+        }
+        at = rotation.prev.and_then(|prev| opened.iter().rev().find(|(o, _)| o.rotation == prev));
+    }
+    false
+}
 
 /// T17: the rotation whose secret this device moved to, per server.
 fn secret_rotation_key(server: ServerId) -> String {
@@ -754,6 +853,8 @@ impl Core {
             calls: voice::Calls::default(),
             typing: typing::Typing::default(),
             update_required: None,
+            update_hold: None,
+            rotations_ignored: HashSet::new(),
             report_net: None,
             report_store_cap: MAX_STORED_REPORTS,
             key_pending: Vec::new(),
@@ -812,6 +913,7 @@ impl Core {
             keys_locked: AtomicBool::new(false),
             media: Arc::default(),
             app_lock_gate: Mutex::new(()),
+            net_gate: (Mutex::new(NetGate { open: true, stopped: false }), std::sync::Condvar::new()),
         })
     }
 
@@ -930,6 +1032,12 @@ impl Core {
             eprintln!("mvs-core: the database wasn't emptied: {:?}", e.code);
         }
         inner.me = None;
+        // Relay health (SL condition 3): sync's presence log goes with the
+        // identity, in memory too (dev-sync), and the core's snapshots.
+        self.ports.network.clear_relay_presence();
+        inner.relay_health.clear();
+        inner.relay_staff.clear();
+        inner.relay_tick = None;
         inner.logs.clear();
         inner.calls = voice::Calls::default();
         inner.key_pending.clear();
@@ -949,8 +1057,8 @@ impl Core {
     pub fn unlock_keys(&self) {
         self.keys_locked.store(false, Ordering::SeqCst);
         unlock_cipher(&self.ports, self.lock().me.as_ref());
-        // Never reopened while a required update holds (RU1).
-        if self.lock().update_required.is_none() {
+        // Never reopened while a required update or the launch gate holds (RU1).
+        if !self.lock().sync_held() {
             self.media.unshut();
         }
     }
@@ -974,8 +1082,18 @@ impl Core {
         let result = {
             let mut inner = self.lock();
             let result = f(&mut inner, &self.ports, &mut events);
+            // SL on #715: what a prune or purge deleted leaves the WAL too.
+            // Never fails the command; a failed scrub stays pending.
+            if let Err(e) = inner.db.scrub() {
+                eprintln!("mvs-core: the WAL wasn't checkpointed: {:?}", e.code);
+            }
             // Member relays: anything the command changed is announced.
+            let started = std::time::Instant::now();
             inner.check_member_relay(&self.ports, &mut events);
+            let relay_ms = started.elapsed().as_millis() as u64;
+            if relay_ms > SLOW_LOCK_STEP_MS {
+                tracing::debug!(target: "mvs::lock", relay_ms, "member relay check held the core lock");
+            }
             // G-81: my call changed: the frame gate and the node follow, the
             // gate first (SL on #554).
             if events.iter().any(|e| matches!(e, Event::CallState(_))) {
@@ -1148,6 +1266,9 @@ impl Core {
             }
             let phrase = RecoveryPhrase::parse(words).map_err(phrase_error)?;
             inner.vault.restore(&phrase).map_err(vault_error)?;
+            // Relay health (SL on #684): an identity restored here starts
+            // with no presence data of whoever used this device before.
+            ports.network.clear_relay_presence();
             inner.db.delete(KV_RECOVERY_CHALLENGE)?;
             let me = inner.new_me(phrase, profile)?;
             let identity = inner.identity_json(&me)?;
@@ -1232,11 +1353,12 @@ impl Core {
                 self.restore.lock().expect("not poisoned").waiting.remove(&server);
                 continue;
             }
-            let fetched = self.open_and_fetch(server, &secret);
+            let (fetched, confirmed) = self.open_and_fetch(server, &secret);
             // "Invalid" is final only with evidence in the log (Security Lead
             // on #457): a partial log could otherwise drop a server I'm in.
+            // And only on a log a peer that holds the server refreshed (G-53r).
             let me = self.lock().me.as_ref().map(Me::key);
-            let judged = me.is_some_and(|me| removal_shown(server, me, &fetched));
+            let judged = confirmed && me.is_some_and(|me| removal_shown(server, me, &fetched));
             let status = self.run(|inner, ports, events| {
                 // No invite: a member I still am needs none; anyone else is
                 // refused by authority and nothing is stored or sent.
@@ -1539,6 +1661,12 @@ impl Core {
         self.log_links("join: links at start");
         let status = self.try_join(&link)?;
         tracing::info!(target: "mvs::join", outcome = join_status_name(&status), "join: first attempt done");
+        if matches!(status, JoinStatus::Joined { .. }) {
+            // Latency (TL plan, target: first keyed send ≤ 6 s): a sync round
+            // now, not at the next tick, so the join re-key is fetched (and a
+            // send held for it goes out) as soon as the inviter publishes it.
+            self.ports.network.wake();
+        }
         if matches!(status, JoinStatus::NobodyOnline { .. }) {
             // The inviter may not be reachable yet: keep trying (`retry_joins`).
             let now = Instant::now();
@@ -1562,11 +1690,19 @@ impl Core {
                 if self.lock().db.closed_at(server)?.is_some() {
                     return Ok(JoinStatus::Closed { link: link.to_owned() });
                 }
-                let fetched = self.open_and_fetch(server, &secret);
-                tracing::info!(target: "mvs::join", records = fetched.len(), "join: fetched the server's control log");
+                let (fetched, confirmed) = self.open_and_fetch(server, &secret);
+                tracing::info!(target: "mvs::join", records = fetched.len(), confirmed, "join: fetched the server's control log");
+                // Latency (TL plan): how long the join waits for the core lock,
+                // and how long its core work takes. Durations only.
+                let asked = std::time::Instant::now();
                 let status = self.run(|inner, ports, events| {
+                    let waited = asked.elapsed().as_millis() as u64;
+                    tracing::debug!(target: "mvs::join", lock_wait_ms = waited, "join: core lock taken");
                     inner.join(ports, server, invite, &secret, link, fetched, events)
                 })?;
+                let took = asked.elapsed().as_millis() as u64;
+                tracing::debug!(target: "mvs::join", run_ms = took, "join: core work done");
+                let status = unconfirmed_removed_retries(status, confirmed);
                 if matches!(status, JoinStatus::Removed { .. }) {
                     // Final for me: don't stay subscribed to the server.
                     self.close_candidate(server)?;
@@ -1578,13 +1714,15 @@ impl Core {
         }
     }
 
-    /// Opens `server` with its secret and fetches what reachable peers hold.
-    fn open_and_fetch(&self, server: ServerId, secret: &[u8; 32]) -> Vec<Record> {
+    /// Opens `server` with its secret and fetches what reachable peers hold;
+    /// with whether a peer that holds the server answered (G-53r).
+    fn open_and_fetch(&self, server: ServerId, secret: &[u8; 32]) -> (Vec<Record>, bool) {
         // GAP-4: only the secret lets us ask for the server's logs.
         let general = BTreeSet::from([model::default_channel(server)]);
         self.ports.network.open_server(server, secret, &general);
         // Fetch without the lock, so UI commands don't wait on the network.
-        self.ports.network.fetch(server).into_iter().filter(|r| r.server() == server).collect()
+        let (records, confirmed) = self.ports.network.fetch_fresh(server);
+        (records.into_iter().filter(|r| r.server() == server).collect(), confirmed)
     }
 
     /// T8-02: a short link carries only k and a server-ID prefix. Ask peers
@@ -1622,8 +1760,8 @@ impl Core {
             if self.lock().db.closed_at(server)?.is_some() {
                 return Ok(JoinStatus::Closed { link: link.to_owned() });
             }
-            let fetched = self.open_and_fetch(server, &opened.secret);
-            tracing::info!(target: "mvs::join", records = fetched.len(), "join: fetched the server's control log");
+            let (fetched, confirmed) = self.open_and_fetch(server, &opened.secret);
+            tracing::info!(target: "mvs::join", records = fetched.len(), confirmed, "join: fetched the server's control log");
             let author = ServerView::build(server, &Log::new(server, fetched.clone()))
                 .and_then(|view| view.state.invites.get(&opened.invite).map(|invite| invite.author));
             if !fetched.is_empty() && !author.is_some_and(|author| publication.verify(&author)) {
@@ -1634,9 +1772,10 @@ impl Core {
             } else if !author.is_some_and(|author| publication.verify(&author)) {
                 JoinStatus::Invalid { link: link.to_owned() }
             } else {
-                self.run(|inner, ports, events| {
+                let status = self.run(|inner, ports, events| {
                     inner.join(ports, server, opened.invite, &opened.secret, link, fetched, events)
-                })?
+                })?;
+                unconfirmed_removed_retries(status, confirmed)
             };
             match joined {
                 JoinStatus::Invalid { .. } | JoinStatus::NobodyOnline { .. } => {
@@ -1781,7 +1920,9 @@ impl Core {
             if inner.view(server)?.state.server_icon == icon {
                 return inner.counted_summary(&*ports.cipher, server);
             }
-            inner.cap_gate(server, model::SERVER_META_CAP)?;
+            // #700 §3.2: server-meta-v1 no longer blocks (0.7.0 is required;
+            // an older core stalls on kinds 23/24 until it updates, and says
+            // so). `getUpdateNeeded` keeps it for owners' information.
             let now = ports.clock.now_ms();
             let key = format!("{KV_ICON_SET_PREFIX}{}", model::hex_id(server.as_bytes()));
             // Only setting an image is limited: an admin must be able to
@@ -1819,7 +1960,7 @@ impl Core {
             if inner.view(server)?.state.server_description.as_deref().unwrap_or("") == text {
                 return inner.counted_summary(&*ports.cipher, server);
             }
-            inner.cap_gate(server, model::SERVER_META_CAP)?;
+            // #700 §3.2: no server-meta-v1 gate (see `set_server_icon`).
             inner.publish_control(ports, server, &Action::ServerDescription { text: text.to_owned() })?;
             let summary = inner.counted_summary(&*ports.cipher, server)?;
             events.push(Event::ServerUpdated(summary.clone()));
@@ -2031,8 +2172,8 @@ impl Core {
     /// a channel's topic; an empty one (after trimming) clears it.
     /// `bad-request` unless it is one line of at most 256 code points that
     /// passes the strict name rule; `not-found` for an unknown or deleted
-    /// channel; `not-allowed` below admin; `update-needed` until every member
-    /// reads topics. The same topic again signs nothing. Never unread, a
+    /// channel; `not-allowed` below admin. Never `update-needed` (#700 §3.2:
+    /// `getUpdateNeeded(serverId, "channel-topic-v1")` is information only). The same topic again signs nothing. Never unread, a
     /// mention or a notification: only `channel.updated`.
     pub fn set_channel_topic(&self, channel_id: &str, topic: &str) -> CoreResult<Channel> {
         let topic = authority::channel_topic(topic).ok_or(ErrorCode::BadRequest)?;
@@ -2042,10 +2183,8 @@ impl Core {
             let mut inner = self.lock();
             inner.load_mine(server)?;
             inner.lifecycle_role(server, authority::Role::Admin)?;
+            // #700 §3.2: channel-topic-v1 no longer blocks (as server-meta-v1).
             let current = inner.view(server)?.state.topics.get(&channel).cloned();
-            if current.as_deref().unwrap_or("") != topic {
-                inner.cap_gate(server, model::TOPIC_CAP)?;
-            }
             current.as_deref().unwrap_or("") == topic
         };
         if !unchanged {
@@ -2807,8 +2946,6 @@ impl Core {
     ///   11th emoji of mine on this message;
     /// - `not-found`: no such message I can see, or it is deleted;
     /// - `not-allowed`: I may not write in that channel now;
-    /// - `update-needed`: another member's version can't read reactions
-    ///   (`getUpdateNeeded(serverId, "reactions-v1")` says who);
     /// - `rate-limited`: 30 reactions of mine in this channel within a
     ///   minute.
     pub fn react(&self, message_id: &str, emoji: &str, on: bool) -> CoreResult<()> {
@@ -2825,7 +2962,8 @@ impl Core {
             if !view.state.is_member(me) || view.is_kicked(&me) || view.state.closed.is_some() {
                 return Err(ErrorCode::NotAllowed.into());
             }
-            inner.cap_gate(server, model::REACTIONS_CAP)?;
+            // #700 §3.2: reactions-v1 no longer blocks (an older core stalls
+            // the channel on kind 21 until it updates, and says so).
             let cipher = &*ports.cipher;
             let shown = inner.shown(cipher, server, channel)?;
             let live: HashSet<RecordId> =
@@ -3006,9 +3144,10 @@ impl Core {
     /// network and reports what changed. TODO(sync): driven by the sync
     /// crate's push and pull instead of a command.
     pub fn sync_now(&self) -> CoreResult<()> {
-        // RU1: no sync at all while a required update is pending: nothing
-        // fetched, nothing published, no re-key, rotation or re-join.
-        if self.lock().update_required.is_some() {
+        // RU1: no sync at all while a required update is pending (or the
+        // launch gate holds): nothing fetched, nothing published, no re-key,
+        // rotation or re-join.
+        if self.lock().sync_held() {
             return Ok(());
         }
         self.announce_device_notices();
@@ -3047,9 +3186,11 @@ impl Core {
         self.backup_round();
         let servers = {
             let mut inner = self.lock();
+            let held = std::time::Instant::now();
             if inner.me.is_none() {
                 return Ok(());
             }
+            let _hold = LockHold { phase: "open", since: held };
             // A closed server is no longer synced.
             let mut servers = inner.db.servers()?;
             servers.retain(|s| inner.db.closed_at(*s).ok().flatten().is_none());
@@ -3072,6 +3213,7 @@ impl Core {
         let fetched: Vec<(ServerId, Vec<Record>)> =
             servers.into_iter().map(|s| (s, self.ports.network.fetch(s))).collect();
         self.run(|inner, ports, events| {
+            let _hold = LockHold { phase: "store", since: std::time::Instant::now() };
             let Some(me) = inner.me.as_ref() else { return Ok(()) };
             let me = me.key();
             // Closed servers past their 30 days: purged but for their
@@ -3095,10 +3237,32 @@ impl Core {
                 };
                 let topics_before = inner.view(server)?.state.topics.clone();
                 let mut changed = false;
-                for record in records {
-                    if record.server() == server {
-                        changed |= inner.store(server, record)?;
+                let mut joins = 0usize;
+                // One transaction per server and round (TL on the WAL PR):
+                // one WAL append, not one per record. `NORMAL`: fetched.
+                inner.db.begin(false)?;
+                let ingested = (|| -> CoreResult<()> {
+                    for record in records {
+                        if record.server() == server {
+                            let join = record.kind() == Kind::Join && record.author() != me;
+                            let stored = inner.store(server, record)?;
+                            joins += usize::from(join && stored);
+                            changed |= stored;
+                        }
                     }
+                    Ok(())
+                })();
+                let ended = inner.db.end(ingested.is_ok());
+                if ingested.is_err() || ended.is_err() {
+                    // The loaded log may hold records that never reached the
+                    // disk (a rollback, or a failed commit): reload it.
+                    inner.logs.remove(&server);
+                }
+                ingested?;
+                ended?;
+                if joins > 0 {
+                    // Latency (TL plan): when another member's join is stored here.
+                    tracing::debug!(target: "mvs::keys", joins, "a member's join stored");
                 }
                 // Server lifecycle: the owner deleted it; it leaves this device.
                 if inner.view(server)?.state.closed.is_some() {
@@ -3241,6 +3405,11 @@ impl Core {
     /// raise does once it settles, having waited its own 30 days.
     pub fn correct_birth_date(&self, date: &str) -> CoreResult<AgeCorrectionPreview> {
         let preview = self.run(|inner, ports, events| {
+            // RU1 / the launch gate (TL and SL): refused before anything is
+            // written, for every kind. A lower date saved here could never
+            // post its claim or its Leaves, and nothing re-applies it later:
+            // the minors' protection would wait on the shell's gate alone.
+            inner.may_sign()?;
             let now = ports.clock.now_ms();
             let preview = inner.age_correction(date, now)?;
             match preview.kind {
@@ -3348,6 +3517,7 @@ impl Core {
             "exportedAtMs": crate::netdiag::rounded_time(self.ports.clock.now_ms()),
             "hasIdentity": inner.me.is_some(),
             "network": crate::netdiag::network_json(&self.ports.network.net_counters()),
+            "secretRotationsIgnored": inner.rotations_ignored.len(),
             "servers": inner.db.servers()?.len(),
             "storageBytes": crate::netdiag::rounded_storage(inner.db.size_bytes()?),
         });
@@ -3360,9 +3530,23 @@ impl Core {
             _ => UpdateChannel::Stable,
         };
         let relay_only = relay_only_in(&self.lock().db)?;
-        let update_required =
-            self.lock().update_required.clone().map(|version| UpdateRequired { version });
-        Ok(AppInfo { version: self.app_version.clone(), update_channel: channel, relay_only, update_required })
+        let (update_required, update_hold) = {
+            let inner = self.lock();
+            (inner.update_required.clone().map(|version| UpdateRequired { version }), inner.update_hold)
+        };
+        let update_last_verified_at = if update_hold == Some(UpdateHold::Unverified) {
+            self.updates.as_ref().and_then(|u| u.last_verified_at_ms(channel))
+        } else {
+            None
+        };
+        Ok(AppInfo {
+            version: self.app_version.clone(),
+            update_channel: channel,
+            relay_only,
+            update_required,
+            update_hold,
+            update_last_verified_at,
+        })
     }
 
     /// `setRelayOnly(on)` (GAP-6r): stored, then applied to the network. On
@@ -3419,6 +3603,24 @@ impl Core {
     /// stops serving.
     pub fn close_port_map(&self) {
         self.ports.network.close_port_map();
+    }
+
+    /// B6-p (SL on #712): asks sync to prune every record the core holds a
+    /// stub for. Only after more prunes came while the network was held
+    /// than it keeps ([`crate::heldnet::MAX_HELD_PRUNES`]); sync skips one
+    /// it pruned already.
+    pub fn reprune_stubs(&self) {
+        let result = self.run(|inner, ports, _| {
+            for server in inner.db.servers()? {
+                for stub in inner.db.stubs(server)? {
+                    ports.network.prune(stub.id());
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            eprintln!("mvs-core: re-pruning after the launch hold failed: {:?}", e.code);
+        }
     }
 
     pub fn set_port_map(&self, on: bool) -> CoreResult<MemberRelay> {
@@ -3773,8 +3975,21 @@ impl Core {
 
     /// `checkForUpdate` (main/core only, A2).
     pub fn check_for_update(&self) -> CoreResult<serde_json::Value> {
-        let checked = self.updates()?.check(self.ui_channel()?, self.now_secs());
+        let updates = self.updates()?;
+        let checked = updates.check(self.ui_channel()?, self.now_secs());
         self.refresh_required();
+        // "Can't check for updates", then Try again: settled here, before the
+        // reply, so `update.hold` reaches the page first (dev-ui on #707). A
+        // check that verified releases sync; the update loop moves on too.
+        if self.lock().update_hold == Some(UpdateHold::Unverified) {
+            let channel = self.ui_channel()?;
+            if self.lock().update_required.is_some() {
+                self.set_hold(None, false);
+            } else if updates.launch_grace(channel, self.now_secs()) == Some(updater::launch::Grace::Within) {
+                self.set_hold(None, true);
+            }
+            updates.wake();
+        }
         checked
     }
 
@@ -3824,6 +4039,10 @@ impl Core {
     /// Returns when `Updates::stop` is called; without updates, at once.
     pub fn run_update_loop(&self) {
         let Some(updates) = &self.updates else { return };
+        // The launch gate first (always-required-update.md §2.1), at once.
+        if self.lock().update_hold.is_some() && !self.run_launch_check(updates) {
+            return;
+        }
         if !updates.wait(crate::update::FIRST_CHECK_AFTER) {
             return;
         }
@@ -3849,9 +4068,14 @@ impl Core {
                 }
                 self.emit(events);
             }
-            // While required: check again every 15 minutes, not hourly.
+            // While required, or after a failed check (§2.2): again in 15
+            // minutes, not hourly.
             let required = self.lock().update_required.is_some();
-            let wait = if required { REQUIRED_RECHECK } else { crate::update::next_interval() };
+            let wait = if required || updates.last_round_failed() {
+                REQUIRED_RECHECK
+            } else {
+                crate::update::next_interval()
+            };
             if !updates.wait(wait) {
                 return;
             }
@@ -3863,6 +4087,9 @@ impl Core {
         if let Some(updates) = &self.updates {
             updates.stop();
         }
+        let (lock, cvar) = &self.net_gate;
+        lock.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
+        cvar.notify_all();
     }
 }
 
@@ -4381,34 +4608,73 @@ impl Inner {
     /// `relayHealth.changed` to staff. Between ticks, only a visibility
     /// change sends anything: the last snapshot (or `null`), never fresher
     /// data. The first round after start takes the first snapshot.
+    /// Relay health (SL on #667): the members of each open server where I'm
+    /// staff, but me and the kicked.
+    fn relay_scope(&mut self, me: PublicKey) -> CoreResult<BTreeMap<ServerId, BTreeSet<PublicKey>>> {
+        let mut scope: BTreeMap<ServerId, BTreeSet<PublicKey>> = BTreeMap::new();
+        for server in self.db.servers()? {
+            if self.db.closed_at(server)?.is_some() {
+                continue;
+            }
+            self.load(server)?;
+            let view = self.view(server)?;
+            if view.state.role(me) >= authority::Role::Admin {
+                let members = view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)).copied().collect();
+                scope.insert(server, members);
+            }
+        }
+        Ok(scope)
+    }
+
+    /// GAP-27 (TL on #719): a server left, closed or purged leaves sync's
+    /// relay presence scope at once, not at the next 10-minute tick. Only
+    /// once the scope was set this run ("never set" isn't "empty", #684).
+    fn refresh_relay_scope(&mut self, ports: &Ports) {
+        let Some(me) = self.me.as_ref().map(Me::key) else { return };
+        if self.relay_tick.is_none() {
+            return;
+        }
+        if let Ok(scope) = self.relay_scope(me) {
+            ports.network.set_relay_presence_scope(&scope);
+        }
+    }
+
     fn relay_health_round(&mut self, ports: &Ports, events: &mut Events) -> CoreResult<()> {
         let Some(me) = self.me.as_ref().map(Me::key) else { return Ok(()) };
         let tick = crate::relay_health::tick_of(ports.clock.now_ms());
         let due = self.relay_tick != Some(tick);
-        let presence = if due { ports.network.relay_presence() } else { None };
         // SL on #667: sync keeps presence data only on the members of the
-        // servers where I'm staff; empty means nothing at all.
-        let mut scope: BTreeSet<PublicKey> = BTreeSet::new();
+        // servers where I'm staff; empty means nothing at all. Set before the
+        // read, in the same tick (TL on #684): sync answers nothing until its
+        // scope is first set, so the first tick after a start isn't blank.
+        let presence = if due {
+            let scope = self.relay_scope(me)?;
+            ports.network.set_relay_presence_scope(&scope);
+            ports.network.relay_presence()
+        } else {
+            None
+        };
         for server in self.db.servers()? {
             if self.db.closed_at(server)?.is_some() {
-                // A closed server shows no chip.
-                self.relay_health.remove(&server);
-                self.relay_staff.remove(&server);
+                // A closed server shows no chip: one `null`, at once, if a
+                // chip may be showing (TL on #667).
+                let had = self.relay_health.remove(&server).is_some();
+                if self.relay_staff.remove(&server) == Some(true) && had {
+                    events.push(Event::RelayHealthChanged { server_id: model::hex_id(server.as_bytes()), health: None });
+                }
                 continue;
             }
             self.load(server)?;
             let view = self.view(server)?;
             let staff = view.state.role(me) >= authority::Role::Admin;
-            if staff {
-                scope.extend(view.state.members.iter().filter(|m| **m != me && !view.is_kicked(m)));
-            }
             let before = self.relay_health.get(&server).copied();
-            // A snapshot is taken for every server, also where I'm not staff:
-            // if I become staff between ticks I see that last tick's value
-            // at once, never a fresh computation (SL), and none leaves the
-            // core while I'm not.
+            // Sync keeps data only on staff servers (#686), so a server where
+            // I'm not staff has no snapshot: if I become staff, its chip
+            // comes on my next tick, never from a fresh computation (SL).
             if due {
-                match &presence {
+                // Only a server sync has data for (a staff server in this
+                // tick's scope): one I just lost staff on isn't read (SL).
+                match presence.as_ref().and_then(|p| p.get(&server)) {
                     Some(p) => {
                         // Current members only, kicked ones out (as may_type and relay_role).
                         let members: BTreeSet<PublicKey> =
@@ -4433,7 +4699,6 @@ impl Inner {
         }
         if due {
             self.relay_tick = Some(tick);
-            ports.network.set_relay_presence_scope(&scope);
         }
         Ok(())
     }
@@ -4534,10 +4799,49 @@ impl Inner {
                 None => groups.push((key, vec![(*record).clone()])),
             }
         }
-        Ok(groups.iter().rev().find_map(|(_, parts)| {
-            let last = parts.last()?.id();
-            cipher.open_secret(server, parts).ok().map(|opened| (opened, last))
-        }))
+        // G-53r-2 (SL and TL on #742): the latest one I'd move to. A rotation
+        // sealed for me whose `replaces` names no secret I held is skipped,
+        // here and so everywhere this is read (the move, the rotate-again
+        // decision, the next rotation's `prev`): a forged one never stands
+        // in for the real one. Recomputed from the log every round.
+        for (_, parts) in groups.iter().rev() {
+            let Some(last) = parts.last().map(Record::id) else { continue };
+            let Ok(opened) = cipher.open_secret(server, parts) else { continue };
+            if self.replaces_a_secret_i_held(cipher, server, &opened, last)? {
+                return Ok(Some((opened, last)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// G-53r-2: the complete rotations sealed for me, newer than the one I'd
+    /// move to, that I skip for their `replaces` (for `exportDiagnostics`).
+    fn ignored_secret_rotations(&self, cipher: &dyn GroupCipher, server: ServerId) -> CoreResult<Vec<RecordId>> {
+        let log = self.logs.get(&server).ok_or(ErrorCode::Internal)?;
+        let current = self.current_secret_rotation(cipher, server)?.map(|(opened, _)| opened.rotation);
+        let by_id: HashMap<RecordId, &Record> = log.records.iter().map(|r| (r.id(), r)).collect();
+        let mut groups: BTreeMap<(PublicKey, RecordId), Vec<Record>> = BTreeMap::new();
+        let mut order: Vec<(PublicKey, RecordId)> = Vec::new();
+        for id in &log.resolver.state().secret_rotations {
+            let Some(record) = by_id.get(id) else { continue };
+            let Some(Action::SecretRotation { rotation, .. }) = Action::from_record(record) else { continue };
+            let key = (record.author(), rotation);
+            order.retain(|k| *k != key);
+            order.push(key);
+            groups.entry(key).or_default().push((*record).clone());
+        }
+        let mut ignored = Vec::new();
+        for key in order.iter().rev() {
+            let parts = &groups[key];
+            let Ok(opened) = cipher.open_secret(server, parts) else { continue };
+            if Some(opened.rotation) == current {
+                break;
+            }
+            if opened.secret.is_some() {
+                ignored.push(opened.rotation);
+            }
+        }
+        Ok(ignored)
     }
 
     /// T17: moves this device to `server`'s new sync secret: the one it
@@ -4619,6 +4923,8 @@ impl Inner {
     /// member (S2 `Required`) or misses a member (S2 `Add`): see
     /// [`Self::secret_rotation_due`].
     fn apply_secret_rotation(&mut self, ports: &Ports, server: ServerId, events: &mut Events) -> CoreResult<()> {
+        // The latest rotation I'd move to: one whose `replaces` names no
+        // secret I held never counts (`current_secret_rotation`).
         let current = self.current_secret_rotation(&*ports.cipher, server)?;
         if let Some((opened, last_part)) = &current {
             let seen = self.db.get(&secret_rotation_key(server))?.is_some_and(|v| v == opened.rotation.as_bytes());
@@ -4626,10 +4932,69 @@ impl Inner {
                 self.move_to_secret(ports, server, (opened, *last_part), events)?;
             }
         }
+        for rotation in self.ignored_secret_rotations(&*ports.cipher, server)? {
+            if self.rotations_ignored.insert(rotation) {
+                // Counts only: no secret, handle or rotation in the log.
+                tracing::warn!(target: "mvs::rotation", "a rotation named a secret this device didn't hold: not moving");
+            }
+        }
         if self.secret_rotation_due(server, current.as_ref())? {
             self.rotate_secret(ports, server, current.as_ref().map(|(opened, _)| opened), events)?;
         }
         Ok(())
+    }
+
+    /// G-53r-2 (TL and SL): a member moves to a rotation only when its
+    /// `replaces` is the control handle of a secret held before it: the one
+    /// this device syncs on, one it kept from an earlier move, or the secret
+    /// of the rotation it names as `prev` (opened here: a member offline
+    /// through several rotations). Authority can't check this (it holds no
+    /// secrets); a part naming anything else, its own new secret included,
+    /// moves nobody.
+    fn replaces_a_secret_i_held(
+        &self,
+        cipher: &dyn GroupCipher,
+        server: ServerId,
+        opened: &crate::ports::OpenedSecret,
+        last_part: RecordId,
+    ) -> CoreResult<bool> {
+        let log = self.logs.get(&server).ok_or(ErrorCode::Internal)?;
+        // Not sealed for me: there's nothing to move to (`move_to_secret`
+        // does nothing), so nothing to judge either.
+        let Some(new) = &opened.secret else { return Ok(true) };
+        let Some(Action::SecretRotation { replaces, .. }) =
+            log.records.iter().find(|r| r.id() == last_part).and_then(Action::from_record)
+        else {
+            return Ok(false);
+        };
+        let held = self.secret(server)?;
+        // Already on it (joined or restored with the current link).
+        if held.as_ref().is_some_and(|held| **held == **new) {
+            return Ok(true);
+        }
+        if held.is_some_and(|held| control_handle(&held) == replaces) {
+            return Ok(true);
+        }
+        let me = self.me.as_ref().ok_or(ErrorCode::NotFound)?;
+        let key = *me.identity.storage_key().expose_secret();
+        let kept = self.db.load_previous_server_secrets(&key, server)?;
+        if kept.iter().any(|kept| control_handle(&kept.secret) == replaces) {
+            return Ok(true);
+        }
+        let Some(prev) = opened.prev else { return Ok(false) };
+        let accepted = &log.resolver.state().secret_rotations;
+        let mut by_author: BTreeMap<PublicKey, Vec<Record>> = BTreeMap::new();
+        for id in accepted {
+            let Some(part) = log.records.iter().find(|r| r.id() == *id) else { continue };
+            if matches!(Action::from_record(part), Some(Action::SecretRotation { rotation, .. }) if rotation == prev) {
+                by_author.entry(part.author()).or_default().push(part.clone());
+            }
+        }
+        Ok(by_author.values().any(|parts| {
+            cipher
+                .open_secret(server, parts)
+                .is_ok_and(|p| p.rotation == prev && p.secret.as_ref().is_some_and(|s| control_handle(s) == replaces))
+        }))
     }
 
     /// Whether I should rotate `server`'s secret now. Writing is behind
@@ -4742,6 +5107,13 @@ impl Inner {
         events: &mut Events,
     ) -> CoreResult<()> {
         let members = self.view(server)?.state.members.clone();
+        // G-53r-2: every part names the control handle of the secret the
+        // rotation replaces: `current`'s when it was sealed for me (TL nit on
+        // #742: the one `prev` names), else the one this device syncs on.
+        let replaces = match current.and_then(|opened| opened.secret.as_ref()) {
+            Some(secret) => control_handle(secret),
+            None => control_handle(&*self.secret(server)?.ok_or(ErrorCode::Internal)?),
+        };
         let (epoch, prev) = match current {
             Some(opened) => (opened.epoch.checked_add(1).ok_or(ErrorCode::Internal)?, Some(opened.rotation)),
             None => (0, None),
@@ -4753,7 +5125,13 @@ impl Inner {
             let (rotation, rest) = body.split_at_checked(32).ok_or(ErrorCode::Internal)?;
             let [part, parts, sealed @ ..] = rest else { return Err(ErrorCode::Internal.into()) };
             let rotation = RecordId::from_bytes(rotation.try_into().map_err(|_| ErrorCode::Internal)?);
-            actions.push(Action::SecretRotation { rotation, part: *part, parts: *parts, sealed: sealed.to_vec() });
+            actions.push(Action::SecretRotation {
+                rotation,
+                part: *part,
+                parts: *parts,
+                sealed: sealed.to_vec(),
+                replaces,
+            });
         }
         for action in &actions {
             self.publish_control(ports, server, action)?;
@@ -4891,6 +5269,33 @@ impl Inner {
             self.load(server)?;
             self.open_sync(ports, server)?;
         }
+        self.reconcile_sync(ports)
+    }
+
+    /// GAP-27 (part 2): sync's store.db keeps only the servers this device
+    /// still syncs. Runs only here: the identity is open and the server
+    /// list loaded (any error above returns before it), so never while
+    /// locked, on a fresh profile, or after a failed read; and never while
+    /// a restore is still bringing servers back (an account replaced by
+    /// restore or a device link is wiped whole, never reconciled). `keep`:
+    /// my servers whose sync secret row exists (one that won't decrypt is
+    /// kept: never judged by what decrypts), and every server whose `Leave`
+    /// is still in the outbox. A closed server's row is gone, so it goes.
+    /// A join in progress is open in sync, which never purges what's open.
+    /// Sync refuses a keep set from another identity.
+    fn reconcile_sync(&self, ports: &Ports) -> CoreResult<()> {
+        if self.db.get(KV_BACKUP_PENDING)?.is_some() {
+            return Ok(());
+        }
+        let me = self.me.as_ref().ok_or(ErrorCode::NotFound)?.key();
+        let mut keep = BTreeSet::new();
+        for server in self.db.servers()? {
+            if self.db.has_server_secret(server)? {
+                keep.insert(server);
+            }
+        }
+        keep.extend(self.db.leaves()?.into_iter().map(|(server, _)| server));
+        ports.network.retain_servers(&crate::ports::store_identity_tag(&me), &keep);
         Ok(())
     }
 
@@ -5765,9 +6170,12 @@ impl Inner {
         for record in &signed {
             log.add(record.clone());
         }
+        let started = std::time::Instant::now();
         for record in &signed {
             ports.network.publish(record);
         }
+        let publish_ms = started.elapsed().as_millis() as u64;
+        tracing::debug!(target: "mvs::keys", parts = signed.len(), readers = members.len(), publish_ms, "re-key published");
         chat::sync_cipher(cipher, server, log);
         self.keyed_for.insert((server, channel), members.clone());
         Ok(())
@@ -5815,6 +6223,18 @@ impl Inner {
                 // leaves things as they were: the next round tries again.
                 let stale = self.keyed_for.get(&(server, channel)) != Some(members);
                 let no_key = probe == Err(CipherError::NoKey);
+                // Latency (TL plan): why this channel is or isn't re-keyed.
+                let reason = match (may_rotate, no_key, probe.is_ok() && stale, members.len() > 1) {
+                    (false, _, _, _) => "not a rotator",
+                    (_, _, _, false) => "only me",
+                    (_, true, _, _) => "no key yet",
+                    (_, _, true, _) => "readers changed",
+                    _ => "up to date",
+                };
+                // Only the reasons that lead to a re-key, not every channel each round.
+                if matches!(reason, "no key yet" | "readers changed") {
+                    tracing::debug!(target: "mvs::keys", reason, readers = members.len(), "re-key check");
+                }
                 if may_rotate && (no_key || (probe.is_ok() && stale)) && members.len() > 1 {
                     joined.push(channel);
                 } else if !may_rotate && no_key {
@@ -5842,9 +6262,12 @@ impl Inner {
         let now = ports.clock.now_ms();
         let bucket = self.join_buckets.entry(server).or_insert_with(|| JoinBucket::new(now));
         if !bucket.take(now) {
+            let due_in_ms = bucket.due().saturating_sub(now);
+            tracing::debug!(target: "mvs::keys", channels = joined.len(), due_in_ms, "join re-key waits for a token");
             self.join_waiting.insert(server);
             return Ok(());
         }
+        tracing::debug!(target: "mvs::keys", channels = joined.len(), "join re-key: a token, re-keying now");
         for channel in joined {
             // Fail closed, as for a kick: a failed rotation is never announced
             // as one, and the UI learns the channel waits.
@@ -6197,7 +6620,7 @@ impl Inner {
             return Ok(record);
         }
         for record in &joined {
-            self.db.put_record(record)?;
+            self.db.put_own_record(record)?;
         }
         ports.network.publish(&record);
         Ok(record)
@@ -6366,6 +6789,7 @@ impl Inner {
         self.join_key_wait.retain(|(s, _), _| *s != server);
         self.logs.remove(&server);
         self.announced.remove(&server);
+        self.refresh_relay_scope(ports);
         events.push(Event::ServerRemoved {
             server_id: model::hex_id(server.as_bytes()),
             reason: Some(reason),
@@ -6388,6 +6812,7 @@ impl Inner {
     ) -> CoreResult<()> {
         self.stop_using(ports, server, true, events);
         self.db.mark_closed(server, ports.clock.now_ms())?;
+        self.refresh_relay_scope(ports);
         events.push(Event::ServerClosed { server_id: model::hex_id(server.as_bytes()) });
         Ok(())
     }
@@ -6537,10 +6962,17 @@ impl Inner {
     /// Offers a record to the loaded log and stores whatever joined because
     /// of it; false if nothing joined (a duplicate, or still waiting on deps).
     fn store(&mut self, server: ServerId, record: Record) -> CoreResult<bool> {
+        let me = self.me.as_ref().map(Me::key);
         let log = self.logs.get_mut(&server).ok_or(ErrorCode::Internal)?;
         let joined = log.add(record);
         for record in &joined {
-            self.db.put_record(record)?;
+            // Mine durably (TL on the WAL PR): it is published next, and only
+            // this device has it until then. Others' come back from the network.
+            if Some(record.author()) == me {
+                self.db.put_own_record(record)?;
+            } else {
+                self.db.put_record(record)?;
+            }
         }
         Ok(!joined.is_empty())
     }
@@ -6628,6 +7060,14 @@ impl Inner {
         let Some(view) = ServerView::build(server, &log) else {
             return Ok(JoinStatus::Invalid { link });
         };
+        // G-53r-2: first, before the close, kick and undo logic: a link whose
+        // secret a verified rotation replaced no longer works (T17 Q3). It is
+        // the plain `invalid`, like any other bad link (SL condition 3), and
+        // the log says "rotated" only.
+        if rotated_away(&view, &*ports.cipher, &me.key(), &control_handle(secret)) {
+            tracing::info!(target: "mvs::join", "join: the link's secret was rotated");
+            return Ok(JoinStatus::Invalid { link });
+        }
         // Server lifecycle: an old invite (or a stale peer) for a server its
         // owner closed. Its genesis and close say so: closed, not unknown.
         if view.state.closed.is_some() {
@@ -6690,27 +7130,49 @@ impl Inner {
                 sign(&view, view.deps(None), &action)
             })
             .transpose()?;
-        for record in log.records.iter().chain(&log.channel) {
-            self.db.put_record(record)?;
-        }
-        self.logs.insert(server, log);
-        if let Some(profile) = profile {
-            mine.push(profile.clone());
-            self.store(server, profile)?;
-        }
-        // Likewise a member without a birth date keeps its earlier claim:
-        // a claim from no date would say "not adult", which counts at once.
-        if !age_unknown_member {
-            if let Some(claim) = self.age_claim(ports, server)? {
-                mine.push(claim.clone());
-                self.store(server, claim)?;
+        // Latency (TL, gap 1): the local writes before the first publish,
+        // timed. Counts and durations only.
+        let writing = std::time::Instant::now();
+        let fetched_records = log.records.len() + log.channel.len();
+        // One durable batch (TL on the WAL PR): the fetched log, my join,
+        // profile and claim, the secret and the server row commit together
+        // with one fsync, before anything is published that refers to them.
+        self.db.begin(true)?;
+        let stored = (|| -> CoreResult<()> {
+            for record in log.records.iter().chain(&log.channel) {
+                self.db.put_record(record)?;
             }
+            self.logs.insert(server, log);
+            if let Some(profile) = profile {
+                mine.push(profile.clone());
+                self.store(server, profile)?;
+            }
+            // Likewise a member without a birth date keeps its earlier claim:
+            // a claim from no date would say "not adult", which counts at once.
+            if !age_unknown_member {
+                if let Some(claim) = self.age_claim(ports, server)? {
+                    mine.push(claim.clone());
+                    self.store(server, claim)?;
+                }
+            }
+            self.save_secret(server, secret)?;
+            self.db.add_server(server, ports.clock.now_ms())
+        })();
+        let ended = self.db.end(stored.is_ok());
+        if stored.is_err() || ended.is_err() {
+            // Nothing of the join reached the disk: no loaded log either.
+            self.logs.remove(&server);
         }
+        stored?;
+        ended?;
+        let store_ms = writing.elapsed().as_millis() as u64;
+        tracing::debug!(target: "mvs::join", records = fetched_records, store_ms, "join: stored locally");
+        let started = std::time::Instant::now();
         for record in &mine {
             ports.network.publish(record);
         }
-        self.save_secret(server, secret)?;
-        self.db.add_server(server, ports.clock.now_ms())?;
+        let publish_ms = started.elapsed().as_millis() as u64;
+        tracing::debug!(target: "mvs::join", records = mine.len(), publish_ms, "join: records published");
         events.push(Event::ServerAdded(self.summary(server)?));
         Ok(JoinStatus::Joined { link, server_id: server_hex })
     }
@@ -7157,6 +7619,20 @@ fn restore_settles(status: &CoreResult<JoinStatus>, judged: bool) -> bool {
     }
 }
 
+/// G-53r: `Removed` judged from a log no peer that holds the server
+/// refreshed in this attempt (this device's own copy: a kick it holds, an
+/// undo it may have missed) isn't final: the join tries again, like
+/// nobody online. A kick a peer's log confirms stays `Removed`.
+fn unconfirmed_removed_retries(status: JoinStatus, confirmed: bool) -> JoinStatus {
+    match status {
+        JoinStatus::Removed { link } if !confirmed => {
+            tracing::info!(target: "mvs::join", "join: removed in my own copy only; trying again");
+            JoinStatus::NobodyOnline { link }
+        }
+        status => status,
+    }
+}
+
 fn join_status_name(status: &JoinStatus) -> &'static str {
     match status {
         JoinStatus::Searching { .. } => "searching",
@@ -7239,7 +7715,7 @@ mod relay_only_tests {
 
 #[cfg(test)]
 mod device_notice_tests {
-    use super::{notice_label, restore_settles, Db, KV_DEVICE_NOTICES, MAX_DEVICE_NOTICES};
+    use super::{notice_label, restore_settles, unconfirmed_removed_retries, Db, KV_DEVICE_NOTICES, MAX_DEVICE_NOTICES};
     use crate::types::{AgeRestriction, ErrorCode, JoinStatus};
 
     /// G-91 (Security Lead on #457): only a definite answer drops a server
@@ -7261,6 +7737,21 @@ mod device_notice_tests {
         }
         for code in [ErrorCode::Internal, ErrorCode::NotFound, ErrorCode::NotAllowed, ErrorCode::BadRequest] {
             assert!(!restore_settles(&Err(code.into()), true), "{code:?}");
+        }
+    }
+
+    /// G-53r: `Removed` from my own copy only (no peer that holds the
+    /// server answered) tries again; a confirmed one is final; nothing
+    /// else changes.
+    #[test]
+    fn an_unconfirmed_removed_tries_again_and_a_confirmed_one_is_final() {
+        let link = String::new;
+        let removed = JoinStatus::Removed { link: link() };
+        assert_eq!(unconfirmed_removed_retries(removed.clone(), true), removed);
+        assert_eq!(unconfirmed_removed_retries(removed, false), JoinStatus::NobodyOnline { link: link() });
+        let joined = JoinStatus::Joined { link: link(), server_id: "s".into() };
+        for status in [joined, JoinStatus::Closed { link: link() }, JoinStatus::Invalid { link: link() }] {
+            assert_eq!(unconfirmed_removed_retries(status.clone(), false), status);
         }
     }
 
@@ -7476,9 +7967,9 @@ impl Core {
     /// is the reported member, or whose server I left is dropped, and so
     /// are rows older than 30 days. Delivery runs without the lock.
     pub fn report_tick(&self) {
-        // RU1: the network is quiet while a required update is pending; the
-        // rows stay and go out once the newer version runs.
-        if self.lock().update_required.is_some() {
+        // RU1: the network is quiet while a required update is pending (or
+        // the launch gate holds); the rows stay and go out later.
+        if self.lock().sync_held() {
             return;
         }
         let Ok((net, due)) = self.run(|inner, ports, _| {
@@ -8011,11 +8502,119 @@ mod birth_date_tests {
 pub const REQUIRED_RECHECK: Duration = Duration::from_secs(15 * 60);
 
 impl Inner {
-    /// RU1: `update-required` while a required update is pending.
+    /// RU1: `update-required` while a required update is pending, and the
+    /// same while the launch gate holds (`checking`, `unverified`).
     fn may_sign(&self) -> CoreResult<()> {
-        match self.update_required {
-            Some(_) => Err(ErrorCode::UpdateRequired.into()),
-            None => Ok(()),
+        if self.sync_held() {
+            return Err(ErrorCode::UpdateRequired.into());
+        }
+        Ok(())
+    }
+
+    /// RU1 or the launch gate: no sync, no signing, no network.
+    fn sync_held(&self) -> bool {
+        self.update_required.is_some() || self.update_hold.is_some()
+    }
+}
+
+// ---- The launch gate (docs/design/always-required-update.md §2) -------------
+//
+// Every start checks for updates before it syncs. mvs-core opens the core,
+// calls `hold_for_launch_check`, and starts the network only once
+// `wait_network_release` says so: until the check settles, nothing is
+// dialled, gossiped, relayed or signed (SL on #700). Up to date, or a failed
+// check within 7 days of the last verified one: released. A revocation: the
+// required gate (RU1), never released. A failed check past the grace, or a
+// clock behind what was seen: `unverified`, retried every 15 minutes and on
+// "Try again", released once a check verifies.
+
+impl Core {
+    /// In-app update is on (`with_updates`).
+    pub fn updates_on(&self) -> bool {
+        self.updates.is_some()
+    }
+
+    /// Holds sync for the launch check (`checking`). mvs-core calls it right
+    /// after `with_updates`; without updates there is nothing to check.
+    pub fn hold_for_launch_check(&self) {
+        if self.updates.is_none() {
+            return;
+        }
+        self.lock().update_hold = Some(UpdateHold::Checking);
+        self.net_gate.0.lock().unwrap_or_else(|p| p.into_inner()).open = false;
+    }
+
+    /// A packaged build that can't check (no update root, SL on #700): held
+    /// as `unverified` for the whole run, never released.
+    pub fn hold_unverified(&self) {
+        self.lock().update_hold = Some(UpdateHold::Unverified);
+        self.net_gate.0.lock().unwrap_or_else(|p| p.into_inner()).open = false;
+    }
+
+    /// Blocks until the network may start (true), or until the core stops
+    /// (false). At once when nothing holds it.
+    pub fn wait_network_release(&self) -> bool {
+        let (lock, cvar) = &self.net_gate;
+        let gate = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let gate = cvar.wait_while(gate, |g| !g.open && !g.stopped).unwrap_or_else(|p| p.into_inner());
+        gate.open && !gate.stopped
+    }
+
+    /// Sets the hold, emits `update.hold` when it changed, and opens the
+    /// network gate when `release`.
+    fn set_hold(&self, hold: Option<UpdateHold>, release: bool) {
+        let changed = {
+            let mut inner = self.lock();
+            let changed = inner.update_hold != hold;
+            inner.update_hold = hold;
+            changed
+        };
+        if release {
+            let (lock, cvar) = &self.net_gate;
+            lock.lock().unwrap_or_else(|p| p.into_inner()).open = true;
+            cvar.notify_all();
+        }
+        if changed {
+            let last_verified_at = self.hold_last_verified_at(hold);
+            self.emit(vec![Event::UpdateHold { reason: hold, last_verified_at }]);
+        }
+    }
+
+    /// `lastVerifiedAt` for `unverified`, else `None`.
+    fn hold_last_verified_at(&self, hold: Option<UpdateHold>) -> Option<u64> {
+        if hold != Some(UpdateHold::Unverified) {
+            return None;
+        }
+        let (updates, channel) = (self.updates.as_ref()?, self.ui_channel().ok()?);
+        updates.last_verified_at_ms(channel)
+    }
+
+    /// The launch phase of `run_update_loop`. False once stopped.
+    fn run_launch_check(&self, updates: &Updates) -> bool {
+        use crate::update::{LaunchVerdict, LAUNCH_CHECK_TIMEOUT};
+        loop {
+            let verdict = match self.ui_channel() {
+                Ok(channel) => updates.launch_check(channel, self.now_secs(), LAUNCH_CHECK_TIMEOUT),
+                Err(_) => LaunchVerdict::Unverified,
+            };
+            self.refresh_required();
+            match verdict {
+                LaunchVerdict::Go => {
+                    self.set_hold(None, true);
+                    return true;
+                }
+                // The required gate (RU1) takes over; the network stays down.
+                LaunchVerdict::Required => {
+                    self.set_hold(None, false);
+                    return true;
+                }
+                LaunchVerdict::Unverified => {
+                    self.set_hold(Some(UpdateHold::Unverified), false);
+                    if !updates.wait(REQUIRED_RECHECK) {
+                        return false;
+                    }
+                }
+            }
         }
     }
 }
@@ -8043,5 +8642,20 @@ impl Core {
             updates.wake();
             self.emit(vec![Event::UpdateRequired(UpdateRequired { version: now })]);
         }
+    }
+}
+
+#[cfg(test)]
+mod rotation_handle_tests {
+    use super::control_handle;
+
+    /// G-53r-2 (SL): `replaces` uses the wire's own derivation (sync's
+    /// control-log topic), never a second one; pinned.
+    #[test]
+    fn replaces_is_the_wire_control_handle() {
+        let secret = [0x44; 32];
+        let wire = sync::ServerSecret::from_bytes(secret).handle(sync::Scope::Control);
+        assert_eq!(control_handle(&secret), *wire.as_bytes());
+        assert_eq!(hex::encode(control_handle(&secret)), "d994f74f15176ffec7e2bfb89304f9d9c8e9d2368e3be809b83456a0664f7eaf");
     }
 }

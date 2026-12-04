@@ -76,7 +76,7 @@ describe('channel topic (G-14)', () => {
     expect(await screen.findByRole('button', { name: 'Add a topic' })).toBeTruthy();
   });
 
-  it('says why when members need to update first, and stays open', async () => {
+  it('0.7.0 (#706): a stray update-needed is a plain error, never "members need to update"; it stays open', async () => {
     const mock = new MockCore({ demo: true, speed: 0, simulateActivity: false });
     vi.spyOn(mock, 'setChannelTopic').mockRejectedValueOnce({ code: 'update-needed' });
     const { channel } = await setup(mock);
@@ -86,7 +86,8 @@ describe('channel topic (G-14)', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     });
-    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Some members of this server need to update MVS before a topic can be set.');
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Something went wrong. Please try again.');
+    expect(document.body.textContent).not.toMatch(/need to update|older version/);
     expect(screen.getByRole('dialog', { name: 'Channel topic' })).toBeTruthy();
   });
 

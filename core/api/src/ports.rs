@@ -2,7 +2,7 @@
 //! Electron, tests) and not-yet-merged crates plug in without touching the
 //! core logic.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,6 +104,14 @@ pub trait Network: Send + Sync {
     /// Every record of `server` that reachable peers hold. Empty when nobody
     /// is online.
     fn fetch(&self, server: ServerId) -> Vec<Record>;
+    /// G-53r: a join's fetch. Like [`Network::fetch`], but first asks peers
+    /// for a fresh copy of the control log (bounded wait). The flag: a peer
+    /// that holds the server answered, so the log isn't only this device's
+    /// own (perhaps stale) copy. A join says `Removed` only on a confirmed
+    /// log. The default (an in-memory network): always fresh.
+    fn fetch_fresh(&self, server: ServerId) -> (Vec<Record>, bool) {
+        (self.fetch(server), true)
+    }
     /// Diagnostics (the join log): peers connected now, and how many of them
     /// directly. None for a network that doesn't know.
     fn link_counts(&self) -> Option<(usize, usize)> {
@@ -189,24 +197,35 @@ pub trait Network: Send + Sync {
         Vec::new()
     }
 
-    /// Relay health (#638, #663; the sync side is dev-sync's): the member
-    /// relays whose signed offers this computer holds or held in the last
-    /// 24 h, and how much of that day its data covers. Read only on the
-    /// core's fixed 10-minute tick (SL). `None`: not available (no R1, or
-    /// an older sync), so no chip.
+    /// Relay health (#638, #663, #686; the sync side is dev-sync's): per
+    /// server in the scope, the buckets of the last 24 h this computer
+    /// observed it in and each member relay's presence among them. Read only
+    /// on the core's fixed 10-minute tick (SL), right after the scope is
+    /// set. `None`: not available (no R1, an older sync, no scope set yet
+    /// since start, or cleared), so no chip.
     fn relay_presence(&self) -> Option<RelayPresence> {
         None
     }
 
-    /// Relay health (Security Lead on #667): who sync may keep presence data
-    /// about: the union of the members of the servers where I'm the owner
-    /// or an admin, set on every tick. Sync collects and keeps nothing for
-    /// anyone else, drops what it holds for those who leave the scope, and
-    /// an empty scope means collect and keep nothing. Sign-out and a purged
-    /// server shrink it (sync also deletes its log on sign-out).
-    fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
-        let _ = members;
+    /// Relay health (Security Lead on #667 and #686): who sync may keep
+    /// presence data about: each server where I'm the owner or an admin,
+    /// with its members (not kicked, not me), set on every tick before the
+    /// read. Sync collects and keeps nothing for anyone else; a relay's bits
+    /// stay while it is a member of any server in the map, but its presence
+    /// counts against each server's own observed buckets. A server missing
+    /// from the map drops its observed bits at once, and an empty map means
+    /// collect and keep nothing. Sign-out and a purged
+    /// server shrink it (sync also deletes its log on sign-out). "Never set
+    /// since start" isn't "empty" (TL on #667): until the core's first call,
+    /// sync keeps its persisted log as it is (it collects nothing new), or
+    /// every restart would wipe a day of data.
+    fn set_relay_presence_scope(&self, scope: &BTreeMap<ServerId, BTreeSet<PublicKey>>) {
+        let _ = scope;
     }
+
+    /// Relay health (SL condition 3): delete the presence log, in memory and
+    /// on disk. Called at sign-out, after the identity is dropped.
+    fn clear_relay_presence(&self) {}
 
     /// T17 (S3/S4, the sync side is dev-sync's): the secrets `server`'s
     /// rotations replaced, each with the rotation record `R` that replaced it
@@ -239,6 +258,14 @@ pub trait Network: Send + Sync {
     /// is forgotten by the caller.
     fn close_server(&self, server: ServerId) {
         let _ = server;
+    }
+
+    /// GAP-27 (part 2), the startup reconcile: sync purges every server it
+    /// holds that isn't in `keep` and isn't open (`Node::retain_servers`).
+    /// `identity`: [`store_identity_tag`] of the identity `keep` was
+    /// loaded for; sync refuses another identity's.
+    fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+        let _ = (identity, keep);
     }
 
     /// GAP-6r: the user's relay-only setting, at start and on each change.
@@ -411,6 +438,12 @@ type HeldBackups = HashMap<[u8; 32], Vec<u8>>;
 
 /// All cores sharing one instance see each other's records instantly, and
 /// every served invite publication (as if each core were a reachable peer).
+/// GAP-27: what store.db is tagged with for an identity (never the key
+/// itself), so sync's reconcile never runs across identities.
+pub fn store_identity_tag(identity: &PublicKey) -> [u8; 32] {
+    blake3::derive_key("mvs/sync/store-identity/v1", identity.as_bytes())
+}
+
 #[derive(Default)]
 pub struct LoopbackNetwork {
     records: Mutex<HashMap<ServerId, Vec<Record>>>,
@@ -426,14 +459,32 @@ pub struct LoopbackNetwork {
     /// Relay health: what `relay_presence` answers (tests).
     relay_presence: Mutex<Option<RelayPresence>>,
     /// Relay health: the last scope the core set (tests).
-    relay_scope: Mutex<BTreeSet<PublicKey>>,
+    relay_scope: Mutex<BTreeMap<ServerId, BTreeSet<PublicKey>>>,
+    /// Relay health: whether the core set a scope yet (tests; as #684).
+    relay_scope_set: Mutex<bool>,
+    /// Relay health: how often `clear_relay_presence` was called (tests).
+    relay_cleared: std::sync::atomic::AtomicUsize,
     /// T17: what `set_previous_secrets` last got, per server (tests).
     previous: Mutex<HashMap<ServerId, Vec<[u8; 32]>>>,
+    /// Latency: how many times a core asked for a sync round now (tests).
+    wakes: std::sync::atomic::AtomicU64,
+    /// GAP-27: every `retain_servers` call, in order (tests).
+    retained: Mutex<Vec<([u8; 32], BTreeSet<ServerId>)>>,
 }
 
 impl LoopbackNetwork {
     pub fn new() -> LoopbackNetwork {
         LoopbackNetwork::default()
+    }
+
+    /// Tests: every `retain_servers` call so far.
+    pub fn retained(&self) -> Vec<([u8; 32], BTreeSet<ServerId>)> {
+        self.retained.lock().expect("not poisoned").clone()
+    }
+
+    /// Tests: how many times `wake` was called.
+    pub fn wakes(&self) -> u64 {
+        self.wakes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Tests: the mailbox loses everything (a wiped relay volume).
@@ -447,8 +498,13 @@ impl LoopbackNetwork {
         buddies.get(member.as_bytes()).map(|held| held.keys().copied().collect()).unwrap_or_default()
     }
 
+    /// Tests: how often the core cleared the presence log.
+    pub fn relay_presence_cleared(&self) -> usize {
+        self.relay_cleared.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Tests: the scope the core last set for relay presence.
-    pub fn relay_scope(&self) -> BTreeSet<PublicKey> {
+    pub fn relay_scope(&self) -> BTreeMap<ServerId, BTreeSet<PublicKey>> {
         self.relay_scope.lock().expect("not poisoned").clone()
     }
 
@@ -477,16 +533,37 @@ impl LoopbackNetwork {
 }
 
 impl Network for LoopbackNetwork {
+    fn retain_servers(&self, identity: &[u8; 32], keep: &BTreeSet<ServerId>) {
+        self.retained.lock().expect("not poisoned").push((*identity, keep.clone()));
+    }
+
+    fn wake(&self) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn take_unknown_records(&self) -> Vec<records::UnknownRecord> {
         std::mem::take(&mut *self.unknown.lock().expect("not poisoned"))
     }
 
     fn relay_presence(&self) -> Option<RelayPresence> {
-        self.relay_presence.lock().expect("not poisoned").clone()
+        // As sync (#684): nothing until the scope is first set.
+        if !*self.relay_scope_set.lock().expect("not poisoned") {
+            return None;
+        }
+        // And only for the servers in the scope (SL on #686).
+        let scope = self.relay_scope.lock().expect("not poisoned").clone();
+        let all = self.relay_presence.lock().expect("not poisoned").clone()?;
+        Some(all.into_iter().filter(|(server, _)| scope.contains_key(server)).collect())
     }
 
-    fn set_relay_presence_scope(&self, members: &BTreeSet<PublicKey>) {
-        *self.relay_scope.lock().expect("not poisoned") = members.clone();
+    fn set_relay_presence_scope(&self, scope: &BTreeMap<ServerId, BTreeSet<PublicKey>>) {
+        *self.relay_scope.lock().expect("not poisoned") = scope.clone();
+        *self.relay_scope_set.lock().expect("not poisoned") = true;
+    }
+
+    fn clear_relay_presence(&self) {
+        self.relay_cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.relay_presence.lock().expect("not poisoned") = None;
     }
 
     fn set_previous_secrets(&self, server: ServerId, previous: &[PreviousSecret]) {
@@ -793,25 +870,31 @@ pub trait GroupCipher: Send + Sync {
     }
 }
 
-/// Relay health: what sync observed passively of member relays' offers
-/// (no queries, RR3). Kept on this device only.
+/// Relay health (#686): what sync observed passively of member relays'
+/// offers, per server in the scope (no queries, RR3). Kept on this device
+/// only.
+pub type RelayPresence = BTreeMap<ServerId, ServerPresence>;
+
+/// One server's presence data over the last 24 h.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RelayPresence {
+pub struct ServerPresence {
+    /// Of the last 144 ten-minute buckets, those in which this computer got
+    /// at least one verified sync answer for this server (PO on #686): off,
+    /// asleep or offline time counts for nothing.
+    pub observed_buckets: u16,
     pub relays: Vec<RelayStat>,
-    /// How much of the last 24 h this computer's presence data covers
-    /// (ms; persisted across restarts by sync).
-    pub covered_ms: u64,
 }
 
 /// One member relay, by the identity bound to the offering peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelayStat {
     pub member: PublicKey,
-    /// Its offer is within its TTL now.
+    /// Its offer was seen in this or the previous 10-minute bucket
+    /// (sync's meaning, #684).
     pub current: bool,
-    /// Of the last 144 ten-minute buckets, those in which its offer was
+    /// Of this server's observed buckets, those in which its offer was
     /// current.
-    pub buckets_present: u16,
+    pub present_observed: u16,
 }
 
 /// A decrypted channel message.
@@ -843,6 +926,9 @@ pub struct OpenedSecret {
     /// The rotation's ID (every part names it; a later one's `prev`).
     pub rotation: records::RecordId,
     pub epoch: u64,
+    /// The rotation it replaces (`None` for epoch 0: the server's first
+    /// secret).
+    pub prev: Option<records::RecordId>,
     /// Whom it was sealed for.
     pub recipients: BTreeSet<PublicKey>,
     /// Mine, if I'm a recipient. Never logged or put in an event.

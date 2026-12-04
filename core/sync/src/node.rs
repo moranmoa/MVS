@@ -126,6 +126,17 @@ const UNBOUND_REPROBE: Duration = Duration::from_secs(600);
 /// Most entries `empty_from` and `probed` each keep (security lead): peer IDs
 /// are free, so churned peers can't grow them; the oldest goes first.
 const MAX_T23_ENTRIES: usize = 10_000;
+/// T17 marker (SL+TL N1): kinds reported per server per run. Per server,
+/// so a member of one server can never use up another server's reports;
+/// in all at most this many times the servers opened with their secret.
+pub const MAX_UNKNOWN_KINDS_PER_SERVER: usize = 4;
+/// T17: old secrets kept per server (the newest; a rotation is rare and
+/// each is kept 7 days).
+const MAX_PREVIOUS_SECRETS: usize = 8;
+/// GAP-27: how long a closed server is kept while one of our own records
+/// of it hasn't left this device yet (a close published with no peer
+/// around); then it is purged anyway.
+const CLOSE_FLUSH_MAX: Duration = Duration::from_secs(120);
 /// How a control log's name ends (`log_name`): queued first.
 const CONTROL_SUFFIX: &str = "/control";
 /// Per-peer pull buckets remembered (also after disconnecting).
@@ -247,6 +258,14 @@ const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// doubling to 5 min.
 const DIAL_BACKOFF_MIN: Duration = Duration::from_secs(5);
 const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// Relay circuit denials (devops, 2026-12-03): after this many failed dials
+/// in a row, a peer is parked for [`DIAL_PARK_FOR`] (a gone peer the relay's
+/// DHT still hands out). A connection clears it.
+const DIAL_PARK_AFTER: u32 = 4;
+/// G-53r: fresh pulls kept waiting to be sent, and joins waiting per log.
+const MAX_FRESH_WANTED: usize = 256;
+const MAX_FRESH_WAITERS: usize = 16;
+const DIAL_PARK_FOR: Duration = Duration::from_secs(30 * 60);
 /// Addresses kept per relayed peer for a direct upgrade (F2).
 const MAX_DIRECT_CANDIDATES: usize = 8;
 
@@ -354,6 +373,14 @@ pub enum NodeEvent {
     /// Device link (new device): the signed-in device's Hello or its sealed
     /// transfer, already answered. See `device_link`.
     DeviceLink(crate::device_link::Inbound),
+    /// T17 marker (TL+SL on the update-needed fix): a validly signed record of
+    /// a kind this build doesn't know (`Record::peek_unknown`), for a server
+    /// opened with its secret, written by an author the read gate accepts as
+    /// a member, and sent by a peer bound for that server. Never stored,
+    /// forwarded or acked. At most once per (server, kind) per run, and at
+    /// most [`MAX_UNKNOWN_KINDS_PER_SERVER`] kinds per server. The author is
+    /// for the api's own membership re-check, in memory only.
+    UnknownRecord(records::UnknownRecord),
 }
 
 /// Presence on one server (M2). `online` holds bound identities (anyone
@@ -393,6 +420,9 @@ enum Command {
     Heads { log: String, reply: oneshot::Sender<Result<Vec<RecordId>>> },
     Open { log: String },
     OpenServer { server: ServerId, secret: Box<ServerSecret> },
+    PreviousSecrets { server: ServerId, frozen: Vec<(Handle, RecordId)> },
+    CloseServer { server: ServerId },
+    RetainServers { identity: [u8; 32], keep: BTreeSet<ServerId> },
     OpenChannel { server: ServerId, channel: ChannelId, reply: oneshot::Sender<Result<()>> },
     State { log: String, reply: oneshot::Sender<Result<LogState>> },
     Presence { server: ServerId, reply: oneshot::Sender<PresenceState> },
@@ -419,12 +449,15 @@ enum Command {
     #[cfg(any(test, feature = "test-util"))]
     Dial { addr: Multiaddr },
     #[cfg(any(test, feature = "test-util"))]
+    TestRaw { log: String, bytes: Vec<u8>, push: bool },
+    #[cfg(any(test, feature = "test-util"))]
     Listen { addr: Multiaddr },
     #[cfg(any(test, feature = "test-util"))]
     MemberRelayCounts { reply: oneshot::Sender<(u64, u64)> },
     #[cfg(test)]
     Disconnect { peer: PeerId },
     Prune { id: RecordId, reply: oneshot::Sender<Result<bool>> },
+    FreshPull { server: ServerId, reply: oneshot::Sender<()> },
     VoiceSend { to: PublicKey, bytes: Vec<u8>, reply: oneshot::Sender<Result<(), VoiceError>> },
     TypingSend { to: PublicKey, bytes: Vec<u8>, reply: oneshot::Sender<Result<(), TypingError>> },
     ReportSend { to: PublicKey, bytes: Vec<u8>, reply: oneshot::Sender<Result<(), ReportError>> },
@@ -438,6 +471,9 @@ enum Command {
     TestDialbackWaiting { peer: PeerId, reply: oneshot::Sender<bool> },
     TestPunchOpen { peer: PeerId, reply: oneshot::Sender<bool> },
     TestRelayOffers { reply: oneshot::Sender<Vec<PeerId>> },
+    RelayPresenceScope { members: std::collections::BTreeSet<PublicKey> },
+    RelayPresenceRead { reply: oneshot::Sender<Option<crate::relay_uptime::RelayPresence>> },
+    RelayPresenceClear { reply: oneshot::Sender<()> },
     ServeInvite { server: ServerId, handle: [u8; 32], publication: Vec<u8>, announce: bool, reply: oneshot::Sender<bool> },
     DropInvite { handle: [u8; 32] },
     DropServerInvites { server: ServerId },
@@ -480,6 +516,10 @@ impl Command {
                 | Command::DropInvite { .. }
                 | Command::DropServerInvites { .. }
                 | Command::ReportSink { .. }
+                // Local only; deleting must work while quiet too.
+                | Command::RelayPresenceScope { .. }
+                | Command::RelayPresenceRead { .. }
+                | Command::RelayPresenceClear { .. }
                 | Command::Quiet
         )
     }
@@ -518,6 +558,9 @@ impl WireEntry {
 enum Incoming {
     Full(Record),
     Stub(Stub),
+    /// T17 marker: a validly signed record of an unknown kind for this log
+    /// (only reported, never stored).
+    Unknown(records::UnknownRecord),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -786,7 +829,7 @@ impl Node {
         }
 
         let backoff: SharedBackoff =
-            Arc::new(Mutex::new(DialBackoff::new(DIAL_BACKOFF_MIN, DIAL_BACKOFF_MAX, MAX_TRACKED_PEERS)));
+            Arc::new(Mutex::new(DialBackoff::new(DIAL_BACKOFF_MIN, DIAL_BACKOFF_MAX, MAX_TRACKED_PEERS).park(DIAL_PARK_AFTER, DIAL_PARK_FOR)));
         let relay_addrs: Vec<Multiaddr> = relays.iter().map(|r| r.addr.clone()).collect();
         let mut swarm = build_swarm(key, relay_addrs, backoff.clone(), config.allow_lan).await?;
         // Member relays: the daily count survives restarts (the Tech Lead, #395).
@@ -877,6 +920,11 @@ impl Node {
             direct: HashMap::new(),
             parked: HashMap::new(),
             secrets: HashMap::new(),
+            unknown_kinds: UnknownKinds::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            test_raw: Vec::new(),
+            frozen: HashMap::new(),
+            closing: HashMap::new(),
             sealing: Sealing::default(),
             stub_gate: access.stub_gate.clone().unwrap_or_else(|| Arc::new(NoStubs)),
             access,
@@ -904,6 +952,9 @@ impl Node {
             rate_limited: 0,
             queued_pulls: HashMap::new(),
             empty_from: HashMap::new(),
+            fresh_waiters: HashMap::new(),
+            fresh_wanted: HashSet::new(),
+            fresh_answered: HashSet::new(),
             probed: HashMap::new(),
             #[cfg(test)]
             pulls_received: 0,
@@ -983,6 +1034,11 @@ impl Node {
             link_waiting: Vec::new(),
             link_out: HashMap::new(),
             relay_offers: HashMap::new(),
+            relay_uptime: {
+                let mut uptime = crate::relay_uptime::RelayUptime::default();
+                uptime.keep_in(config.data_dir.join("relay-uptime"));
+                uptime
+            },
             known_members: HashMap::new(),
             // Down until it holds our reservation (the fallback waits
             // RELAY_DOWN_AFTER, so a normal start never uses it).
@@ -991,6 +1047,7 @@ impl Node {
             member_reserved: HashSet::new(),
             remembered_dialed: HashMap::new(),
             remembered_checked: Instant::now(),
+            remembered_ids: HashSet::new(),
             relay_ping_misses: HashMap::new(),
             member_relay_rest: HashMap::new(),
             fallback_dialed: HashMap::new(),
@@ -1048,8 +1105,62 @@ impl Node {
     /// are named on the wire by handles derived from `secret`, its gossip is
     /// sealed, and its logs are served only to bound peers (channels: only
     /// those the read gate accepts).
+    ///
+    /// T17 (S5): opening an open server with a different secret moves it:
+    /// every log of the server is renamed to the new secret's handles and
+    /// gossip key (the old topics are left, never published on again: S4),
+    /// and every binding made for the old control handle is forgotten, so
+    /// peers bind again under the new one. The LAN beacon key follows by
+    /// itself (it is derived from the current secret).
     pub fn open_server(&self, server: ServerId, secret: ServerSecret) -> Result<()> {
         self.send(Command::OpenServer { server, secret: Box::new(secret) })
+    }
+
+    /// T17 (S3/S4): the secrets `server`'s rotations replaced, each with the
+    /// rotation record `R` that replaced it, oldest first; replaces what was
+    /// set before (empty: nothing kept). A pull naming an old secret's
+    /// control handle, with a binding for that handle, is answered with the
+    /// control log's frozen prefix only: `R`'s causal past plus `R`, never a
+    /// channel log, never a record concurrent with or after `R`. Nothing is
+    /// published, subscribed or pulled under an old secret, and the answer
+    /// carries neither our binding nor acks (they would name the new
+    /// handle). Only the old control handles are kept, never the secrets.
+    /// Ignored for a server not opened with its secret.
+    pub fn set_previous_secrets(&self, server: ServerId, previous: Vec<(ServerSecret, RecordId)>) -> Result<()> {
+        let frozen = previous
+            .iter()
+            .rev()
+            .take(MAX_PREVIOUS_SECRETS)
+            .map(|(secret, root)| (secret.handle(Scope::Control), *root))
+            .collect();
+        self.send(Command::PreviousSecrets { server, frozen })
+    }
+
+    /// GAP-27 (server lifecycle): stops syncing `server` and removes it
+    /// from this device. Its topics are left, nothing of it is pulled,
+    /// served or kept in memory any more (secret, bindings, frozen handles,
+    /// presence, invite publications, parked records), and every record,
+    /// head and remembered member address of it leaves store.db and its WAL
+    /// (see [`Store::purge_server`]). Our own records of it that haven't
+    /// left this device yet are given [`CLOSE_FLUSH_MAX`] to go first; a
+    /// `Leave` the core needs delivered is held by the core's leave outbox,
+    /// which closes the server only once a member has it. Opening the
+    /// server again before then cancels the close.
+    pub fn close_server(&self, server: ServerId) -> Result<()> {
+        self.send(Command::CloseServer { server })
+    }
+
+    /// GAP-27 (part 2), the startup reconcile: every server store.db holds
+    /// that isn't in `keep` and isn't open here is closed and purged (see
+    /// [`Node::close_server`]): a server left, closed or removed while the
+    /// app was down or mid-close. `identity`: a tag of the identity the
+    /// core loaded `keep` for. store.db keeps the first one it is given
+    /// (an untagged store is tagged and reconciled in the same step: SL on
+    /// #720); a reconcile with another identity's tag does nothing. The core calls
+    /// this once its identity is open and its server list loaded, never
+    /// while locked or restoring. Only a count is logged.
+    pub fn retain_servers(&self, identity: [u8; 32], keep: BTreeSet<ServerId>) -> Result<()> {
+        self.send(Command::RetainServers { identity, keep })
     }
 
     /// Starts syncing a channel of a server opened with [`Node::open_server`].
@@ -1080,6 +1191,18 @@ impl Node {
         let (reply, rx) = oneshot::channel();
         self.send(Command::Prune { id, reply })?;
         rx.await?
+    }
+
+    /// G-53r: asks every connected peer (and each that connects meanwhile)
+    /// for `server`'s whole control log, without our have-markers, and
+    /// returns once a peer that holds the server answered and its records
+    /// are stored. A peer without the server answers empty and doesn't
+    /// count. An error: the server isn't open, or it was closed meanwhile.
+    /// No time limit here: the caller sets one.
+    pub async fn fresh_pull(&self, server: ServerId) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::FreshPull { server, reply })?;
+        Ok(rx.await?)
     }
 
     /// The addresses the node listens on right now (empty until the listener
@@ -1117,6 +1240,16 @@ impl Node {
     #[cfg(any(test, feature = "test-util"))]
     pub fn test_dial(&self, addr: Multiaddr) {
         self.send(Command::Dial { addr }).unwrap();
+    }
+
+    /// Tests only (T17 marker): sends `bytes` as if they were a record of the
+    /// open log `log`, unchecked, as a newer version would: added to every
+    /// pull answer for that log from now on, and with `push` also gossiped
+    /// once (sealed like the log's records).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_raw(&self, log: &str, bytes: Vec<u8>, push: bool) -> Result<()> {
+        self.send(Command::TestRaw { log: log.into(), bytes, push })
     }
 
     /// Tests: close every connection to `peer` (as a relay circuit reset does).
@@ -1498,6 +1631,32 @@ impl Node {
         Ok(rx.await?)
     }
 
+    /// Relay health (#663, #667 `set_relay_presence_scope`): collect relay
+    /// offer presence only for these member identities (the members of the
+    /// servers where this user is staff). Anyone outside is dropped at once;
+    /// an empty set collects nothing and drops everything. Until first set,
+    /// nothing is collected and nothing kept is purged.
+    pub fn set_relay_presence_scope(&self, members: std::collections::BTreeSet<PublicKey>) -> Result<()> {
+        self.send(Command::RelayPresenceScope { members })
+    }
+
+    /// Relay health (#667 `relay_presence`): per member in scope, whether its
+    /// offer is current and in how many of the last 144 buckets it was seen;
+    /// plus how much of the last 24 h is covered. `None` before a scope.
+    pub async fn relay_presence(&self) -> Result<Option<crate::relay_uptime::RelayPresence>> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::RelayPresenceRead { reply })?;
+        Ok(rx.await?)
+    }
+
+    /// Relay health: delete the whole log, memory and file (sign-out,
+    /// purge). Nothing is collected again until a new scope.
+    pub async fn clear_relay_presence(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Command::RelayPresenceClear { reply })?;
+        Ok(rx.await?)
+    }
+
     /// Tests only: the members whose relay offers this node holds.
     #[doc(hidden)]
     pub async fn test_relay_offers(&self) -> Result<Vec<PeerId>> {
@@ -1644,6 +1803,32 @@ fn topic(wire: &str) -> gossipsub::IdentTopic {
     }
 }
 
+/// T17 marker: the kinds already reported this run, per server, each server
+/// capped at [`MAX_UNKNOWN_KINDS_PER_SERVER`] on its own.
+#[derive(Default)]
+struct UnknownKinds {
+    by_server: HashMap<ServerId, Vec<u16>>,
+}
+
+impl UnknownKinds {
+    /// Whether `code` in `server` would be reported: not seen yet, and the
+    /// server's own cap not reached.
+    fn may_report(&self, server: ServerId, code: u16) -> bool {
+        self.by_server
+            .get(&server)
+            .is_none_or(|kinds| !kinds.contains(&code) && kinds.len() < MAX_UNKNOWN_KINDS_PER_SERVER)
+    }
+
+    /// Notes a reported kind; how many `server` has now.
+    fn insert(&mut self, server: ServerId, code: u16) -> usize {
+        let kinds = self.by_server.entry(server).or_default();
+        if !kinds.contains(&code) {
+            kinds.push(code);
+        }
+        kinds.len()
+    }
+}
+
 /// A log of a server opened with its secret.
 struct Sealed {
     server: ServerId,
@@ -1672,6 +1857,13 @@ impl Sealing {
         self.by_log.get(log)
     }
 
+    /// T17: forgets how `log` is sealed (its server moves to a new secret).
+    fn remove(&mut self, log: &str) -> Option<Sealed> {
+        let sealed = self.by_log.remove(log)?;
+        self.by_wire.remove(&sealed.handle.wire());
+        Some(sealed)
+    }
+
     /// The name a log goes by on the wire (pull requests, gossip topic).
     fn wire(&self, log: &str) -> String {
         self.by_log.get(log).map_or_else(|| log.to_string(), |s| s.handle.wire())
@@ -1687,6 +1879,17 @@ impl Sealing {
 /// don't all redial in the same instant.
 fn jittered(base: Duration, r: u32) -> Duration {
     base.mul_f64(0.8 + 0.4 * f64::from(r) / f64::from(u32::MAX))
+}
+
+/// G-53r: at most [`MAX_FRESH_WAITERS`] joins wait on one log; the oldest
+/// is dropped (its join sees an error, as on a timeout).
+fn cap_waiters(waiters: &mut HashMap<String, Vec<oneshot::Sender<()>>>, log: &str) {
+    if let Some(list) = waiters.get_mut(log) {
+        list.retain(|w| !w.is_closed());
+        if list.len() >= MAX_FRESH_WAITERS {
+            list.remove(0);
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -1774,6 +1977,25 @@ struct Task {
     parked: HashMap<PeerId, HashSet<ConnectionId>>,
     /// Servers opened with their secret.
     secrets: HashMap<ServerId, ServerSecret>,
+    /// T17 marker: (server, kind) pairs already reported this run.
+    unknown_kinds: UnknownKinds,
+    /// Tests only: raw bytes added to every pull answer for a log.
+    #[cfg(any(test, feature = "test-util"))]
+    test_raw: Vec<(String, Vec<u8>)>,
+    /// T17 (S3/S4): an old secret's control handle (`h/<hex>`) → its server
+    /// and the rotation record `R` that replaced it. Served read-only, the
+    /// frozen prefix only.
+    frozen: HashMap<String, (ServerId, RecordId)>,
+    /// GAP-27: servers closed while one of our own records of them hadn't
+    /// left yet, each with when it is purged anyway.
+    closing: HashMap<ServerId, Instant>,
+    /// G-53r: who waits for a fresh copy of a control log (`Node::fresh_pull`),
+    /// answered once a peer that holds the server sent its whole log.
+    fresh_waiters: HashMap<String, Vec<oneshot::Sender<()>>>,
+    /// G-53r: pulls to send without our have-markers (the whole log back).
+    fresh_wanted: HashSet<(PeerId, String)>,
+    /// G-53r: fresh pulls a peer answered with records: it holds the server.
+    fresh_answered: HashSet<(PeerId, String)>,
     sealing: Sealing,
     access: Access,
     /// Our signed bindings, per server.
@@ -1985,6 +2207,10 @@ struct Task {
     /// relay is down, our reservations on member relays (listener → relay),
     /// relays resting after a failure, and circuit dials through them.
     relay_offers: HashMap<PeerId, (Vec<Multiaddr>, bool, Instant)>,
+    /// Relay health (#663): per server and member, which 10-minute buckets
+    /// of the last 24 h carried that member's relay offer. Collected only
+    /// for servers the core switched on; bits only, this device only.
+    relay_uptime: crate::relay_uptime::RelayUptime,
     known_members: HashMap<PeerId, Instant>,
     relay_lost_at: Option<Instant>,
     member_listeners: HashMap<ListenerId, PeerId>,
@@ -1993,6 +2219,9 @@ struct Task {
     /// Remembered members dialled lately, and when the rows were last checked.
     remembered_dialed: HashMap<PeerId, Instant>,
     remembered_checked: Instant,
+    /// Remembered members with an address for an open server (TL N2 on
+    /// #718: never parked), refreshed when a server opens and every check.
+    remembered_ids: HashSet<PeerId>,
     /// Failed pings in a row to our relay, per connection (`relay_ping`):
     /// one dead connection among several (TCP and QUIC) is closed on its own
     /// count (Security Lead, #400).
@@ -2042,6 +2271,8 @@ struct Readable {
     log: String,
     check: Option<ReadCheck>,
     reader: Option<(ServerId, PublicKey)>,
+    /// T17 (S3): answered with this record's causal past plus itself only.
+    frozen: Option<RecordId>,
 }
 
 /// What happened to one incoming record.
@@ -2087,6 +2318,7 @@ impl Task {
                     Some(Command::Shutdown { reply }) => {
                         // R1b: the router mapping goes first (PM4, TL B4).
                         self.portmap_shutdown().await;
+                        self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
                         drop(self.swarm);
                         drop(self.store);
                         let _ = reply.send(());
@@ -2111,6 +2343,7 @@ impl Task {
                 Some((identity, connection, frame)) = self.voice_in_rx.recv() => self.voice_in_frame(identity, connection, frame),
                 Some(done) = self.portmap_rx.recv() => self.on_portmap_done(done),
                 _ = soon.tick() => {
+                    self.closing_tick();
                     if self.quiet {
                         continue;
                     }
@@ -2145,6 +2378,7 @@ impl Task {
                     let now = Instant::now();
                     self.empty_from.retain(|_, until| now < *until);
                     self.probed.retain(|_, at| now < *at + UNBOUND_REPROBE);
+                    self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
                     self.log_gossip_mesh();
                     self.pull_all("round");
                 }
@@ -2176,9 +2410,20 @@ impl Task {
                 }
             }
             Command::OpenServer { server, secret } => {
-                self.secrets.entry(server).or_insert(*secret);
+                self.closing.remove(&server);
+                match self.secrets.get(&server) {
+                    None => {
+                        self.secrets.insert(server, *secret);
+                    }
+                    Some(have) if *have == *secret => {}
+                    Some(_) => self.move_server(server, *secret),
+                }
                 self.open_sealed(server, Scope::Control);
+                self.refresh_remembered_ids();
             }
+            Command::PreviousSecrets { server, frozen } => self.set_frozen(server, frozen),
+            Command::CloseServer { server } => self.close_server(server),
+            Command::RetainServers { identity, keep } => self.retain_servers(identity, keep),
             Command::OpenChannel { server, channel, reply } => {
                 let result = if self.secrets.contains_key(&server) {
                     self.open_sealed(server, Scope::Channel(channel));
@@ -2220,6 +2465,17 @@ impl Task {
             Command::Prune { id, reply } => {
                 let _ = reply.send(self.store.prune(&id, &*self.stub_gate).map_err(Into::into));
             }
+            Command::FreshPull { server, reply } => {
+                let log = log_name(server, Scope::Control);
+                if !self.logs.contains(&log) {
+                    return;
+                }
+                cap_waiters(&mut self.fresh_waiters, &log);
+                self.fresh_waiters.entry(log.clone()).or_default().push(reply);
+                for peer in self.connected.clone() {
+                    self.pull_fresh(peer, &log);
+                }
+            }
             #[cfg(test)]
             Command::Served { peer, log, reply } => {
                 let _ = reply.send(self.served.get(&(peer, log)).copied().unwrap_or(0));
@@ -2245,6 +2501,8 @@ impl Task {
             Command::Dial { addr } => {
                 let _ = self.swarm.dial(addr);
             }
+            #[cfg(any(test, feature = "test-util"))]
+            Command::TestRaw { log, bytes, push } => self.test_raw(log, bytes, push),
             Command::LinkOpen { rv, e_new_pub, reply } => {
                 let _ = reply.send(self.link_open(rv, e_new_pub));
             }
@@ -2274,6 +2532,17 @@ impl Task {
             }
             Command::TestRelayOffers { reply } => {
                 let _ = reply.send(self.relay_offers.keys().copied().collect());
+            }
+            Command::RelayPresenceScope { members } => {
+                self.relay_uptime.set_scope(members, crate::relay_uptime::bucket_of(unix_now()));
+                self.relay_uptime.flush(crate::relay_uptime::bucket_of(unix_now()));
+            }
+            Command::RelayPresenceRead { reply } => {
+                let _ = reply.send(self.relay_uptime.presence(crate::relay_uptime::bucket_of(unix_now())));
+            }
+            Command::RelayPresenceClear { reply } => {
+                self.relay_uptime.clear();
+                let _ = reply.send(());
             }
             Command::TypingSend { to, bytes, reply } => {
                 let _ = reply.send(self.typing_send(to, bytes));
@@ -2336,6 +2605,201 @@ impl Task {
                 let _ = reply.send(self.direct.keys().copied().collect());
             }
             Command::Shutdown { .. } | Command::PortMapClose { .. } => unreachable!(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn test_raw(&mut self, log: String, bytes: Vec<u8>, push: bool) {
+        if push {
+            let data = match self.sealing.get(&log) {
+                Some(s) => access::seal(&s.key, &s.handle, &bytes),
+                None => bytes.clone(),
+            };
+            let topic = topic(&self.sealing.wire(&log));
+            let _ = self.swarm.behaviour_mut().gossipsub.publish(topic, data);
+        }
+        self.test_raw.push((log, bytes));
+    }
+
+    /// T17 (S5): `server` moves to `secret`. Each of its open logs keeps its
+    /// local name and records, and goes by the new handle and gossip key
+    /// from now on: the old topic is left (S4: nothing is published there
+    /// again), the new one joined. Bindings verified or signed for the old
+    /// control handle no longer hold, so they go with every T23 note about
+    /// the server; peers bind again on their next pull or answer, which the
+    /// control log asks for at once.
+    fn move_server(&mut self, server: ServerId, secret: ServerSecret) {
+        self.secrets.insert(server, secret);
+        self.bound.retain(|(_, s), _| *s != server);
+        self.own_bindings.remove(&server);
+        self.probed.retain(|(_, s), _| *s != server);
+        let mut logs: Vec<(String, Scope)> =
+            self.sealing.by_log.iter().filter(|(_, s)| s.server == server).map(|(log, s)| (log.clone(), s.scope)).collect();
+        logs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (log, scope) in logs {
+            if let Some(old) = self.sealing.remove(&log) {
+                let _ = self.swarm.behaviour_mut().gossipsub.unsubscribe(&topic(&old.handle.wire()));
+            }
+            self.empty_from.retain(|(_, l), _| *l != log);
+            let secret = &self.secrets[&server];
+            let sealed = Sealed { server, scope, handle: secret.handle(scope), key: secret.gossip_key(scope) };
+            let wire = sealed.handle.wire();
+            self.sealing.insert(log.clone(), sealed);
+            if let Err(err) = self.swarm.behaviour_mut().gossipsub.subscribe(&topic(&wire)) {
+                warn!(%err, "subscribe failed");
+            }
+            // Only the control log goes to an unbound peer; the channels
+            // follow once a peer binds again (`pull_bound_channels`).
+            for peer in self.connected.clone() {
+                if self.shares(peer, &log) {
+                    self.pull(peer, &log, "moved");
+                }
+            }
+        }
+        // An old handle that is now the current one again isn't frozen.
+        let control = self.secrets[&server].handle(Scope::Control).wire();
+        self.frozen.remove(&control);
+    }
+
+    /// GAP-27: closes `server` now, or once our own records of it have left
+    /// (at most [`CLOSE_FLUSH_MAX`] from now). While quiet nothing leaves,
+    /// so there's nothing to wait for.
+    fn close_server(&mut self, server: ServerId) {
+        if !self.quiet && self.unsent_of(server) {
+            self.closing.entry(server).or_insert_with(|| Instant::now() + CLOSE_FLUSH_MAX);
+            debug!("closing a server once our own records of it have left");
+            return;
+        }
+        self.close_now(server);
+    }
+
+    /// Whether one of our own records of `server` hasn't left this device.
+    fn unsent_of(&self, server: ServerId) -> bool {
+        let prefix = format!("{server}/");
+        self.unsent
+            .iter()
+            .any(|id| self.store.log_of_id(id).ok().flatten().is_some_and(|log| log.starts_with(&prefix)))
+    }
+
+    /// Every round: closes what waited long enough, and retries a WAL wipe
+    /// a reader kept busy (GAP-27).
+    fn closing_tick(&mut self) {
+        let now = Instant::now();
+        let ready: Vec<ServerId> = self
+            .closing
+            .iter()
+            .filter(|(server, until)| self.quiet || now >= **until || !self.unsent_of(**server))
+            .map(|(server, _)| *server)
+            .collect();
+        for server in ready {
+            self.close_now(server);
+        }
+        if self.store.wipe_pending() && !self.store.retry_wipe() {
+            debug!("store: the WAL wipe is still busy");
+        }
+    }
+
+    /// GAP-27 (part 2): see [`Node::retain_servers`].
+    fn retain_servers(&mut self, identity: [u8; 32], keep: BTreeSet<ServerId>) {
+        match self.store.identity_tag() {
+            Ok(Some(tag)) if tag == identity => {}
+            Ok(Some(_)) => {
+                warn!("reconcile: store.db belongs to another identity; nothing purged");
+                return;
+            }
+            // SL on #720: an untagged store is tagged, then reconciled now.
+            Ok(None) => {
+                if let Err(err) = self.store.set_identity_tag(&identity) {
+                    warn!(%err, "reconcile: tagging store.db failed; nothing purged");
+                    return;
+                }
+            }
+            Err(err) => {
+                warn!(%err, "reconcile: reading store.db's tag failed; nothing purged");
+                return;
+            }
+        }
+        let held = match self.store.servers() {
+            Ok(held) => held,
+            Err(err) => {
+                warn!(%err, "reconcile: listing store.db failed; nothing purged");
+                return;
+            }
+        };
+        // Open here (a join in progress, a server opened since) is in use.
+        let gone: Vec<ServerId> =
+            held.into_iter().filter(|s| !keep.contains(s) && !self.secrets.contains_key(s)).collect();
+        for server in &gone {
+            self.close_now(*server);
+        }
+        info!(servers = gone.len(), "reconcile: purged servers this device no longer has");
+    }
+
+    /// GAP-27: `server` goes: its topics are left, every piece of state kept
+    /// for it is dropped, and store.db forgets it. The log names no server.
+    fn close_now(&mut self, server: ServerId) {
+        self.closing.remove(&server);
+        let prefix = format!("{server}/");
+        // Our own records of it that never left won't now (TL on #719).
+        let unsent: Vec<RecordId> = self
+            .unsent
+            .iter()
+            .filter(|id| self.store.log_of_id(id).ok().flatten().is_some_and(|log| log.starts_with(&prefix)))
+            .copied()
+            .collect();
+        for id in &unsent {
+            self.unsent.remove(id);
+            self.own.remove(id);
+        }
+        let mut logs: Vec<String> = self.logs.iter().filter(|log| log.starts_with(&prefix)).cloned().collect();
+        logs.sort();
+        for log in &logs {
+            let wire = self.sealing.wire(log);
+            let _ = self.swarm.behaviour_mut().gossipsub.unsubscribe(&topic(&wire));
+            self.sealing.remove(log);
+            self.logs.remove(log);
+            self.soon.remove(log);
+            self.joins_decided.remove(log);
+        }
+        self.secrets.remove(&server);
+        self.frozen.retain(|_, (s, _)| *s != server);
+        self.bound.retain(|(_, s), _| *s != server);
+        self.own_bindings.remove(&server);
+        self.probed.retain(|(_, s), _| *s != server);
+        self.empty_from.retain(|(_, log), _| !log.starts_with(&prefix));
+        self.decoding.retain(|(_, log)| !log.starts_with(&prefix));
+        self.again.retain(|(_, log)| !log.starts_with(&prefix));
+        for queued in self.queued_pulls.values_mut() {
+            queued.retain(|log| !log.starts_with(&prefix));
+        }
+        self.queued_pulls.retain(|_, queued| !queued.is_empty());
+        self.refused.forget_prefix(&prefix);
+        self.fresh_waiters.retain(|log, _| !log.starts_with(&prefix));
+        self.fresh_wanted.retain(|(_, log)| !log.starts_with(&prefix));
+        self.fresh_answered.retain(|(_, log)| !log.starts_with(&prefix));
+        self.pending.drop_server(server);
+        self.pending_stubs.retain(|_, stub| stub.server() != server);
+        self.acks.retain(|(s, _)| *s != server);
+        self.invites.retain(|_, (s, _)| *s != server);
+        self.presence.forget(&server);
+        self.last_seen.remove(&server);
+        match self.store.purge_server(&server) {
+            Ok(records) => debug!(logs = logs.len(), records, wal_wiped = !self.store.wipe_pending(), "closed a server"),
+            Err(err) => warn!(%err, "purging a closed server failed"),
+        }
+        // Its members no longer count as known for the dial park (TL on #718).
+        self.refresh_remembered_ids();
+    }
+
+    /// T17 (S3/S4): the old control handles of `server` served read-only
+    /// (the frozen prefix), replacing the ones set before.
+    fn set_frozen(&mut self, server: ServerId, frozen: Vec<(Handle, RecordId)>) {
+        self.frozen.retain(|_, (s, _)| *s != server);
+        let Some(current) = self.secrets.get(&server).map(|s| s.handle(Scope::Control)) else { return };
+        for (handle, root) in frozen.into_iter().take(MAX_PREVIOUS_SECRETS) {
+            if handle != current {
+                self.frozen.insert(handle.wire(), (server, root));
+            }
         }
     }
 
@@ -3163,6 +3627,8 @@ impl Task {
             return;
         }
         let addr = Multiaddr::from(ip).with(Protocol::Tcp(port));
+        // A new address for it, sealed with our server's key: alive.
+        self.sign_of_life(&peer);
         debug!(%peer, "a co-member's LAN beacon: dialling it");
         let opts = DialOpts::peer_id(peer).addresses(vec![addr]).condition(PeerCondition::Always).build();
         if let Err(err) = self.swarm.dial(opts) {
@@ -3385,6 +3851,20 @@ impl Task {
         }
     }
 
+    /// G-53r: a pull of `log` without our have-markers (see `Node::fresh_pull`),
+    /// to `peer` if it shares the log.
+    fn pull_fresh(&mut self, peer: PeerId, log: &str) {
+        if !self.shares(peer, log) {
+            return;
+        }
+        let key = (peer, log.to_string());
+        if self.fresh_wanted.len() >= MAX_FRESH_WANTED && !self.fresh_wanted.contains(&key) {
+            return;
+        }
+        self.fresh_wanted.insert(key);
+        self.pull(peer, log, "fresh");
+    }
+
     /// Sends `peer` the next queued pull, control logs first (where joins
     /// and bindings start), while fewer than [`MAX_PULLS_IN_FLIGHT`] are out.
     fn pull_next(&mut self, peer: PeerId) {
@@ -3482,8 +3962,9 @@ impl Task {
         }
         let key = (peer, log.to_string());
         // T23 on every path (round, queue, again, more…): a control log an
-        // unbound peer answered empty lately isn't asked for again.
-        if self.empty_from.get(&key).is_some_and(|until| Instant::now() < *until) {
+        // unbound peer answered empty lately isn't asked for again (a fresh
+        // pull for a join is, G-53r).
+        if !self.fresh_wanted.contains(&key) && self.empty_from.get(&key).is_some_and(|until| Instant::now() < *until) {
             self.again.remove(&key);
             return;
         }
@@ -3504,9 +3985,13 @@ impl Task {
         }
         // Records we refused count as "have", so the peer stops sending them.
         let mut have = self.refused.markers(log, MAX_REFUSED_MARKERS);
-        match self.store.have_markers(log) {
-            Ok(markers) => have.extend(markers.into_iter().take(MAX_HAVE - have.len())),
-            Err(err) => return warn!(%err, "reading markers failed"),
+        // G-53r: a fresh pull sends none of ours, so a holder sends its whole
+        // log and an answer with records shows the peer holds the server.
+        if !self.fresh_wanted.remove(&key) {
+            match self.store.have_markers(log) {
+                Ok(markers) => have.extend(markers.into_iter().take(MAX_HAVE - have.len())),
+                Err(err) => return warn!(%err, "reading markers failed"),
+            }
         }
         let have = have.into_iter().map(|id| ByteBuf::from(id.as_bytes().to_vec())).collect();
         let binding = self.sealing.get(log).map(|s| s.server).and_then(|server| self.own_binding(server));
@@ -3591,6 +4076,7 @@ impl Task {
             return;
         }
         self.last_seen.insert(server, SystemTime::now());
+        self.sign_of_life(&peer);
         if self.presence.seen(server, identity, peer, Instant::now()) {
             self.emit(NodeEvent::Presence { server, identity, online: true });
         }
@@ -3716,6 +4202,16 @@ impl Task {
                     // (`empty_from`), so a reset doesn't re-probe what it lacks.
                     self.probed.retain(|(p, _), _| *p != peer_id);
                     self.pull_shared(peer_id, "connect", FIRST_CONTACT_PULLS);
+                    // G-53r: a join waiting for a fresh control log asks it too.
+                    // A join that gave up (timed out) no longer counts (SL on #737).
+                    for list in self.fresh_waiters.values_mut() {
+                        list.retain(|w| !w.is_closed());
+                    }
+                    self.fresh_waiters.retain(|_, list| !list.is_empty());
+                    let waiting: Vec<String> = self.fresh_waiters.keys().cloned().collect();
+                    for log in waiting {
+                        self.pull_fresh(peer_id, &log);
+                    }
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
@@ -3834,6 +4330,9 @@ impl Task {
                 };
                 self.relay_back();
                 if !renewal {
+                    // TL/SL on #718: our connectivity is back, so every
+                    // peer may be dialled again at once, parked or not.
+                    self.dial_backoff.lock().unwrap().reset();
                     // Reachable through the relay now: look for peers and catch
                     // up at once rather than at the next timer tick.
                     info!(relay = i, "relay reservation accepted");
@@ -3890,8 +4389,14 @@ impl Task {
                 // reservation there (the fallback tries each known member).
                 let fallback = self.fallback_dials.remove(&connection_id);
                 if !fallback && !matches!(error, libp2p::swarm::DialError::Denied { .. }) && !self.connected.contains(&peer) {
+                    // TL/SL on #718: only the relay saying it holds no
+                    // reservation for the peer, while ours is up, counts
+                    // toward the park (a relay restart or our Wi-Fi drop
+                    // fails every dial, and must park nobody); and never
+                    // for a known member (DHT poisoning must not park one).
+                    let may_park = no_reservation(&error) && self.relay_reserved() && !self.known_member(&peer);
                     let jitter = |wait| jittered(wait, OsRng.next_u32());
-                    self.dial_backoff.lock().unwrap().failed(peer, Instant::now(), jitter);
+                    self.dial_backoff.lock().unwrap().failed(peer, Instant::now(), may_park, jitter);
                 }
                 if let libp2p::swarm::DialError::Transport(failed) = &error {
                     for (addr, _) in failed {
@@ -3985,6 +4490,10 @@ impl Task {
                 message_id,
                 message,
             })) => {
+                // A sign of life of its author (signed messages only).
+                if let Some(author) = message.source {
+                    self.sign_of_life(&author);
+                }
                 let acceptance = self.on_gossip(propagation_source, &message);
                 let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
                     &message_id,
@@ -4255,7 +4764,7 @@ impl Task {
             }
             return;
         }
-        let Some(Readable { log, check: gate, reader }) = self.who_may_read(peer, request.log, request.binding) else {
+        let Some(Readable { log, check: gate, reader, frozen }) = self.who_may_read(peer, request.log, request.binding) else {
             let _ = self.swarm.behaviour_mut().sync.send_response(channel, empty_response());
             return;
         };
@@ -4310,6 +4819,8 @@ impl Task {
             }),
             _ => None,
         };
+        #[cfg(any(test, feature = "test-util"))]
+        let raw: Vec<Vec<u8>> = self.test_raw.iter().filter(|(l, _)| *l == log).map(|(_, b)| b.clone()).collect();
         let store = self.reader.clone();
         let answers = self.answers.clone();
         tokio::task::spawn_blocking(move || {
@@ -4319,8 +4830,10 @@ impl Task {
             };
             let (mut response, ids) = match gate {
                 Some(gate) if !gate.allows(&store) => (empty_response(), Vec::new()),
-                _ => answer_with_ids(&store, &log, &request.have, max_bytes),
+                _ => answer_with_ids(&store, &log, frozen.as_ref(), &request.have, max_bytes),
             };
+            #[cfg(any(test, feature = "test-util"))]
+            response.records.extend(raw.into_iter().map(|b| WireEntry::Full(ByteBuf::from(b))));
             member_extras(&mut response, ours, &acks, &mine, allow_lan && !relay_only, offer.as_ref(), &store);
             let _ = answers.send((peer, channel, response, max_bytes, ids, log));
         });
@@ -4334,8 +4847,11 @@ impl Task {
     /// a log opened by name.
     fn who_may_read(&mut self, peer: PeerId, wire: String, binding: Option<Binding>) -> Option<Readable> {
         let Some(log) = self.sealing.log_of_wire(&wire).map(str::to_string) else {
+            if let Some(&(server, root)) = self.frozen.get(&wire) {
+                return self.frozen_readable(peer, &wire, server, root, binding);
+            }
             let plain = self.logs.contains(&wire) && self.sealing.get(&wire).is_none();
-            return plain.then_some(Readable { log: wire, check: None, reader: None });
+            return plain.then_some(Readable { log: wire, check: None, reader: None, frozen: None });
         };
         let (server, scope) = self.sealing.get(&log).map(|s| (s.server, s.scope))?;
         let Some(identity) = self.bound_identity(peer, server, binding) else {
@@ -4346,7 +4862,31 @@ impl Task {
             Scope::Control => None,
             Scope::Channel(_) => Some(ReadCheck { gate: self.access.read_gate.clone()?, identity, server }),
         };
-        Some(Readable { log, check, reader: Some((server, identity)) })
+        Some(Readable { log, check, reader: Some((server, identity)), frozen: None })
+    }
+
+    /// T17 (S3/S4): a pull naming an old secret's control handle. It needs a
+    /// binding for that old handle (whoever held the old secret, a kicked
+    /// member too: what it gets is `root`'s causal past plus `root`, which it
+    /// could already ask for before the rotation). The binding is checked
+    /// but not kept (`bound` is for the current handle), and no reader is
+    /// set: the answer carries no binding of ours (it would name the new
+    /// control handle), no acks, no addresses and no relay offer.
+    fn frozen_readable(
+        &mut self,
+        peer: PeerId,
+        wire: &str,
+        server: ServerId,
+        root: RecordId,
+        binding: Option<Binding>,
+    ) -> Option<Readable> {
+        let handle = Handle::parse(wire)?;
+        if binding?.verify(&peer, &handle, unix_now()).is_none() {
+            debug!(%peer, "frozen pull without a valid binding");
+            return None;
+        }
+        let log = log_name(server, Scope::Control);
+        self.logs.contains(&log).then_some(Readable { log, check: None, reader: None, frozen: Some(root) })
     }
 
     /// Sends a finished answer, charges its size to the byte budgets, and
@@ -4377,6 +4917,30 @@ impl Task {
         let _ = self.swarm.behaviour_mut().sync.send_response(channel, response);
     }
 
+    /// T17 marker (TL+SL conditions): reports a record of an unknown kind
+    /// that `peer` sent, only if the server was opened with its secret,
+    /// `peer` is bound for it, and the read gate accepts the author as a
+    /// member (a stranger's or a forged one never counts: `peek_unknown`
+    /// already checked the signature). Once per (server, kind) per run, at
+    /// most [`MAX_UNKNOWN_KINDS_PER_SERVER`] kinds per server. The log line
+    /// has the kind and a count only.
+    fn note_unknown(&mut self, peer: PeerId, unknown: records::UnknownRecord) {
+        let server = unknown.server;
+        if self.sealing.get(&log_name(server, Scope::Control)).is_none() || !self.bound.contains_key(&(peer, server)) {
+            return;
+        }
+        if !self.unknown_kinds.may_report(server, unknown.code) {
+            return;
+        }
+        let Some(gate) = self.access.read_gate.as_ref() else { return };
+        if !gate.may_read(&unknown.author, &self.store.control_log(server)) {
+            return;
+        }
+        let kinds = self.unknown_kinds.insert(server, unknown.code);
+        debug!(code = unknown.code, kinds, "a member's record of an unknown kind");
+        self.emit(NodeEvent::UnknownRecord(unknown));
+    }
+
     /// Checks a pushed message. Accept forwards it to our mesh peers; Reject
     /// stops it here (and counts against the sender once peer scoring is on);
     /// Ignore neither forwards nor blames (a duplicate, or not judgeable yet).
@@ -4387,6 +4951,10 @@ impl Task {
         let record = match check_pushed(&self.logs, &self.sealing, message) {
             Ok(record) => record,
             Err(Refuse::Ignore) => return MessageAcceptance::Ignore,
+            Err(Refuse::Unknown(unknown)) => {
+                self.note_unknown(from, unknown);
+                return MessageAcceptance::Ignore;
+            }
             Err(Refuse::Reject) => {
                 warn!(%from, "rejected pushed record");
                 return MessageAcceptance::Reject;
@@ -4514,6 +5082,12 @@ impl Task {
                     self.pull_bound_channels(key.0, server);
                 }
                 // Slice 2: a member we know, and its member relay offer (if any).
+                // Relay health (#663): an offer in a verified member's answer,
+                // received anyway (RR3), marks that member's bucket. Offers
+                // are R1-gated, so a member behind CGNAT never counts.
+                if response.relay.is_some() {
+                    self.relay_uptime.offered(identity, crate::relay_uptime::bucket_of(unix_now()));
+                }
                 self.on_member_answer(key.0, response.relay.clone());
                 // A member's direct addresses (F2): try a direct connection.
                 let addrs: Vec<Multiaddr> =
@@ -4587,31 +5161,49 @@ impl Task {
             }
         }
         let (peer, log) = key.clone();
+        // GAP-27: a page that arrives after its server was closed is dropped,
+        // so nothing of a purged server is stored again.
+        if !self.logs.contains(&log) {
+            self.again.remove(&key);
+            return;
+        }
         // In page order: runs of full records in one transaction each,
         // stubs one at a time between them.
         let mut added = Vec::new();
+        let mut verified = false;
         let mut run = Vec::new();
         for entry in entries {
             match entry {
                 Incoming::Full(record) => run.push(record),
                 Incoming::Stub(stub) => {
-                    self.store_run(&log, std::mem::take(&mut run), &mut added);
+                    self.store_run(&log, std::mem::take(&mut run), &mut added, &mut verified);
                     self.store_stub(stub, &mut added);
                 }
+                Incoming::Unknown(unknown) => self.note_unknown(peer, unknown),
             }
         }
-        self.store_run(&log, run, &mut added);
+        self.store_run(&log, run, &mut added, &mut verified);
+        // G-53r: a fresh pull answered with a record that verified (stored now,
+        // or already held): this peer holds the server (SL on #737).
+        if verified && self.fresh_waiters.contains_key(&log) {
+            self.fresh_answered.insert(key.clone());
+        }
         let added_any = !added.is_empty();
         for id in added {
             self.release_pending(id);
         }
         if follow_up(more, added_any) || self.again.remove(&key) {
             self.pull(peer, &log, "more");
+        } else if self.fresh_answered.remove(&key) {
+            // G-53r: the holder's whole log is stored: the join may judge.
+            for waiter in self.fresh_waiters.remove(&log).unwrap_or_default() {
+                let _ = waiter.send(());
+            }
         }
     }
 
     /// Stores pulled full records in one transaction.
-    fn store_run(&mut self, log: &str, records: Vec<Record>, added: &mut Vec<RecordId>) {
+    fn store_run(&mut self, log: &str, records: Vec<Record>, added: &mut Vec<RecordId>, verified: &mut bool) {
         if records.is_empty() {
             return;
         }
@@ -4623,11 +5215,15 @@ impl Task {
         for (record, outcome) in records.into_iter().zip(outcomes) {
             match outcome {
                 Append::Added => {
+                    *verified = true;
                     added.push(record.id());
                     self.remember_ack(&record);
                     self.stored(log.to_string(), record, Via::Pull, now);
                 }
-                Append::Known => self.remember_ack(&record),
+                Append::Known => {
+                    *verified = true;
+                    self.remember_ack(&record)
+                }
                 Append::Unauthorized => self.refused.insert(log.to_string(), record.id()),
                 Append::MissingDeps(missing) if self.refused.covers(&missing) => {
                     self.refused.insert(log.to_string(), record.id())
@@ -5025,6 +5621,39 @@ impl Task {
     }
 
     /// Our relay is gone: from now on the fallback clock runs.
+    /// TL on #718: a peer showed it is alive (a gossip message it signed,
+    /// a binding, a LAN beacon with a new address): dial it again at once.
+    fn sign_of_life(&mut self, peer: &PeerId) {
+        self.dial_backoff.lock().unwrap().connected(peer);
+    }
+
+    /// Whether one of our relays holds our reservation now (connected, with
+    /// its circuit listener up): only then does a relay's "no reservation"
+    /// for a peer say something about that peer.
+    fn relay_reserved(&self) -> bool {
+        self.relays.iter().any(|r| r.circuit.is_some() && self.swarm.is_connected(&r.peer))
+    }
+
+    /// SL on #718: a verified member, never parked (it keeps the 5-minute
+    /// backoff): bound to an open server now, a binding seen in the last
+    /// day, or remembered with an address for an open server.
+    fn known_member(&self, peer: &PeerId) -> bool {
+        if self.bound.keys().any(|(p, _)| p == peer) || self.known_members.contains_key(peer) {
+            return true;
+        }
+        self.remembered_ids.contains(peer)
+    }
+
+    /// Re-reads which remembered members have an address for an open server.
+    fn refresh_remembered_ids(&mut self) {
+        let rows = self.store.remembered_peers(unix_now(), crate::store::REMEMBERED_TTL).unwrap_or_default();
+        self.remembered_ids = rows
+            .iter()
+            .filter(|(server, _, _, _)| self.secrets.contains_key(server))
+            .filter_map(|(_, peer, _, _)| PeerId::from_bytes(peer).ok())
+            .collect();
+    }
+
     fn relay_lost(&mut self) {
         if self.relay_lost_at.is_none() {
             self.relay_lost_at = Some(Instant::now());
@@ -5256,6 +5885,7 @@ impl Task {
         for (server, peer) in gone {
             let _ = self.store.forget_peer(&server, &peer);
         }
+        self.refresh_remembered_ids();
     }
 
     /// Relay-only: every remembered address goes (Security Lead).
@@ -5263,7 +5893,18 @@ impl Task {
         if let Err(err) = self.store.forget_all_peers() {
             warn!(%err, "forgetting remembered members failed");
         }
+        self.remembered_ids.clear();
     }
+}
+
+/// Whether a dial failed only because a relay holds no reservation for the
+/// peer (`NoReservation`, the relay's circuit denial), on every address
+/// tried. The relay client's error is boxed through the transport stack,
+/// so it is recognised by its name: `the_relays_no_reservation_is_recognised`
+/// fails if a libp2p upgrade (#256) renames it (TL N1 on #718).
+fn no_reservation(error: &libp2p::swarm::DialError) -> bool {
+    let libp2p::swarm::DialError::Transport(failed) = error else { return false };
+    !failed.is_empty() && failed.iter().all(|(addr, e)| has_circuit(addr) && format!("{e:?}").contains("NoReservation"))
 }
 
 /// The remote IP of a direct incoming connection; None for outgoing and
@@ -6568,6 +7209,9 @@ fn global_v6(ip: std::net::Ipv6Addr) -> bool {
 enum Refuse {
     Ignore,
     Reject,
+    /// T17 marker: a validly signed record of an unknown kind for the topic's
+    /// log. Neither forwarded nor blamed (a newer member wrote it).
+    Unknown(records::UnknownRecord),
 }
 
 /// The record in a pushed message, if it may be ingested: the topic is a
@@ -6593,7 +7237,15 @@ fn check_pushed(open: &HashSet<String>, sealing: &Sealing, message: &gossipsub::
     if !open.contains(topic_log) {
         return Err(Refuse::Ignore);
     }
-    let record = Record::decode(&data).map_err(|_| Refuse::Reject)?;
+    let record = match Record::decode(&data) {
+        Ok(record) => record,
+        Err(_) => {
+            return Err(match Record::peek_unknown(&data) {
+                Some(unknown) if log_name(unknown.server, unknown.scope) == topic_log => Refuse::Unknown(unknown),
+                _ => Refuse::Reject,
+            })
+        }
+    };
     // Filed under the log it signed, never the topic it came on.
     if log_of(&record) != topic_log {
         return Err(Refuse::Reject);
@@ -6608,7 +7260,16 @@ fn decode_page(log: &str, page: &[WireEntry]) -> Vec<Incoming> {
     let records: Vec<Incoming> = page
         .iter()
         .filter_map(|entry| match entry {
-            WireEntry::Full(bytes) => Record::decode(bytes).ok().filter(|r| log_of(r) == log).map(Incoming::Full),
+            WireEntry::Full(bytes) => match Record::decode(bytes) {
+                Ok(record) => (log_of(&record) == log).then_some(Incoming::Full(record)),
+                // T17 marker: reported (if it passes the checks), never stored.
+                // A newer peer sends it again in every answer for this log (we
+                // can't name it in `have`): one small record per pull, and the
+                // report itself goes out once (TL N2).
+                Err(_) => Record::peek_unknown(bytes)
+                    .filter(|u| log_name(u.server, u.scope) == log)
+                    .map(Incoming::Unknown),
+            },
             WireEntry::Stub(bytes) => {
                 Stub::decode(bytes).ok().filter(|s| log_name(s.server(), s.scope()) == log).map(Incoming::Stub)
             }
@@ -6665,17 +7326,28 @@ fn for_members_only(response: &mut SyncResponse, ours: Option<(ReadCheck, Bindin
 /// requester may read it.
 #[cfg(test)]
 fn answer(store: &Store, log: &str, have: &[ByteBuf], max_bytes: usize) -> SyncResponse {
-    answer_with_ids(store, log, have, max_bytes).0
+    answer_with_ids(store, log, None, have, max_bytes).0
 }
 
-/// [`answer`], plus the ids of the records in the page.
-fn answer_with_ids(store: &Store, log: &str, have: &[ByteBuf], max_bytes: usize) -> (SyncResponse, Vec<RecordId>) {
+/// [`answer`], plus the ids of the records in the page. With `frozen`
+/// (T17, S3), only that record's causal past plus itself is answered.
+fn answer_with_ids(
+    store: &Store,
+    log: &str,
+    frozen: Option<&RecordId>,
+    have: &[ByteBuf],
+    max_bytes: usize,
+) -> (SyncResponse, Vec<RecordId>) {
     let have: Vec<RecordId> = have
         .iter()
         .take(MAX_HAVE)
         .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok().map(RecordId::from_bytes))
         .collect();
-    match store.missing_since(log, &have, PAGE, max_bytes) {
+    let page = match frozen {
+        Some(root) => store.missing_in_past(log, root, &have, PAGE, max_bytes),
+        None => store.missing_since(log, &have, PAGE, max_bytes),
+    };
+    match page {
         Ok((page, more)) => {
             let ids = page.iter().map(|s| s.id).collect();
             let records = page
@@ -6715,6 +7387,23 @@ mod tests {
     use super::*;
     use crate::testutil::{channel, message_chain, server};
     use crate::AcceptAll;
+
+    /// T17 marker (SL+TL N1): one server's junk never stops another server's
+    /// marker. Each server has its own cap; a repeat is never reported twice.
+    #[test]
+    fn one_servers_unknown_kinds_never_use_up_anothers() {
+        let (a, b) = (ServerId::from_bytes([1; 32]), ServerId::from_bytes([2; 32]));
+        let mut kinds = UnknownKinds::default();
+        for code in 0..MAX_UNKNOWN_KINDS_PER_SERVER as u16 {
+            assert!(kinds.may_report(a, 0x7000 + code));
+            kinds.insert(a, 0x7000 + code);
+        }
+        assert!(!kinds.may_report(a, 0x7fff), "server A's cap holds");
+        assert!(!kinds.may_report(a, 0x7000), "a kind is reported once");
+        assert!(kinds.may_report(b, 0x7000), "server B still reports");
+        assert_eq!(kinds.insert(b, 0x7000), 1);
+        assert!(!kinds.may_report(b, 0x7000));
+    }
 
     /// G-81 path order (#509 §2.4, decision (c)): LAN, direct, our circuit,
     /// a member's circuit last.
@@ -7143,6 +7832,26 @@ mod tests {
     }
 
     #[test]
+    fn the_relays_no_reservation_is_recognised() {
+        use libp2p::core::transport::TransportError;
+        use libp2p::relay::{client::transport::Error as RelayError, outbound::hop::ConnectError};
+        let circuit: Multiaddr = format!("/ip4/127.0.0.1/tcp/4001/p2p/{}/p2p-circuit", PeerId::random()).parse().unwrap();
+        let direct: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let boxed = |e: ConnectError| TransportError::Other(std::io::Error::other(RelayError::Connect(e)));
+        let dial = |failed: Vec<(Multiaddr, TransportError<std::io::Error>)>| libp2p::swarm::DialError::Transport(failed);
+        // As the swarm's boxed transport reports it.
+        assert!(no_reservation(&dial(vec![(circuit.clone(), boxed(ConnectError::NoReservation))])));
+        // Any other circuit error, or a direct address, never parks.
+        assert!(!no_reservation(&dial(vec![(circuit.clone(), boxed(ConnectError::ConnectionFailed))])));
+        assert!(!no_reservation(&dial(vec![(direct, boxed(ConnectError::NoReservation))])));
+        assert!(!no_reservation(&dial(vec![
+            (circuit.clone(), boxed(ConnectError::NoReservation)),
+            (circuit, TransportError::Other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))),
+        ])));
+        assert!(!no_reservation(&dial(Vec::new())));
+    }
+
+    #[test]
     fn relay_backoff_is_jittered_by_at_most_20_percent() {
         let base = Duration::from_secs(10);
         assert_eq!(jittered(base, 0), Duration::from_secs(8));
@@ -7252,6 +7961,17 @@ mod tests {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sync-gap4-{}-{n}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        test_node_at(dir, listen, bootstrap, access).await
+    }
+
+    /// A test node whose data folder (store.db, node.key) is `dir`, kept
+    /// as it is (a restart).
+    async fn test_node_at(
+        dir: PathBuf,
+        listen: Option<u16>,
+        bootstrap: Option<u16>,
+        access: Access,
+    ) -> (Node, mpsc::Receiver<NodeEvent>) {
         let config = NodeConfig {
             // Nothing listens there: no relay in this test.
             relay: format!("/ip4/127.0.0.1/tcp/9/p2p/{}", PeerId::random()).parse().unwrap(),
@@ -7613,6 +8333,312 @@ mod tests {
             assert!(Instant::now() < deadline, "expected {want:?}, have {:?}", counts(node).await);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// T17 marker (TL+SL conditions): a record of an unknown kind is reported
+    /// once per (server, kind), by push and by pull, only when a bound peer
+    /// sends it and the read gate accepts its author. A forged signature, a
+    /// stranger's record and an unbound sender raise nothing. Nothing of it
+    /// is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_members_unknown_kind_is_reported_once_by_push_and_by_pull() {
+        use crate::testutil::{genesis, newer_record, test_key};
+        let secret = ServerSecret::from_bytes([40; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        // The receiver counts only test key 1 as a member.
+        let members: Arc<dyn ReadGate> = Arc::new(OnlyReader(test_key(1).identity()));
+        let (receiver, mut events) =
+            test_node_events("t17u-receiver", None, None, Access { binder: key(0), read_gate: Some(members), stub_gate: None })
+                .await;
+        let port = port_of(&receiver).await;
+        receiver.open_server(server(), secret.clone()).unwrap();
+        receiver.append(genesis()).await.unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<records::UnknownRecord>::new()));
+        let sink = seen.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if let NodeEvent::UnknownRecord(unknown) = event {
+                    sink.lock().unwrap().push(unknown);
+                }
+            }
+        });
+        let peer = |name: &'static str, binder| {
+            let secret = secret.clone();
+            async move {
+                let access = Access { binder, read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+                let node = test_node(name, None, Some(port), access).await;
+                node.open_server(server(), secret).unwrap();
+                node
+            }
+        };
+        let control = log_name(server(), Scope::Control);
+        let sender = peer("t17u-sender", key(1)).await;
+        eventually(&sender, (1, 0), 30).await;
+        // An unbound peer (no binder) sending a member's valid record.
+        let unbound = peer("t17u-unbound", None).await;
+        unbound.test_raw(&control, newer_record(1, Scope::Control, 0x7ffd, false), true).unwrap();
+        // A bound peer sending a forged one and a stranger's (key 5).
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7fff, true), true).unwrap();
+        sender.test_raw(&control, newer_record(5, Scope::Control, 0x7fff, false), true).unwrap();
+        tokio::time::sleep(ANTI_ENTROPY * 2 + Duration::from_secs(2)).await;
+        assert_eq!(seen.lock().unwrap().len(), 0, "a forged, stranger's or unbound record was reported");
+
+        // A member's, by push (then again on every pull answer): once.
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7fff, false), true).unwrap();
+        // Another kind, by pull only.
+        sender.test_raw(&control, newer_record(1, Scope::Control, 0x7ffe, false), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while seen.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "reported: {:?}", seen.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(ANTI_ENTROPY * 2).await;
+        let mut got: Vec<(ServerId, PublicKey, u16)> =
+            seen.lock().unwrap().iter().map(|u| (u.server, u.author, u.code)).collect();
+        got.sort_by_key(|g| g.2);
+        let member = test_key(1).identity();
+        assert_eq!(got, [(server(), member, 0x7ffe), (server(), member, 0x7fff)], "once per kind");
+        // Never stored.
+        assert_eq!(receiver.state(&control).await.unwrap().count, 1);
+        for node in [receiver, sender, unbound] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// T17 (SL S3/S4/S5). A member that moves to the new secret keeps
+    /// syncing (S5: the logs move, peers bind again). A peer still on the old
+    /// secret (an offline member, or the kicked one) gets exactly the
+    /// rotation record's causal past plus the record from the old handle:
+    /// control log only, nothing concurrent, nothing later, by pull or push
+    /// (S3, S4). Once the old secret's keep is over, its handle names nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotated_secret_serves_only_its_frozen_prefix() {
+        use crate::testutil::{genesis, message, post, test_key};
+        let old = ServerSecret::from_bytes([30; 32]);
+        let new = ServerSecret::from_bytes([31; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let owner = test_node("t17-owner", None, None, access(0)).await;
+        let port = port_of(&owner).await;
+        owner.open_server(server(), old.clone()).unwrap();
+        owner.open_channel(server(), channel()).await.unwrap();
+        let g = genesis();
+        let p1 = post(1, &[g.id()]);
+        for record in [g.clone(), p1.clone(), message(0, &[], 0)] {
+            owner.append(record).await.unwrap();
+        }
+        let peer = |name: &'static str, n: u8, secret: ServerSecret| async move {
+            let node = test_node(name, None, Some(port), access(n)).await;
+            node.open_server(server(), secret).unwrap();
+            node.open_channel(server(), channel()).await.unwrap();
+            node
+        };
+        let member = peer("t17-member", 1, old.clone()).await;
+        eventually(&member, (2, 1), 30).await;
+
+        // The rotation's last record R, and a record concurrent with it.
+        let rotation = post(2, &[p1.id()]);
+        let concurrent = post(3, &[p1.id()]);
+        owner.append(rotation.clone()).await.unwrap();
+        owner.append(concurrent.clone()).await.unwrap();
+        eventually(&member, (4, 1), 30).await;
+
+        // Both move; the owner keeps the old secret's frozen prefix.
+        owner.open_server(server(), new.clone()).unwrap();
+        member.open_server(server(), new.clone()).unwrap();
+        owner.set_previous_secrets(server(), vec![(old.clone(), rotation.id())]).unwrap();
+        let after = post(4, &[rotation.id(), concurrent.id()]);
+        owner.append(after.clone()).await.unwrap();
+        owner.append(message(1, &[], 0)).await.unwrap();
+        eventually(&member, (5, 2), 30).await;
+
+        // A peer still on the old secret: R's causal past plus R, nothing else.
+        let straggler = peer("t17-straggler", 2, old.clone()).await;
+        eventually(&straggler, (3, 0), 30).await;
+        let control = log_name(server(), Scope::Control);
+        assert_eq!(straggler.heads(&control).await.unwrap(), [rotation.id()]);
+        // S4: nothing new reaches it under the old secret.
+        owner.append(post(5, &[after.id()])).await.unwrap();
+        tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
+        assert_eq!(counts(&straggler).await, (3, 0));
+        eventually(&member, (6, 2), 30).await;
+
+        // The keep is over: the old handle names nothing any more.
+        owner.set_previous_secrets(server(), Vec::new()).unwrap();
+        let late = peer("t17-late", 3, old.clone()).await;
+        tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
+        assert_eq!(counts(&late).await, (0, 0));
+        for node in [owner, member, straggler, late] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// GAP-27: a closed server is neither stored nor served. Its records,
+    /// heads and text leave store.db and store.db-wal; a peer that asks
+    /// afterwards gets nothing; a record pushed or pulled later isn't
+    /// stored again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_server_is_neither_stored_nor_served() {
+        use crate::testutil::{genesis, message, post, post_saying, test_key};
+        let secret = ServerSecret::from_bytes([40; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let dir = std::env::temp_dir().join(format!("sync-gap27-{}-closer", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (closer, _events) = test_node_at(dir.clone(), None, None, access(0)).await;
+        let port = port_of(&closer).await;
+        closer.open_server(server(), secret.clone()).unwrap();
+        closer.open_channel(server(), channel()).await.unwrap();
+        let marker = b"GAP27-MARKER-a-closed-servers-text";
+        let g = genesis();
+        let said = post_saying(1, &[g.id()], marker);
+        for record in [g.clone(), said.clone(), message(0, &[], 0)] {
+            closer.append(record).await.unwrap();
+        }
+        let peer = |name: &'static str, n: u8| {
+            let secret = secret.clone();
+            async move {
+                let node = test_node(name, None, Some(port), access(n)).await;
+                node.open_server(server(), secret).unwrap();
+                node.open_channel(server(), channel()).await.unwrap();
+                node
+            }
+        };
+        // A member takes everything (so nothing of ours is unsent), then goes.
+        let member = peer("gap27-member", 1).await;
+        eventually(&member, (2, 1), 30).await;
+        member.shutdown().await.unwrap();
+
+        let on_disk = |file: &str| {
+            let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
+            bytes.windows(marker.len()).any(|w| w == marker)
+        };
+        assert!(on_disk("store.db") || on_disk("store.db-wal"), "the marker was written");
+
+        closer.close_server(server()).unwrap();
+        eventually(&closer, (0, 0), 10).await;
+        let control = log_name(server(), Scope::Control);
+        assert!(closer.heads(&control).await.unwrap().is_empty());
+        // The text is gone from the db and the WAL (no reader holds it here;
+        // a busy wipe is retried every round: the store's own test).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while on_disk("store.db") || on_disk("store.db-wal") {
+            assert!(Instant::now() < deadline, "the marker is still in store.db or its WAL");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // Nobody gets it from us now, and a record of it isn't kept again.
+        let late = peer("gap27-late", 2).await;
+        assert!(closer.append(post(2, &[said.id()])).await.is_err(), "the log isn't open");
+        tokio::time::sleep(ANTI_ENTROPY + Duration::from_secs(2)).await;
+        assert_eq!(counts(&late).await, (0, 0), "a closed server is not served");
+        assert_eq!(counts(&closer).await, (0, 0));
+        for node in [closer, late] {
+            node.shutdown().await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GAP-27 (TL #261): a close waits for our own records of the server
+    /// that haven't left yet (a close published with no peer around); once
+    /// a peer took them, the server is purged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_waits_for_our_unsent_records_to_leave() {
+        use crate::testutil::{genesis, test_key};
+        let secret = ServerSecret::from_bytes([41; 32]);
+        let key = |n: u8| -> Option<Arc<dyn Binder>> { Some(Arc::new(test_key(n))) };
+        let access = |n: u8| Access { binder: key(n), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let closer = test_node("gap27-alone", None, None, access(0)).await;
+        let port = port_of(&closer).await;
+        closer.open_server(server(), secret.clone()).unwrap();
+        // Nobody is around: the genesis is published to no one.
+        closer.append(genesis()).await.unwrap();
+        closer.close_server(server()).unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(counts(&closer).await, (1, 0), "held while it hasn't left");
+
+        let member = test_node("gap27-taker", None, Some(port), access(1)).await;
+        member.open_server(server(), secret.clone()).unwrap();
+        eventually(&member, (1, 0), 30).await;
+        eventually(&closer, (0, 0), 10).await;
+        for node in [closer, member] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    /// GAP-27 part 2 (TL guard rails, SL 6/7, TL on #719): the startup
+    /// reconcile. A close that died inside its flush window (the app quit)
+    /// is purged at the next start. A keep set from another identity purges
+    /// nothing. A server the core keeps stays, and so does one open here
+    /// that the keep set misses (a join in progress), on the first
+    /// reconcile (which tags store.db) as on any later one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_startup_reconcile_purges_only_what_the_core_no_longer_keeps() {
+        use crate::testutil::{genesis, genesis_of, test_key};
+        let (mine, theirs) = ([1u8; 32], [2u8; 32]);
+        let access = || Access { binder: Some(Arc::new(test_key(0))), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let dir = std::env::temp_dir().join(format!("sync-gap27-{}-reconcile", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = genesis_of(5, b"kept");
+        let other_control = log_name(other.server(), Scope::Control);
+        let other_secret = ServerSecret::from_bytes([43; 32]);
+
+        // First start: the reconcile tags store.db; both servers are open.
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.open_server(server(), ServerSecret::from_bytes([42; 32])).unwrap();
+        node.append(genesis()).await.unwrap();
+        node.open_server(other.server(), other_secret.clone()).unwrap();
+        node.append(other.clone()).await.unwrap();
+        node.retain_servers(mine, BTreeSet::new()).unwrap();
+        // Nobody took the genesis: the close waits, and the app quits.
+        node.close_server(server()).unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(counts(&node).await, (1, 0), "open, and still in the flush window");
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1);
+        node.shutdown().await.unwrap();
+
+        // Next start. Another identity's keep set: nothing goes.
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.retain_servers(theirs, BTreeSet::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(counts(&node).await, (1, 0), "another identity's reconcile purged");
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1);
+        // Mine, keeping the other server: the half-closed one goes.
+        node.retain_servers(mine, BTreeSet::from([other.server()])).unwrap();
+        eventually(&node, (0, 0), 10).await;
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1, "a kept server stays");
+        // Open here though the keep set misses it (a join in progress): stays.
+        node.open_server(other.server(), other_secret).unwrap();
+        node.retain_servers(mine, BTreeSet::new()).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(node.state(&other_control).await.unwrap().count, 1, "an open server was purged");
+        node.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SL on #720: an untagged store.db (a first start with this version)
+    /// is tagged and reconciled in the same step: a server half-closed
+    /// before the upgrade goes on the very first reconcile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untagged_store_purges_a_half_closed_server_on_the_first_reconcile() {
+        use crate::testutil::{genesis, test_key};
+        let access = || Access { binder: Some(Arc::new(test_key(0))), read_gate: Some(Arc::new(AcceptAll)), stub_gate: None };
+        let dir = std::env::temp_dir().join(format!("sync-gap27-{}-untagged", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // No reconcile ever ran: the close dies in its flush window.
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.open_server(server(), ServerSecret::from_bytes([44; 32])).unwrap();
+        node.append(genesis()).await.unwrap();
+        node.close_server(server()).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(counts(&node).await, (1, 0));
+        node.shutdown().await.unwrap();
+
+        let (node, _events) = test_node_at(dir.clone(), None, None, access()).await;
+        node.retain_servers([1; 32], BTreeSet::new()).unwrap();
+        eventually(&node, (0, 0), 10).await;
+        node.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

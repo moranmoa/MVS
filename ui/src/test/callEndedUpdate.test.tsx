@@ -120,6 +120,7 @@ describe('the call-ended toast (#622)', () => {
       endedCall: 'true',
       extra: '<b>x</b>',
     });
-    expect(seen).toEqual([{ required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null }]);
+    // 0.7.0 (#707): plus the launch gate's reason (none from an older main is 'required') and lastVerifiedAt.
+    expect(seen).toEqual([{ required: false, version: null, active: false, phase: 'none', endedCall: false, downloadPercent: null, reason: 'required', lastVerifiedAt: null }]);
   });
 });

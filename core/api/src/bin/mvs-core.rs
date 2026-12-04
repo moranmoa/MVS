@@ -24,6 +24,7 @@ use std::sync::Arc;
 use api::sidecar::{self, Lines};
 use api::syncnet::SyncNetwork;
 use api::update::{UpdateSetup, Updates};
+use api::heldnet::HeldNetwork;
 use api::{Config, Core, LoopbackNetwork, MemberGate, Network, Ports, SystemClock};
 use identity::OsKeychain;
 use updater::source::{HttpsSource, UpdateSource};
@@ -53,6 +54,30 @@ fn updates(root: PathBuf, data_dir: PathBuf) -> Result<Updates, &'static str> {
             HttpsSource::release(channel).map(|s| Box::new(s) as Box<dyn UpdateSource>)
         }),
     }))
+}
+
+/// Once the node runs: voice (piece A) over sync's member-only signalling,
+/// typing (G-29) and report boxes (G-48) over their own protocols, each with
+/// its delivery thread (they end with the node), and the report outbox.
+fn start_net_threads(core: &'static Core, net: &Arc<SyncNetwork>, voice_p2p: bool) {
+    core.set_voice(net.clone());
+    core.set_voice_p2p(voice_p2p);
+    if let Some(media) = net.take_media() {
+        std::thread::spawn(move || api::syncnet::deliver_media(media, core));
+    }
+    if let Some(signals) = net.take_voice() {
+        std::thread::spawn(move || api::syncnet::deliver_voice(signals, core));
+    }
+    core.set_typing_net(net.clone());
+    if let Some(signals) = net.take_typing() {
+        std::thread::spawn(move || api::syncnet::deliver_typing(signals, core));
+    }
+    core.set_report_net(net.clone());
+    if let Some(boxes) = net.take_reports() {
+        std::thread::spawn(move || api::syncnet::deliver_reports(boxes, core));
+    }
+    // Delivery waits for acks: never on the thread that receives.
+    std::thread::spawn(move || api::syncnet::run_report_outbox(core));
 }
 
 /// `--bootstrap` addresses accepted.
@@ -163,48 +188,35 @@ fn main() -> ExitCode {
     } else {
         args.relays
     };
-    let sync: Option<Arc<SyncNetwork>> = if relays.is_empty() {
+    // The addresses are checked now (a bad one is a usage error), but the
+    // node starts only once the launch gate releases it (see below).
+    let sync_args = if relays.is_empty() {
         None
     } else {
-        {
-            let relays = match api::syncnet::relay_addrs(&relays) {
-                Ok(relays) => relays,
-                Err(why) => {
-                    eprintln!("mvs-core: --relay {why}");
-                    return ExitCode::from(2);
-                }
-            };
-            let mut bootstrap = Vec::new();
-            for text in &args.bootstrap {
-                match api::syncnet::relay_addr(text) {
-                    Ok(addr) => bootstrap.push(addr),
-                    Err(why) => {
-                        eprintln!("mvs-core: --bootstrap {why}");
-                        return ExitCode::from(2);
-                    }
-                }
+        let relays = match api::syncnet::relay_addrs(&relays) {
+            Ok(relays) => relays,
+            Err(why) => {
+                eprintln!("mvs-core: --relay {why}");
+                return ExitCode::from(2);
             }
-            // TODO(#64): a start failure (the node.key ACL) as a notice
-            // the UI shows, not only this log line and an exit.
-            // GAP-6r: the node starts with the stored relay-only setting.
-            let relay_only = api::stored_relay_only(&dir.join("core.db"));
-            match SyncNetwork::start_with_bootstrap(
-                relays,
-                bootstrap,
-                relay_only,
-                &dir.join("sync"),
-                Arc::new(MemberGate::new()),
-            ) {
-                Ok(net) => Some(Arc::new(net)),
-                Err(e) => {
-                    eprintln!("mvs-core: sync didn't start: {e}");
-                    return ExitCode::FAILURE;
+        };
+        let mut bootstrap = Vec::new();
+        for text in &args.bootstrap {
+            match api::syncnet::relay_addr(text) {
+                Ok(addr) => bootstrap.push(addr),
+                Err(why) => {
+                    eprintln!("mvs-core: --bootstrap {why}");
+                    return ExitCode::from(2);
                 }
             }
         }
+        Some((relays, bootstrap))
     };
-    let network: Arc<dyn Network> = match &sync {
-        Some(net) => net.clone(),
+    // Until the node starts, the core talks to a held port: nothing leaves
+    // this process (always-required-update.md §2.1).
+    let held = Arc::new(HeldNetwork::new());
+    let network: Arc<dyn Network> = match &sync_args {
+        Some(_) => held.clone(),
         None => Arc::new(LoopbackNetwork::new()),
     };
     let out = Lines::new(io::stdout());
@@ -227,51 +239,68 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Some(root) = args.update_root {
-        match updates(root, dir.clone()) {
-            Ok(updates) => core = core.with_updates(updates),
-            Err(why) => eprintln!("mvs-core: updates off: {why}"),
+    match args.update_root.map(|root| updates(root, dir.clone())) {
+        Some(Ok(updates)) => {
+            core = core.with_updates(updates);
+            // The launch gate (always-required-update.md §2.1): check first.
+            core.hold_for_launch_check();
         }
+        Some(Err(why)) => eprintln!("mvs-core: updates off: {why}"),
+        None => {}
+    }
+    // A packaged build decides at build time that it checks (SL on #700):
+    // one that can't (no or a bad `--update-root`) never syncs.
+    if APP_VERSION.is_some() && !core.updates_on() {
+        eprintln!("mvs-core: a packaged build can't check for updates; sync stays off");
+        core.hold_unverified();
     }
     // Lives until the process ends: the update thread below is never
     // joined, so a download in progress can't hold up the exit.
     let core: &'static Core = Box::leak(Box::new(core));
     std::thread::spawn(|| core.run_update_loop());
-    // Voice (piece A): calls go over sync's member-only signalling. The
-    // delivery thread ends with the node.
-    if let Some(net) = &sync {
-        core.set_voice(net.clone());
-        core.set_voice_p2p(args.voice_p2p);
-        if let Some(media) = net.take_media() {
-            std::thread::spawn(move || api::syncnet::deliver_media(media, core));
-        }
-        if let Some(signals) = net.take_voice() {
-            std::thread::spawn(move || api::syncnet::deliver_voice(signals, core));
-        }
-        // G-29: typing over its own member-only protocol, with its timers.
-        core.set_typing_net(net.clone());
-        if let Some(signals) = net.take_typing() {
-            std::thread::spawn(move || api::syncnet::deliver_typing(signals, core));
-        }
-        // G-48: report boxes over their own member-only protocol, and the
-        // outbox.
-        core.set_report_net(net.clone());
-        if let Some(boxes) = net.take_reports() {
-            std::thread::spawn(move || api::syncnet::deliver_reports(boxes, core));
-        }
-        // Delivery waits for acks: never on the thread that receives.
-        std::thread::spawn(move || api::syncnet::run_report_outbox(core));
-    }
     eprintln!("mvs-core: ready");
-    // With a network, a background sync beside the request loop; it stops
-    // and is joined when stdin closes.
+    // The node, once released, and a background sync beside the request
+    // loop; it stops and is joined when stdin closes.
     let stop = AtomicBool::new(false);
+    let started: std::sync::OnceLock<Arc<SyncNetwork>> = std::sync::OnceLock::new();
     let served = std::thread::scope(|scope| {
-        if let Some(hints) = sync.as_ref().and_then(|net| net.take_hints()) {
-            let stop = &stop;
-            scope.spawn(move || core.run_sync_loop(&hints, stop));
+        if let Some((relays, bootstrap)) = sync_args {
+            let (stop, started, held) = (&stop, &started, held.clone());
+            let (sync_dir, db) = (dir.join("sync"), dir.join("core.db"));
+            let voice_p2p = args.voice_p2p;
+            scope.spawn(move || {
+                if !core.wait_network_release() {
+                    return;
+                }
+                // TODO(#64): a start failure (the node.key ACL) as a notice
+                // the UI shows, not only this log line and an exit.
+                // GAP-6r: the node starts with the stored relay-only setting.
+                let net = match SyncNetwork::start_with_bootstrap(
+                    relays,
+                    bootstrap,
+                    api::stored_relay_only(&db),
+                    &sync_dir,
+                    Arc::new(MemberGate::new()),
+                ) {
+                    Ok(net) => Arc::new(net),
+                    Err(e) => {
+                        eprintln!("mvs-core: sync didn't start: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let _ = started.set(net.clone());
+                // B6-p: prunes past the held cap are re-done from the stubs.
+                if held.attach(net.clone()) {
+                    core.reprune_stubs();
+                }
+                start_net_threads(core, &net, voice_p2p);
+                if let Some(hints) = net.take_hints() {
+                    core.run_sync_loop(&hints, stop);
+                }
+            });
         }
         let served = sidecar::serve(core, io::BufReader::new(io::stdin()), &out);
+        // Also lets a node still waiting for release give up.
         core.stop_updates();
         // Quitting (or a sign-out, which ends serving) removes the router
         // port mapping first, waited for (R1b, PM4; SL on #647).
@@ -279,7 +308,7 @@ fn main() -> ExitCode {
         // Quitting leaves any call (its bye goes out).
         let _ = core.leave_call();
         stop.store(true, Ordering::SeqCst);
-        if let Some(net) = &sync {
+        if let Some(net) = started.get() {
             net.wake();
         }
         served

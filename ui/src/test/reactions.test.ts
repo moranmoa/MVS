@@ -66,6 +66,14 @@ describe('G-26 in the mock and the sanitizer', () => {
     await expect(core.getUpdateNeeded('nope', 'reactions-v1')).rejects.toMatchObject({ code: 'not-found' });
   });
 
+  it('0.7.0 (#706): members on an older version do not stop a reaction; rename still waits for them', async () => {
+    const core = new MockCore({ demo: true, speed: 0, outdatedMembers: true });
+    const [m] = (await core.getMessages('c-general', 0, 1)).messages;
+    await core.react(m.id, '👍', true);
+    const [server] = await core.listServers();
+    await expect(core.renameServer(server.id, 'New name')).rejects.toMatchObject({ code: 'update-needed' });
+  });
+
   it('cleans reactions from the core', () => {
     const base: Message = { id: 'a'.repeat(64), channelId: 'c', index: 0, authorId: 'b'.repeat(64), body: 'x', createdAt: 1 };
     const raw = [

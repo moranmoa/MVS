@@ -73,6 +73,10 @@ try {
   // no data dir in some unit tests
 }
 
+// The launch gate's fake hold (fake-hold.json): cleared once, after clearAfterMs.
+let holdCleared = false;
+let holdTimer = null;
+
 process.stdin.on('data', (chunk) => {
   buf += chunk;
   let nl;
@@ -96,7 +100,23 @@ process.stdin.on('data', (chunk) => {
         } catch {
           // not required
         }
-        out({ type: 'response', id: m.id, ok: { argv: process.argv.slice(2), env: Object.keys(process.env).sort(), args: m.args, updateRequired } });
+        // 0.7.0 launch gate (#712, #714): <data-dir>/fake-hold.json holds
+        // { updateHold, updateLastVerifiedAt, clearAfterMs }; update.hold
+        // { reason: null } follows clearAfterMs after the first getAppInfo.
+        let fakeHold = null;
+        try {
+          fakeHold = JSON.parse(fs.readFileSync(path.join(dataDir, 'fake-hold.json'), 'utf8'));
+        } catch {
+          // no hold
+        }
+        const hold = fakeHold && !holdCleared ? { updateHold: fakeHold.updateHold, updateLastVerifiedAt: fakeHold.updateLastVerifiedAt ?? null } : { updateHold: null, updateLastVerifiedAt: null };
+        if (fakeHold && fakeHold.clearAfterMs && !holdTimer) {
+          holdTimer = setTimeout(() => {
+            holdCleared = true;
+            out({ type: 'event', event: 'update.hold', payload: { reason: null, lastVerifiedAt: null } });
+          }, fakeHold.clearAfterMs);
+        }
+        out({ type: 'response', id: m.id, ok: { argv: process.argv.slice(2), env: Object.keys(process.env).sort(), args: m.args, updateRequired, ...hold } });
         break;
       }
       case 'joinServer':

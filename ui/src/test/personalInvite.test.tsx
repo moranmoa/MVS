@@ -49,7 +49,7 @@ const para = (panel: HTMLElement, text: string) =>
       if (!p) throw new Error(`no paragraph: ${text}`);
       return p;
     },
-    { timeout: 2000 },
+    { timeout: 5000 },
   );
 
 /** A name as the catalogs isolate it (FSI … PDI). */
@@ -131,7 +131,8 @@ describe('GAP-29: a personal invite after an undo', () => {
   it('RA-11: the link never reaches the console, a toast or a live region', async () => {
     const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((k) => vi.spyOn(console, k));
     let spy!: { mock: { results: { value: Promise<{ link: string }> }[] } } & ((...a: unknown[]) => unknown);
-    const { panel, name } = await setup({ personalInviteUseMs: 30 }, (c) => {
+    // Used 1.5 s after it is made: long enough to see the link first on a slow CI runner (30 ms raced on #758).
+    const { panel, name } = await setup({ personalInviteUseMs: 1500 }, (c) => {
       spy = vi.spyOn(c, 'createPersonalInvite') as never;
     });
     await act(async () => {
@@ -143,7 +144,7 @@ describe('GAP-29: a personal invite after an undo', () => {
     for (const t of document.querySelectorAll('.toast')) expect(t.textContent).not.toContain(link);
     await para(panel, `${iso(name)} used the link.`);
     for (const l of logs) for (const call of l.mock.calls) expect(JSON.stringify(call)).not.toContain(link);
-  });
+  }, 20_000);
 });
 
 describe('GAP-29: the contract (mock and sanitizer)', () => {

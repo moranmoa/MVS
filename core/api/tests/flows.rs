@@ -4127,12 +4127,10 @@ fn servers_are_renamed_left_and_deleted_behind_the_rollout_gate() {
     .unwrap();
     world.network.publish(&join);
     owner.core.sync_now().unwrap();
+    // #700 §3.2, SL C1: from 0.7.0 the gate no longer blocks
+    // (`LIFECYCLE_GATE` off); `getUpdateNeeded` still names who's behind.
     let signed = world.network.fetch(server_key).len();
-    assert_eq!(
-        owner.core.rename_server(&server.id, "Blocked").unwrap_err().code,
-        ErrorCode::UpdateNeeded,
-        "a member with no profile post"
-    );
+    assert_eq!(owner.core.rename_server(&server.id, "Not blocked").unwrap().name, "Not blocked");
     let profile = |caps: &str, seq| {
         let text = format!(r#"{{"mvs":"mvs/profile/v1","displayName":"Old"{caps}}}"#);
         let heads = world.network.fetch(server_key).iter().map(|r| r.id()).collect();
@@ -4141,17 +4139,11 @@ fn servers_are_renamed_left_and_deleted_behind_the_rollout_gate() {
     };
     world.network.publish(&profile("", 2));
     owner.core.sync_now().unwrap();
-    for code in [
-        owner.core.rename_server(&server.id, "Blocked").unwrap_err().code,
-        owner.core.close_server(&server.id).unwrap_err().code,
-    ] {
-        assert_eq!(code, ErrorCode::UpdateNeeded, "an older member's profile");
-    }
-    // The UI can say who blocks it.
+    assert_eq!(owner.core.rename_server(&server.id, "Still not").unwrap().name, "Still not");
     let old_id = hex::encode(old.verifying_key().to_bytes());
     assert_eq!(owner.core.get_update_needed(&server.id, None).unwrap(), [old_id]);
-    assert_eq!(world.network.fetch(server_key).len(), signed + 1, "signed past the gate");
-    // It updates: the cap in its latest profile post opens the gate.
+    assert_eq!(world.network.fetch(server_key).len(), signed + 3, "two renames and the profile post");
+    // It updates: off the list.
     world.network.publish(&profile(r#","caps":["server-lifecycle-v1"]"#, 3));
     for peer in [&owner, &guest, &third] {
         peer.core.sync_now().unwrap();
@@ -4328,11 +4320,11 @@ fn a_leave_reaches_the_others_and_they_re_key() {
 }
 
 /// Both leads (#261): a leave is never blocked by the rollout gate. With
-/// an older member in, it's gone from the UI at once and its `Leave` waits
-/// in the outbox, across a restart, until the gate opens; a kick first
-/// drops it.
+/// an older member in, it's gone from the UI at once. From 0.7.0 (#700
+/// §3.2, `LIFECYCLE_GATE` off) its `Leave` goes out at once too; a kicked
+/// member's never does.
 #[test]
-fn a_leave_waits_in_the_outbox_until_the_gate_opens() {
+fn a_leave_goes_out_at_once_with_an_older_member_in() {
     let world = World::new();
     let owner = keyed_peer(&world, Arc::new(MemoryStore::new()), None);
     sign_up(&owner, "Owner");
@@ -4356,39 +4348,34 @@ fn a_leave_waits_in_the_outbox_until_the_gate_opens() {
         peer.core.sync_now().unwrap();
     }
 
-    // The gate is shut: both leave anyway, and the server is gone at once.
-    for (peer, id) in [(&guest, &guest_id), (&kicked, &kicked_id)] {
-        peer.events.take();
-        peer.core.leave_server(&server.id).unwrap();
-        assert!(peer.events.take().contains(&Event::ServerRemoved {
-            server_id: server.id.clone(),
-            reason: Some(RemovedReason::Left),
-            required: None,
-        }));
-        assert!(peer.core.list_servers().unwrap().is_empty());
-        assert_eq!(leaves_by(&world, server_key, id), 0, "a Leave went out past the gate");
-    }
+    // An older member is in: the guest leaves, and the server is gone at
+    // once and its Leave goes out at once.
+    owner.core.sync_now().unwrap();
+    let before = key_rotations(&world, server_key);
+    guest.events.take();
+    guest.core.leave_server(&server.id).unwrap();
+    assert!(guest.events.take().contains(&Event::ServerRemoved {
+        server_id: server.id.clone(),
+        reason: Some(RemovedReason::Left),
+        required: None,
+    }));
+    assert!(guest.core.list_servers().unwrap().is_empty());
+    assert_eq!(leaves_by(&world, server_key, &guest_id), 1, "the Leave waited for the older member");
 
-    // A kick while the Leave waits: it's dropped, never sent.
+    // A kicked member's Leave never goes out.
     owner.core.kick_member(&server.id, &kicked_id).unwrap();
     kicked.core.sync_now().unwrap();
+    // The kick already removed the server here: a leave has nothing to send.
+    let _ = kicked.core.leave_server(&server.id);
+    kicked.core.sync_now().unwrap();
+    assert_eq!(leaves_by(&world, server_key, &kicked_id), 0, "a kicked member's Leave went out");
 
-    // The guest restarts with the Leave still waiting.
+    // Across a restart, the guest's Leave isn't sent twice; the owner sees
+    // it and re-keys.
     drop(guest);
     let guest = keyed_peer(&world, secrets, Some(dir.join("core.db")));
     guest.core.sync_now().unwrap();
-    assert_eq!(leaves_by(&world, server_key, &guest_id), 0);
     assert!(guest.core.list_servers().unwrap().is_empty());
-
-    // The older member updates: the gate opens, the waiting Leave goes out
-    // once, and the owner sees it and re-keys. The kicked one's never does.
-    owner.core.sync_now().unwrap();
-    let before = key_rotations(&world, server_key);
-    older_profile(&world, &server, &old, 3, true);
-    guest.core.sync_now().unwrap();
-    kicked.core.sync_now().unwrap();
-    assert_eq!(leaves_by(&world, server_key, &guest_id), 1);
-    assert_eq!(leaves_by(&world, server_key, &kicked_id), 0, "a kicked member's Leave went out");
     owner.core.sync_now().unwrap();
     assert!(!owner.core.list_members(&server.id).unwrap().iter().any(|m| m.id == guest_id));
     assert!(key_rotations(&world, server_key) > before, "nobody re-keyed after the leave");

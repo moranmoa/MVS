@@ -586,7 +586,7 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
   - `renameServer(serverId, name)` returns the updated `ServerSummary` and fires `server.updated` (here, and for every member when they read it). The name is trimmed, then must pass the strict server-name rule (1–100 code points, no bidi, control or zero-width characters). The owner or an admin only.
   - `leaveServer(serverId)` returns `null`. Any member but the owner (who deletes instead). **It never answers `update-needed`.** The server leaves this device at once and `server.removed { serverId, reason: 'left' }` fires.
     - The signed `Leave` waits in a durable outbox, which survives restarts. Only the server's sync secret and its control subscription stay.
-    - Each sync round it goes out once the rollout gate is open, and is retried until a member has it (B6 `sent`). Then the secret and subscription go too, and the others re-key.
+    - It goes out at once (from 0.7.0 the lifecycle gate is off, #700 §3.2), and each sync round it is retried until a member has it (B6 `sent`). Then the secret and subscription go too, and the others re-key.
     - If I'm kicked first, the `Leave` is dropped.
     - The leaver isn't banned, and comes back through a new invite as a plain member.
   - `getUpdateNeeded(serverId, cap?)` returns the user IDs of members whose latest profile post lacks the cap, or who have none. With no cap it's `server-lifecycle-v1`: who blocks a rename or a delete. With `"reactions-v1"`: who blocks reactions (G-26). With `"channel-topic-v1"`: who blocks topics (G-14). Any other cap name is `bad-request`. An empty list means the gate is open.
@@ -600,7 +600,7 @@ Each difference keeps a scenario Rust-only. Fix the mock, then add `"mock"`.
     - `not-found`: a server I'm not in.
     - `not-allowed`: not permitted (role), or the owner leaving.
     - `bad-request`: a name that fails the rule.
-    - `update-needed` (rename and close only): a current member's latest profile post doesn't carry `caps: ['server-lifecycle-v1']`, or they have no profile post. Nothing was signed. An older member would refuse the record and stall on every control record after it.
+    - Never `update-needed` from 0.7.0 (#700 §3.2, SL C1; `LIFECYCLE_GATE` off). Until then: a current member's latest profile post doesn't carry `caps: ['server-lifecycle-v1']`, or they have no profile post. A pre-0.3.0 core skips lifecycle records (affecting only itself: current cores never apply a departed admin's actions); `getUpdateNeeded` still names such members, for information.
   - Profile posts now carry `caps: ['server-lifecycle-v1', 'reactions-v1', 'channel-topic-v1', 'adult-keys-v1', 'server-meta-v1']`, and older versions ignore the field. A core re-posts its profile once where its latest post lacks one of them.
   - **Caps are frozen after `server-meta-v1`** (Tech Lead on #555): released cores gate on these exact names, so they are posted for good. The next gated feature adds one cap of the form `"lv:N"`, a single level that implies every feature up to N; a gate checks `lv >= k`, older cores ignore it, and the profile post stops growing with each release.
     - `lv:N` is per release, not per feature (Tech Lead on #590). It means "this core decodes every kind introduced up to level N".

@@ -816,6 +816,9 @@ fn parse_server(id: &str) -> CoreResult<ServerId> {
 /// has `cap` in their latest profile post (none counts as needing an
 /// update).
 fn gate_open(view: &ServerView, me: PublicKey, cap: &str) -> bool {
+    if cap == model::SERVER_LIFECYCLE_CAP && !model::LIFECYCLE_GATE {
+        return true;
+    }
     view.lacking(cap, me).is_empty()
 }
 

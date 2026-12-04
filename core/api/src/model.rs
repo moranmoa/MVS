@@ -181,6 +181,14 @@ pub(crate) const FIRST_INVITE: Action = Action::Invite { expires_ms: 0, max_uses
 /// Server lifecycle (#229): what a profile post says this version can read.
 /// Old versions ignore the field (`ProfileBody` takes unknown fields).
 pub(crate) const SERVER_LIFECYCLE_CAP: &str = "server-lifecycle-v1";
+/// #700 §3.2 and SL C1: whether [`SERVER_LIFECYCLE_CAP`] still blocks a
+/// rename, a close and sending a leave. Off from 0.7.0: cores from 0.3.0 on
+/// read lifecycle records, and a pre-0.3.0 core that skips one affects only
+/// itself, since current cores never apply a departed admin's actions.
+/// Held on QA's ALPHA-VER-01 (no pre-0.3.0 core in any alpha server): if
+/// that fails, this goes back to `true` until 0.7.1. `getUpdateNeeded`
+/// keeps the cap for owners' information either way.
+pub(crate) const LIFECYCLE_GATE: bool = false;
 /// G-26: this version reads `Reaction` records (kind 21). Older cores
 /// refuse an unknown kind and stall the channel behind it, so nobody
 /// reacts until every member posts this.

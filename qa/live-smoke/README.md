@@ -40,6 +40,63 @@ To put side B on another machine and network (for example a second relay), run o
 - Each receiver watches its core for the message from the moment it could be sent and stamps the arrival on its own clock, so the folder sync isn't timed. B→A and A→B still compare two machines' clocks: sync both first. Join and key-wait times are measured on B alone.
 - `live.mjs` speaks the core's stdin/stdout line protocol and drops the core's stderr.
 
+## Pasted invite (two machines, no shared folder)
+
+`INVITE_MODE=paste` runs one side per machine with no synced folder. You copy one invite link from side A's terminal to side B; everything else goes through MVS itself.
+
+- **Side A** creates the round-1 server and shows its invite link on its terminal, between `===` lines. The link is never written to a log. A then waits up to `JOIN_WAIT_S` (default 1800 s) for B's first message.
+- **Side B** takes the link as `MVS_INVITE='<link>'`. In a terminal that can prompt, it asks for the link instead. B joins, and the rounds run:
+  - A posts each next round's invite, its own turnaround, and finally `end` in the round-1 server's channel.
+  - B answers `done`, so A stays up until B has the last reply.
+- **The number of rounds is A's `ROUNDS`.** B follows A.
+- **Each side prints its own `summary a:` / `summary b:` line** (JSON) and saves `rows-<side>.json` in its own `.build/` run folder. No file goes between the machines.
+- **Every time uses one clock**, so the machines' clocks don't need to match:
+  - B: join time, key wait, and the round trip (hello really sent → A's reply listed);
+  - A: its turnaround (hello listed → reply sent).
+  - B's "each way" is (round trip − A's turnaround) / 2.
+- **`RUN_ID`** is optional. Side A makes a short one and names its servers `live smoke <RUN_ID> <round>`, so B's log shows that it joined this run.
+- **Treat the invite link as private.** It lets anyone join that run's test server, and it can carry relay hints. Send it to the other machine through a private channel, and don't paste it into an issue or a note. The test identities and servers live in temp folders inside the containers and go away with them.
+- **The relay addresses come from `CFG_A` / `CFG_B`**, files you keep outside git (see "Two machines"). They are not in this repo.
+
+### Laptop steps (side B), pasted-invite mode
+
+The machine needs Docker Desktop (WSL2) and Git for Windows; use Git Bash. Before the slot:
+
+1. Check Docker: `docker run --rm hello-world`.
+2. Get the repo and build the small image:
+   ```bash
+   git clone https://github.com/moranmoa/MVS.git ~/MVS && cd ~/MVS && docker build -t mvs-live-smoke qa/live-smoke
+   ```
+3. Put three files from the person running side A in a private folder, for example `~/mvs-live`:
+   - `cfg-a.json` and `cfg-b.json` (the relay configs);
+   - the core tarball;
+   - its sha256.
+
+At the slot:
+
+4. Side A starts first and shows the invite link.
+5. Run side B, with the link in single quotes:
+   ```bash
+   cd ~/MVS && MVS_LIVE_SMOKE_OK="<the manager's OK for this run>" INVITE_MODE=paste SIDES=b IMAGE=mvs-live-smoke JOIN_LOG=1 \
+     CORE_TGZ=~/mvs-live/<core>.tar.gz CORE_SHA256=<sha256> \
+     CFG_A=~/mvs-live/cfg-a.json CFG_B=~/mvs-live/cfg-b.json \
+     MVS_INVITE='<the link from side A>' bash qa/live-smoke/run.sh
+   ```
+6. Wait for the result. A run of 10 rounds takes about a minute after the join. Send back the lines from `b: core` to `summary b:`. They are masked: no IPs, peer IDs or links.
+
+Afterwards, delete `~/mvs-live`, and clear the link from the shell history (`history -c`).
+
+## Update checks (`--update-root`)
+
+`live.mjs` passes `--update-root <new temp folder>`, as the packaged app does. On a core from 0.7.0 on, the core then runs its launch check against the public update manifest:
+- `live.mjs` waits for the launch check to settle, up to 30 s;
+- it stops with a clear error if the core is still held;
+- it also stops if the manifest revokes this version (`update required: …`). Without this, the first `createServer` would fail with `update-required`.
+
+The temp folder is new for every run: no update is ever downloaded into it or installed.
+
+Cores from tags before 0.7.0 have no launch check. They print no "launch check settled" line, and there is nothing to wait for. With `--update-root` they still run their background update check. So once a later release revokes such a version (every release is required), the core can turn read-only during the run, and the round fails with `update-required`. For a baseline run of an old tag, expect that, or use the newest release.
+
 ## The first send after a join (#285)
 
 Up to v0.3.0, the joiner's first `sendMessage` right after a join got `not-allowed` once, and worked about 0.5 s later. #285 fixed this in v0.3.1. `live.mjs` now reports each round's first send as `OK`, or as `FAIL` with the number of refusals. It still retries for up to 60 s, so the remaining rounds can run.

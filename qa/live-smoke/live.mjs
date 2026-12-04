@@ -147,27 +147,82 @@ const bodies = async (channelId) => {
  * the folder sync, not delivery. `.done` resolves { at, body }, or null on
  * timeout or stop().
  */
-function watch(channelId, prefix, timeout) {
+function watch(channelId, match, timeout) {
+  const test = typeof match === 'function' ? match : (b) => b.startsWith(match);
   let stopped = false;
   const done = until(async () => {
     if (stopped) return { at: null, body: null };
-    const body = (await bodies(channelId)).find((b) => b.startsWith(prefix));
+    const body = (await bodies(channelId)).find(test);
     return body ? { at: Date.now(), body } : null;
   }, timeout).then((v) => (v?.at == null ? null : v));
   return { done, stop: () => (stopped = true) };
 }
+/**
+ * B's first send in a round: the joiner may be refused (not-allowed) until
+ * its join is accepted, so it retries for up to 60 s and says how long.
+ */
+async function firstSend(chan, text, r) {
+  const t1 = Date.now();
+  let refusals = 0;
+  let sent;
+  for (;;) {
+    try {
+      sent = await sendTimed(chan, text);
+      break;
+    } catch (e) {
+      if (!/not-allowed/.test(e.message) || Date.now() - t1 > 60_000) throw e;
+      refusals++;
+      await sleep(500);
+    }
+  }
+  // #285: the first send right after the join must succeed (no not-allowed).
+  console.log(
+    refusals
+      ? `round ${r}: FAIL first send refused ${refusals}x (not-allowed); it worked ${((Date.now() - t1) / 1000).toFixed(1)} s after joining`
+      : `round ${r}: first send OK (${Date.now() - t1} ms${sent.keyWait == null ? ', not held' : `, of which ${sent.keyWait} ms held for the channel key`})`,
+  );
+  return sent;
+}
+/** joinServer, then the time until the new server is listed (null: not in 120 s). */
+async function joinTimed(link, match) {
+  const t0 = Date.now();
+  const st = await call('joinServer', { link });
+  if (st?.phase === 'invalid') throw new Error('joinServer: the invite link is invalid (copy the whole link)');
+  const s = await until(async () => (await call('listServers')).find(match), 120_000);
+  return { s, join: s ? Date.now() - t0 : null };
+}
+
+// INVITE_MODE=paste: no shared folder (README "Pasted invite"). A writes the
+// first invite to /rendezvous/invite.txt, which run.sh shows on A's terminal
+// only; B gets it as MVS_INVITE. Everything after that goes through the
+// round-1 server's channel (the control channel): A posts each next round's
+// invite there, each round's turnaround ("turn"), then "end"; B answers "done". Times use one clock each:
+// B's round trip (hello really sent → reply listed) and A's turnaround
+// (hello listed → reply sent), so no clock sync is needed.
+const PASTE = process.env.INVITE_MODE === 'paste';
+const RUN = process.env.RUN_ID || 'run';
+const JOIN_WAIT = Number(process.env.JOIN_WAIT_S ?? 1800) * 1000;
 
 const rows = [];
 try {
   let info = await call('getAppInfo');
   console.log(`${ROLE}: core ${info.version}`);
-  // The launch check (0.7.0+, LAUNCH_CHECK_TIMEOUT 15 s): wait for it to settle.
+  // The launch check (0.7.0+, LAUNCH_CHECK_TIMEOUT 15 s): wait for it to
+  // settle. A core before 0.7.0 has no launch check (no updateHold): nothing
+  // to wait for, and no "settled" line.
   const t = Date.now();
-  while (info.updateHold === 'checking' && Date.now() - t < 30_000) {
+  while (info.updateHold === 'checking' && !info.updateRequired && Date.now() - t < 30_000) {
     await sleep(250);
     info = await call('getAppInfo');
   }
   if (info.updateHold !== undefined) console.log(`${ROLE}: launch check settled to ${info.updateHold ?? 'no hold'} after ${Date.now() - t} ms`);
+  // A signed manifest revoked this version: every write would fail with
+  // update-required. Say so now instead of failing the first createServer.
+  if (info.updateRequired) {
+    throw new Error(
+      `update required: the update manifest revokes core ${info.version} (newer: ${info.updateRequired.version ?? 'none yet'}); run a newer core (TAG or CORE_TGZ)`,
+    );
+  }
   if (info.updateHold) throw new Error(`held as ${info.updateHold}: writes would be refused`);
   await call('createIdentity', { input: { locale: 'en', country: 'IL', birthDate: '1990-01-01' } });
   const words = await call('getRecoveryWords');
@@ -176,7 +231,66 @@ try {
   await call('checkRecoveryWords', { answers: Object.fromEntries(pos.map((p) => [p, words[p - 1]])) });
   await call('updateProfile', { input: { displayName: `live-${ROLE}` } });
 
-  for (let r = 1; r <= ROUNDS; r++) {
+  if (PASTE && ROLE === 'a') {
+    const name = (r) => `live smoke ${RUN} ${r}`;
+    const s1 = await call('createServer', { input: { name: name(1), ageRestriction: 'none' } });
+    const ctl = await general(s1.id);
+    // Never on stdout: the link goes to A's terminal through run.sh only.
+    writeFileSync(join(RV, 'invite.txt.tmp'), `${s1.inviteLink}\n`);
+    renameSync(join(RV, 'invite.txt.tmp'), join(RV, 'invite.txt'));
+    console.log(`a: run ${RUN}: round 1 invite ready; waiting up to ${JOIN_WAIT / 1000} s for side B`);
+    for (let r = 1; r <= ROUNDS; r++) {
+      let chan = ctl;
+      if (r > 1) {
+        const s = await call('createServer', { input: { name: name(r), ageRestriction: 'none' } });
+        chan = await general(s.id);
+        await sendTimed(ctl, `invite ${r} ${s.inviteLink}`);
+      }
+      const got = await watch(chan, `hello ${r} `, r === 1 ? JOIN_WAIT : 400_000).done;
+      if (!got) throw new Error(r === 1 ? `side B sent nothing in ${JOIN_WAIT / 1000} s (did it join?)` : `no hello ${r} from B in 400 s`);
+      const sent = await sendTimed(chan, `reply ${r} ${Date.now()}`);
+      // Known only once the send is out: B reads it from the control channel.
+      await sendTimed(ctl, `turn ${r} ${sent.at - got.at}`);
+      rows.push({ round: r, aTurnaround: sent.at - got.at });
+      console.log(`round ${r}: B's hello listed, reply sent ${sent.at - got.at} ms later`);
+    }
+    await sendTimed(ctl, 'end');
+    // Stay up until B has the last reply (it answers "done").
+    const fin = await watch(ctl, (b) => b === 'done', 300_000).done;
+    console.log(fin ? 'a: B is done' : 'a: FAIL no "done" from B in 300 s');
+  } else if (PASTE) {
+    const link = (process.env.MVS_INVITE ?? '').trim();
+    if (!link) throw new Error('MVS_INVITE is empty: paste side A\'s invite link');
+    let ctl = null;
+    for (let r = 1; r <= 100; r++) {
+      let l = link;
+      if (r > 1) {
+        const m = await watch(ctl, (b) => b === 'end' || b.startsWith(`invite ${r} `), 400_000).done;
+        if (!m) throw new Error(`no invite ${r} (or end) from A in 400 s`);
+        if (m.body === 'end') break;
+        l = m.body.slice(`invite ${r} `.length);
+      }
+      const known = new Set((await call('listServers')).map((x) => x.id));
+      console.log(`round ${r}: join start ${new Date().toISOString()}`);
+      const { s, join } = await joinTimed(l, (x) => !known.has(x.id));
+      console.log(`round ${r}: join ${join === null ? 'FAILED (120 s)' : `${(join / 1000).toFixed(1)} s`}${s ? ` (${s.name})` : ''}`);
+      if (!s) throw new Error(`round ${r}: join failed`);
+      const chan = await general(s.id);
+      if (r === 1) ctl = chan;
+      const sent = await firstSend(chan, `hello ${r} ${Date.now()}`, r);
+      const got = await watch(chan, `reply ${r} `, 300_000).done;
+      if (!got) throw new Error(`round ${r}: no reply from A in 300 s`);
+      const rtt = got.at - sent.at;
+      const tm = await watch(ctl, `turn ${r} `, 30_000).done;
+      const turn = tm ? Number(tm.body.split(' ')[2]) : NaN;
+      // Each way, roughly: half of the round trip without A's turnaround.
+      const oneWay = Number.isFinite(turn) ? Math.round((rtt - turn) / 2) : null;
+      rows.push({ round: r, join, keyWait: sent.keyWait, roundTrip: rtt, aTurnaround: Number.isFinite(turn) ? turn : null, oneWayEst: oneWay });
+      console.log(`round ${r}: round trip ${rtt} ms (A's turnaround ${turn} ms, each way ~${oneWay} ms)`);
+    }
+    await sendTimed(ctl, 'done');
+    await sleep(5000); // let "done" reach A before this core stops
+  } else for (let r = 1; r <= ROUNDS; r++) {
     if (ROLE === 'a') {
       const s = await call('createServer', { input: { name: `live smoke ${r}`, ageRestriction: 'none' } });
       const chan = await general(s.id);
@@ -202,10 +316,7 @@ try {
     } else {
       const { link } = await take(`invite-${r}`);
       console.log(`round ${r}: join start ${new Date().toISOString()}`);
-      const t0 = Date.now();
-      await call('joinServer', { link });
-      const s = await until(async () => (await call('listServers')).find((x) => x.name === `live smoke ${r}`), 120_000);
-      const join = s ? Date.now() - t0 : null;
+      const { s, join } = await joinTimed(link, (x) => x.name === `live smoke ${r}`);
       console.log(`round ${r}: join ${join === null ? 'FAILED (120 s)' : `${(join / 1000).toFixed(1)} s`}`);
       if (!s) {
         put(`sent-${r}`, { at: Date.now(), text: '(no join)' });
@@ -215,26 +326,7 @@ try {
       }
       const chan = await general(s.id);
       const text = `hello ${r} ${Date.now()}`;
-      // The joiner may be refused (not-allowed) until its join is accepted: wait, and say how long.
-      const t1 = Date.now();
-      let refusals = 0;
-      let sent;
-      for (;;) {
-        try {
-          sent = await sendTimed(chan, text);
-          break;
-        } catch (e) {
-          if (!/not-allowed/.test(e.message) || Date.now() - t1 > 60_000) throw e;
-          refusals++;
-          await sleep(500);
-        }
-      }
-      // #285: the first send right after the join must succeed (no not-allowed).
-      console.log(
-        refusals
-          ? `round ${r}: FAIL first send refused ${refusals}x (not-allowed); it worked ${((Date.now() - t1) / 1000).toFixed(1)} s after joining`
-          : `round ${r}: first send OK (${Date.now() - t1} ms${sent.keyWait == null ? ', not held' : `, of which ${sent.keyWait} ms held for the channel key`})`,
-      );
+      const sent = await firstSend(chan, text, r);
       const arrival = watch(chan, `reply ${r} `, 300_000);
       put(`sent-${r}`, { at: sent.at, text });
       const reply = await take(`reply-${r}`).catch((e) => {
@@ -248,8 +340,10 @@ try {
   }
 } catch (e) {
   console.log(`${ROLE}: FAIL ${e.message}`);
-  put('abort');
+  if (!PASTE) put('abort');
 }
 writeFileSync(join(RV, `rows-${ROLE}.json`), JSON.stringify(rows));
+// This side's own results, so a run needs no file from the other machine.
+console.log(`summary ${ROLE}: ${JSON.stringify(rows)}`);
 child.stdin.end();
 process.exit(0);

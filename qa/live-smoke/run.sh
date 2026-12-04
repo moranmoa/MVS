@@ -22,6 +22,14 @@
 # - Cross-machine B->A / A->B times compare two clocks: sync both first.
 #   Join and key-wait times are measured on B alone.
 #
+# Two machines with no shared folder (INVITE_MODE=paste, README "Pasted
+# invite"): side A shows the first invite link on its terminal; paste it on
+# side B, which takes it as MVS_INVITE (or asks for it). The other rounds'
+# invites go through the round-1 server's channel. Each side prints its own
+# summary; times use one clock each, so no clock sync.
+#   machine 1: INVITE_MODE=paste SIDES=a CFG_A=... CFG_B=... ... run.sh
+#   machine 2: INVITE_MODE=paste SIDES=b MVS_INVITE='<link>' CFG_A=... CFG_B=... ... run.sh
+#
 # Tech lead's conditions (#281):
 #   - QA runs it, after a release, with the manager's OK for each run
 #     (MVS_LIVE_SMOKE_OK). It never runs in CI: it refuses when CI is set.
@@ -67,6 +75,29 @@ rv="$work/$P"
 SIDES=${SIDES:-a b}
 case "$SIDES" in "a b"|a|b) ;; *) echo "live smoke: SIDES must be \"a b\", a or b" >&2; exit 2;; esac
 IMAGE=${IMAGE:-mvs-voice-e2e-app}
+INVITE_MODE=${INVITE_MODE:-files}
+case "$INVITE_MODE" in
+  files) ;;
+  paste)
+    case "$SIDES" in a|b) ;; *) echo "live smoke: INVITE_MODE=paste runs one side per machine: SIDES=a or SIDES=b" >&2; exit 2;; esac
+    [ -z "${RV_DIR:-}" ] || { echo "live smoke: INVITE_MODE=paste needs no RV_DIR" >&2; exit 2; }
+    # A names its servers "live smoke <RUN_ID> <round>", so B's log shows it joined this run.
+    RUN_ID=${RUN_ID:-$(printf '%04x%04x' $RANDOM $RANDOM)}
+    [[ "$RUN_ID" =~ ^[A-Za-z0-9_-]{4,64}$ ]] || { echo "live smoke: RUN_ID must be 4-64 of A-Z a-z 0-9 _ -" >&2; exit 2; }
+    if [ "$SIDES" = b ] && [ -z "${MVS_INVITE:-}" ]; then
+      [ -t 0 ] || { echo "live smoke: side B needs MVS_INVITE='<side A's invite link>'" >&2; exit 2; }
+      read -r -p "Paste side A's invite link: " MVS_INVITE
+    fi
+    if [ "$SIDES" = b ]; then
+      MVS_INVITE=$(printf '%s' "$MVS_INVITE" | tr -d '[:space:]')
+      [[ "$MVS_INVITE" =~ ^mv[sp]://join/ ]] || { echo "live smoke: MVS_INVITE is not an invite link (mvs://join/...)" >&2; exit 2; }
+      export MVS_INVITE
+    fi
+    export RUN_ID
+    ;;
+  *) echo "live smoke: INVITE_MODE must be files or paste" >&2; exit 2;;
+esac
+export INVITE_MODE
 # The rendezvous files (invites, timings): this run's folder, or, across two
 # machines, RV_DIR/RUN_ID in a folder both sync.
 if [ -n "${RV_DIR:-}" ]; then
@@ -124,18 +155,36 @@ cleanup() {
   for s in $SIDES; do
     rm -f "$rdv/$s".invite-*.json "$rdv/$s".sent-*.json "$rdv/$s".reply-*.json "$rdv/$s".got-*.json
   done
+  rm -f "$rdv/invite.txt" "$rdv/invite.txt.tmp"
 }
 trap cleanup EXIT INT TERM
 for s in $SIDES; do docker network create "$P-$s" >/dev/null; done
 side() { # role
-  docker run -d --name "$P-$1" --network "$P-$1" -e ROLE="$1" -e ROUNDS="${ROUNDS:-10}" -e JOIN_LOG="${JOIN_LOG:-}" \
+  docker run -d --name "$P-$1" --network "$P-$1" -e ROLE="$1" -e ROUNDS="${ROUNDS:-10}" -e JOIN_LOG="${JOIN_LOG:-}"     -e INVITE_MODE -e RUN_ID -e MVS_INVITE -e JOIN_WAIT_S \
     -v "$(mount "$rv/core"):/core:ro" -v "$(mount "$rv/cfg-$1"):/cfg:ro" -v "$(mount "$here"):/qa:ro" -v "$(mount "$rdv"):/rendezvous" \
     "$IMAGE" sh -c "chmod 777 /rendezvous 2>/dev/null; runuser -u pwuser -- dbus-run-session -- sh -c 'eval \"\$(gnome-keyring-daemon --start --components=secrets)\"; export GNOME_KEYRING_CONTROL; printf test | gnome-keyring-daemon --replace --unlock --components=secrets >/dev/null && w=0 && until { dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets | grep -q \"boolean true\" && dbus-send --session --print-reply --dest=org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service.ReadAlias string:default | grep -q collection/login; } || [ \$w -ge 150 ]; do w=\$((w+1)); sleep 0.2; done && echo keyring-wait=\$w >&2 && node /qa/live.mjs'" >/dev/null
 }
 for s in $SIDES; do side "$s"; done
+# INVITE_MODE=paste, side A: show the round-1 invite here only, never in a
+# log. It lets anyone join this run's test server and can carry relay
+# hints: pass it to side B privately.
+if [ "$INVITE_MODE" = paste ] && [ "$SIDES" = a ]; then
+  echo "live smoke: run $RUN_ID, side A starting (launch check, identity, server)..."
+  while [ ! -s "$rdv/invite.txt" ] && [ "$(docker inspect -f '{{.State.Running}}' "$P-a" 2>/dev/null)" = true ]; do sleep 1; done
+  if [ -s "$rdv/invite.txt" ]; then
+    printf '
+=== Paste this invite on side B (MVS_INVITE), privately; it is not saved ===
+%s
+===
+
+' "$(cat "$rdv/invite.txt")"
+    rm -f "$rdv/invite.txt"
+    echo "live smoke: waiting for side B (up to ${JOIN_WAIT_S:-1800} s for its first message)..."
+  fi
+fi
 for s in $SIDES; do docker wait "$P-$s" >/dev/null; done
 for s in $SIDES; do docker logs "$P-$s" 2>&1 | mask > "$rv/$s.log"; done
-for s in b a; do if [ -f "$rv/$s.log" ]; then cat "$rv/$s.log"; fi; done | grep -E "core |round |FAIL"
+for s in b a; do if [ -f "$rv/$s.log" ]; then cat "$rv/$s.log"; fi; done | grep -E "core |launch check|round |FAIL|run .*invite ready|B is done|summary "
 # Across two machines: both sides' timings here, and this side's masked log
 # in the shared folder.
 if [ "$rdv" != "$rv" ]; then

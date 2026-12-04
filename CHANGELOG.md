@@ -14,9 +14,9 @@ Never put the relay domain or any IP address here.
 
 ### New
 - **Every release is required:** from now on, every new version of MVS is a required update. On launch, MVS checks for an update before it connects, and a short "Checking for updates…" bar shows while it does. If an update is waiting, the required-update banner appears as in 0.6.0.
-- **"Can't check for updates":** if MVS hasn't been able to check for a new version for over a week, it switches to read-only and tells you why. You can still read everything on your computer, and Try again shows when the last check worked. It clears as soon as a check succeeds.
+- **"Can't check for updates":** if MVS hasn't been able to check for a new version for over a week, it switches to read-only and tells you why. You can still read everything on your computer. Try again checks again, and Details shows when the last check succeeded. It clears as soon as a check succeeds.
 - **A clearer update banner:** the required-update banner shows the download's progress and a "What's new" link, and offers "Download manually" if the automatic download fails.
-- **Removed members lose access:** when an owner or admin removes someone, the server moves to a new secret, so the removed person can no longer read new messages.
+- **Removed members lose access:** when an owner or admin removes someone, or a member leaves, the server moves to a new secret, so that person can no longer read new messages. Every invite link from before that stops working for everyone, so share the server's current invite link.
 - **Rejoining after an undone removal:** if an owner undoes a removal, the person can join again with a current invite link. The owner is told to send one ("Removal undone. To bring them back, send them a current invite link."). An invite link from before the removal no longer works and says the link isn't valid.
 - **Relay health for owners and admins:** a small chip in the chat header shows how many members can relay right now and whether the server works well without the MVS relay (Steady, Partial, Weak or Checking…). Uptime only counts the time this computer was running and connected. Other members see nothing.
 - **Port mapping in Diagnostics:** Settings → Diagnostics shows a "Port mapping" row with its current state.

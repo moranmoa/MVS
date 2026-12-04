@@ -40,7 +40,16 @@ async function take(name, timeout = 300_000) {
   throw new Error(`timed out waiting for ${OTHER}'s ${name}`);
 }
 
-const args = ['--data-dir', mkdtempSync(join(tmpdir(), `mvs-live-${ROLE}-`)), '--relay', cfg.relay];
+// --update-root, as the packaged shell passes it: a release core from 0.7.0
+// on (built with MVS_APP_VERSION) never syncs without it and refuses writes
+// with update-required. With it, the launch check runs against the public
+// update manifest first (always-required-update.md §2). A core without
+// MVS_APP_VERSION ignores it (in-app update stays off).
+const args = [
+  '--data-dir', mkdtempSync(join(tmpdir(), `mvs-live-${ROLE}-`)),
+  '--update-root', mkdtempSync(join(tmpdir(), `mvs-root-${ROLE}-`)),
+  '--relay', cfg.relay,
+];
 for (const b of (cfg.bootstrap ?? []).slice(0, 4)) args.push('--bootstrap', b);
 // JOIN_LOG=1: the core's join steps and sync's debug lines (the desktop's
 // MVS_DEBUG_LOG filter) go to stdout as "core: ...", and run.sh masks them.
@@ -150,7 +159,16 @@ function watch(channelId, prefix, timeout) {
 
 const rows = [];
 try {
-  console.log(`${ROLE}: core ${(await call('getAppInfo')).version}`);
+  let info = await call('getAppInfo');
+  console.log(`${ROLE}: core ${info.version}`);
+  // The launch check (0.7.0+, LAUNCH_CHECK_TIMEOUT 15 s): wait for it to settle.
+  const t = Date.now();
+  while (info.updateHold === 'checking' && Date.now() - t < 30_000) {
+    await sleep(250);
+    info = await call('getAppInfo');
+  }
+  if (info.updateHold !== undefined) console.log(`${ROLE}: launch check settled to ${info.updateHold ?? 'no hold'} after ${Date.now() - t} ms`);
+  if (info.updateHold) throw new Error(`held as ${info.updateHold}: writes would be refused`);
   await call('createIdentity', { input: { locale: 'en', country: 'IL', birthDate: '1990-01-01' } });
   const words = await call('getRecoveryWords');
   const ch = await call('getRecoveryChallenge').catch(() => null);

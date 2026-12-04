@@ -40,7 +40,7 @@ pub fn rec_ts(author: u8, seq: u64, deps: Vec<RecordId>, ts: u64, action: Action
 /// each of `joiners`. Returns the records and the heads to build on.
 pub fn founded(joiners: &[u8]) -> (Vec<Record>, Vec<RecordId>) {
     let g = genesis();
-    let invite = rec(0, 1, vec![g.id()], Action::Invite { expires_ms: 0, max_uses: 0 });
+    let invite = rec(0, 1, vec![g.id()], Action::Invite { expires_ms: 0, max_uses: 0, for_key: None });
     let joins: Vec<Record> = joiners
         .iter()
         .map(|&n| rec(n, 0, vec![invite.id()], Action::Join { invite: invite.id() }))

@@ -223,7 +223,7 @@ mod tests {
             1,
             vec![genesis.id()],
             1,
-            &Action::Invite { expires_ms: 0, max_uses: 0 },
+            &Action::Invite { expires_ms: 0, max_uses: 0, for_key: None },
         )
         .unwrap();
         let join = authority::sign_control(

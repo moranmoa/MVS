@@ -62,7 +62,7 @@ fn raw(author: u8, seq: u64, deps: Vec<RecordId>, kind: Kind, body: Vec<u8>) -> 
 }
 
 fn invite_and_join(owner_seq: u64, deps: Vec<RecordId>, joiner: u8, seq: u64) -> [Record; 2] {
-    let link = rec(0, owner_seq, deps, Action::Invite { expires_ms: 0, max_uses: 0 });
+    let link = rec(0, owner_seq, deps, Action::Invite { expires_ms: 0, max_uses: 0, for_key: None });
     let join = rec(joiner, seq, vec![link.id()], Action::Join { invite: link.id() });
     [link, join]
 }

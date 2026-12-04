@@ -58,6 +58,9 @@ fn random_action(rng: &mut StdRng, author: u8, invites: &[RecordId], rich: bool)
         5 => Action::Invite {
             expires_ms: *[0, 30, 60].choose(rng).unwrap(),
             max_uses: rng.gen_range(0..3),
+            // GAP-29: sometimes personal, for a random key (accepted only
+            // when single-use and not yet expired at its ts).
+            for_key: rng.gen_bool(0.3).then(|| actor(rng.gen_range(0..ACTORS))),
         },
         6 | 7 if !invites.is_empty() => {
             let invite = *invites.choose(rng).unwrap();
@@ -153,6 +156,7 @@ fn all_delivery_orders_converge() {
     let mut accepted_removals = 0usize;
     let mut joined_members = 0usize;
     let mut used_up_or_revoked = 0usize;
+    let mut accepted_unbans = 0usize;
     let mut totals = Stats::default();
     for seed in 0..SCENARIOS {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -161,6 +165,11 @@ fn all_delivery_orders_converge() {
         let expected = resolve(server(), &records);
         accepted_removals += expected.kicked.len();
         joined_members += expected.members.len().saturating_sub(1);
+        // GAP-29 RA-3: unbans that lifted a kick they saw.
+        accepted_unbans += records
+            .iter()
+            .filter(|r| r.kind() == Kind::Unban && expected.accepted.contains(&r.id()))
+            .count();
         used_up_or_revoked += expected
             .invites
             .values()
@@ -178,12 +187,13 @@ fn all_delivery_orders_converge() {
     }
     // Guard against a generator that never exercises the hard cases.
     assert!(accepted_removals > 0, "no scenario accepted a kick");
+    assert!(accepted_unbans > 0, "no scenario accepted an unban");
     assert!(joined_members > 0, "no scenario accepted a join");
     assert!(used_up_or_revoked > 0, "no invite was used up or revoked");
     println!(
         "{SCENARIOS} scenarios x {DELIVERIES_PER_SCENARIO} delivery orders converged, \
          incremental == resolve(held) after every arrival; {accepted_removals} kicks, \
-         {joined_members} members joined, {used_up_or_revoked} invites used up or revoked \
+         {accepted_unbans} unbans, {joined_members} members joined, {used_up_or_revoked} invites used up or revoked \
          overall; {} records joined the log, {} applied incrementally, {} full re-resolves ({} of them for voids)",
         totals.joined, totals.incremental, totals.rebuilds, totals.rebuilds_for_voids
     );

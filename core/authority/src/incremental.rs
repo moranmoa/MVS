@@ -39,8 +39,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use records::{ChannelId, Record, RecordId, Scope, ServerId};
 
 use crate::{
-    apply, full_run, permitted, Action, Actor, Channel, ChannelStatus, Invite, Role, State, View,
-    Write,
+    apply, full_run, permitted, Action, Actor, Causal, Channel, ChannelStatus, Invite, Role, State,
+    View, Write,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,6 +135,8 @@ pub struct Resolver {
     /// Kicks and revokes accepted in any pass, by target.
     kick_targets: HashMap<Actor, Vec<RecordId>>,
     revoke_targets: HashMap<Actor, Vec<RecordId>>,
+    /// Unbans accepted in any pass, by target (GAP-29 RA-3).
+    unban_targets: HashMap<Actor, Vec<RecordId>>,
     revoked_invites: HashSet<RecordId>,
     /// Invites whose revoke-invite may have been accepted in an earlier
     /// pass only; a join through one re-resolves. Resolver-only: a full
@@ -189,6 +191,7 @@ impl Resolver {
             excluded: HashSet::new(),
             kick_targets: HashMap::new(),
             revoke_targets: HashMap::new(),
+            unban_targets: HashMap::new(),
             revoked_invites: HashSet::new(),
             uncertain_invites: HashSet::new(),
             maybe_excluded: HashSet::new(),
@@ -392,17 +395,28 @@ impl Resolver {
         if self.is_valid_close(id) {
             return Err(Fallback::Other);
         }
+        // GAP-29 RA-3: another unban of a key already unbanned can change
+        // which of its records the accepted unbans spare: re-resolve.
+        if let Some(Some(Action::Unban { target })) = self.actions.get(&id) {
+            if self.unban_targets.get(target).is_some_and(|unbans| !unbans.is_empty()) {
+                return Err(Fallback::Voids);
+            }
+        }
         let Some(action) = self.actions[&id].clone() else {
             // Never accepted; it can still be voided like any record.
-            if self.removed_concurrently(&self.kick_targets, author, id) {
+            if self.removed_concurrently(&self.kick_targets, author, id)
+                || self.unbanned_concurrently(author, id)
+            {
                 self.excluded.insert(id);
             }
             return Ok(());
         };
-        // An accepted removal of the author that this record doesn't descend
-        // from, or a revoke of a join's invite, in any pass voids this record:
-        // it is new, so it can't be an ancestor of anything already here.
+        // An accepted removal or unban of the author that this record doesn't
+        // descend from, or a revoke of a join's invite, in any pass voids this
+        // record: it is new, so it can't be an ancestor of anything already
+        // here.
         let voided = self.removed_concurrently(&self.kick_targets, author, id)
+            || self.unbanned_concurrently(author, id)
             || (action.is_privileged()
                 && self.removed_concurrently(&self.revoke_targets, author, id))
             || matches!(&action, Action::Join { invite }
@@ -587,12 +601,20 @@ impl Resolver {
         }
         if removal {
             let kick = matches!(action, Action::Kick { .. });
-            let voids = self.concurrent_by(id, target, !kick);
+            let voids = self.concurrent_by(id, target, !kick, true);
             if voids.iter().any(|v| !self.excluded.contains(v)) {
                 return Err(Fallback::Voids);
             }
             let targets = if kick { &mut self.kick_targets } else { &mut self.revoke_targets };
             targets.entry(target).or_default().push(id);
+        }
+        // GAP-29 RA-3: an unban voids the key's records it hadn't seen.
+        if let Action::Unban { target } = action {
+            let voids = self.concurrent_by(id, target, false, false);
+            if voids.iter().any(|v| !self.excluded.contains(v)) {
+                return Err(Fallback::Voids);
+            }
+            self.unban_targets.entry(target).or_default().push(id);
         }
         self.accept_write(id, &action);
         if let Action::Join { invite } = action {
@@ -840,7 +862,7 @@ impl Resolver {
     /// Recomputes an invite's entry in the state from its accepted joins and
     /// revokes.
     fn refresh_invite(&mut self, invite: RecordId) {
-        let Some(Some(Action::Invite { expires_ms, max_uses })) = self.actions.get(&invite) else {
+        let Some(Some(Action::Invite { expires_ms, max_uses, for_key })) = self.actions.get(&invite) else {
             return;
         };
         if !self.state.accepted.contains(&invite) {
@@ -854,6 +876,7 @@ impl Resolver {
             author: self.known[&invite].author(),
             expires_ms: *expires_ms,
             max_uses: *max_uses,
+            for_key: *for_key,
             uses: u32::try_from(accepted(self.invite_joins.get(&invite))).unwrap_or(u32::MAX),
             revoked: accepted(self.invite_revokes.get(&invite)) > 0,
         };
@@ -905,7 +928,9 @@ impl Resolver {
                         self.state.accepted.remove(&id);
                     }
                 }
-                Action::Grant { target, .. } | Action::Unban { target } => {
+                // An unban accepted differently voids different records.
+                Action::Unban { .. } => return Err(Fallback::Voids),
+                Action::Grant { target, .. } => {
                     if now {
                         self.accept_write(id, &action);
                     } else {
@@ -1026,10 +1051,17 @@ impl Resolver {
         }
     }
 
-    /// What the removal `id` of `target` voids: the target's records it
-    /// hadn't seen (only privileged ones for a revoke), and the joins
-    /// through the target's invites it hadn't seen.
-    fn concurrent_by(&self, id: RecordId, target: Actor, privileged_only: bool) -> Vec<RecordId> {
+    /// What the removal or unban `id` of `target` voids: the target's records
+    /// it hadn't seen (only privileged ones for a revoke), and, if
+    /// `with_joins` (a removal), the joins through the target's invites it
+    /// hadn't seen.
+    fn concurrent_by(
+        &self,
+        id: RecordId,
+        target: Actor,
+        privileged_only: bool,
+        with_joins: bool,
+    ) -> Vec<RecordId> {
         let seen = self.ancestors(id);
         let mine = self.by_author.get(&target).into_iter().flatten();
         let own = mine.clone().copied().filter(|other| {
@@ -1037,9 +1069,17 @@ impl Resolver {
         });
         let invites =
             mine.filter(|other| matches!(self.actions[*other], Some(Action::Invite { .. })));
-        let joins = invites.filter_map(|invite| self.invite_joins.get(invite)).flatten().copied();
-        let mut voided: Vec<RecordId> =
-            own.chain(joins).filter(|other| *other != id && !seen.contains(other)).collect();
+        let joins = invites
+            .filter(|_| with_joins)
+            .filter_map(|invite| self.invite_joins.get(invite))
+            .flatten()
+            .copied();
+        let unban = matches!(self.actions.get(&id), Some(Some(Action::Unban { .. })));
+        let mut voided: Vec<RecordId> = own
+            .chain(joins)
+            .filter(|other| *other != id && !seen.contains(other))
+            .filter(|other| !unban || !self.spared_by_sibling(id, target, *other))
+            .collect();
         voided.sort_unstable();
         voided.dedup();
         voided
@@ -1060,6 +1100,32 @@ impl Resolver {
             targets.get(&author).is_some_and(|removals| {
                 removals.iter().any(|removal| !self.is_control_ancestor(*removal, &[invite]))
             })
+        })
+    }
+
+    /// GAP-29 RA-3: whether an accepted unban of `author` that the new
+    /// record `id` doesn't descend from voids it (it isn't spared).
+    fn unbanned_concurrently(&self, author: Actor, id: RecordId) -> bool {
+        let deps = self.known[&id].deps();
+        self.unban_targets.get(&author).is_some_and(|unbans| {
+            unbans.iter().any(|unban| {
+                !self.is_control_ancestor(*unban, deps) && !self.spared_by_sibling(*unban, author, id)
+            })
+        })
+    }
+
+    /// GAP-29 RA-3: whether `target`'s record `record` descends from a
+    /// sibling of the unban `unban`: another owner unban of `target` that
+    /// isn't one of its ancestors. The unban doesn't void it.
+    fn spared_by_sibling(&self, unban: RecordId, target: Actor, record: RecordId) -> bool {
+        let Some(owner) = self.state.owner else { return false };
+        let unban_deps = self.known[&unban].deps();
+        let record_deps = self.known[&record].deps();
+        self.by_author.get(&owner).into_iter().flatten().any(|other| {
+            *other != unban
+                && matches!(self.actions.get(other), Some(Some(Action::Unban { target: t })) if *t == target)
+                && !self.is_control_ancestor(*other, unban_deps)
+                && self.is_control_ancestor(*other, record_deps)
         })
     }
 
@@ -1201,6 +1267,7 @@ impl Resolver {
         self.excluded = run.excluded;
         self.kick_targets = run.kick_targets;
         self.revoke_targets = run.revoke_targets;
+        self.unban_targets = run.unban_targets;
         self.revoked_invites = run.revoked_invites;
         self.uncertain_invites.clear();
         self.maybe_excluded.clear();
@@ -1224,6 +1291,18 @@ impl AtPosition<'_> {
         let writes = self.resolver.writes.get(&actor)?;
         let before = writes.partition_point(|w| self.resolver.pos[&w.record] < self.at);
         before.checked_sub(1).map(|i| &writes[i])
+    }
+}
+
+impl Causal for AtPosition<'_> {
+    /// While kicked, the actor's last write is the kick: nothing else about
+    /// a kicked actor is accepted.
+    fn kick_of(&self, actor: Actor) -> Option<RecordId> {
+        self.last_write(actor).filter(|w| w.kicked).map(|w| w.record)
+    }
+
+    fn saw(&self, ancestor: RecordId, record: &Record) -> bool {
+        self.resolver.is_control_ancestor(ancestor, record.deps())
     }
 }
 
@@ -1282,7 +1361,7 @@ impl View for AtPosition<'_> {
         if !r.state.accepted.contains(&id) || r.pos.get(&id).is_none_or(|pos| *pos >= self.at) {
             return None;
         }
-        let Some(Some(Action::Invite { expires_ms, max_uses })) = r.actions.get(&id) else {
+        let Some(Some(Action::Invite { expires_ms, max_uses, for_key })) = r.actions.get(&id) else {
             return None;
         };
         let before = |list: Option<&'_ Vec<RecordId>>| {
@@ -1295,6 +1374,7 @@ impl View for AtPosition<'_> {
             author: r.known[&id].author(),
             expires_ms: *expires_ms,
             max_uses: *max_uses,
+            for_key: *for_key,
             uses: u32::try_from(before(r.invite_joins.get(&id))).unwrap_or(u32::MAX),
             revoked: before(r.invite_revokes.get(&id)) > 0,
         })

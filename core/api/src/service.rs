@@ -41,6 +41,9 @@ const SYNC_LOCK_SLOW_MS: u64 = 500;
 /// Latency: a step inside `run` (the member relay check) logged when it
 /// holds the lock longer than this.
 const SLOW_LOCK_STEP_MS: u64 = 250;
+/// GAP-29 RA-5: a personal invite's default lifetime (24 h); authority caps
+/// it at 72 h.
+const PERSONAL_INVITE_DEFAULT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Logs, on drop, a sync round phase that held the core lock for longer
 /// than [`SYNC_LOCK_SLOW_MS`]. Durations only.
@@ -2757,8 +2760,38 @@ impl Core {
         if expires_ms.is_some_and(|at| at <= self.ports.clock.now_ms()) {
             return Err(ErrorCode::BadRequest.into());
         }
-        let action =
-            Action::Invite { expires_ms: expires_ms.unwrap_or(0), max_uses: max_uses.unwrap_or(0) };
+        let action = Action::Invite {
+            expires_ms: expires_ms.unwrap_or(0),
+            max_uses: max_uses.unwrap_or(0),
+            for_key: None,
+        };
+        self.issue_invite(server_id, action)
+    }
+
+    /// GAP-29 RA-5 (re-admission, #748): a personal invite that only the
+    /// key `user_id` can join through, single-use. `expires_ms`: the last
+    /// time a join through it is accepted, in the future and at most 72 h
+    /// away; none for 24 h. Moderator and up, like any invite.
+    pub fn create_personal_invite(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        expires_ms: Option<u64>,
+    ) -> CoreResult<CreatedInvite> {
+        let for_key = parse_user(user_id)?;
+        let now = self.ports.clock.now_ms();
+        let expires_ms = expires_ms.unwrap_or(now.saturating_add(PERSONAL_INVITE_DEFAULT_MS));
+        if expires_ms <= now || expires_ms - now > authority::PERSONAL_INVITE_MAX_MS {
+            return Err(ErrorCode::BadRequest.into());
+        }
+        self.issue_invite(server_id, Action::Invite { expires_ms, max_uses: 1, for_key: Some(for_key) })
+    }
+
+    /// Signs and publishes an invite; its link carries the current secret.
+    fn issue_invite(&self, server_id: &str, action: Action) -> CoreResult<CreatedInvite> {
+        let Action::Invite { expires_ms, max_uses, .. } = action else {
+            return Err(ErrorCode::Internal.into());
+        };
         let invite = self.control_record(server_id, action)?;
         let server = parse_server(server_id)?;
         let mut inner = self.lock();
@@ -2768,8 +2801,8 @@ impl Core {
             id: model::hex_id(invite.as_bytes()),
             link: model::invite_link(server, invite, &secret),
             short_link: short_link.as_str().to_owned(),
-            expires_at: expires_ms,
-            max_uses: max_uses.filter(|n| *n > 0),
+            expires_at: (expires_ms > 0).then_some(expires_ms),
+            max_uses: (max_uses > 0).then_some(max_uses),
         })
     }
 

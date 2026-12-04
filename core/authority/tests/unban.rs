@@ -32,7 +32,7 @@ fn all_orders(records: &[Record]) -> State {
 }
 
 fn invite(author: u8, seq: u64, deps: Vec<RecordId>) -> Record {
-    rec(author, seq, deps, Action::Invite { expires_ms: 0, max_uses: 0 })
+    rec(author, seq, deps, Action::Invite { expires_ms: 0, max_uses: 0, for_key: None })
 }
 
 fn join(author: u8, seq: u64, deps: Vec<RecordId>, invite: &Record) -> Record {

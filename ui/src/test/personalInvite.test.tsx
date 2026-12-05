@@ -37,7 +37,7 @@ async function setup(options: MockOptions = {}, prepare?: (core: MockCore) => vo
   await act(async () => {
     fireEvent.click(await within(panel).findByRole('button', { name: /^Undo removal of / }));
   });
-  await within(panel).findByText(/^Removal undone\./);
+  await within(panel).findByText(/^Removal undone for /);
   const name = other.displayName || other.shortCode;
   /** Leave the page and open it again (the dialog stays open). */
   const revisit = async () => {
@@ -214,7 +214,7 @@ describe('GAP-29: the offer stays for this run (PO, #758 follow-up)', () => {
       fireEvent.click(within(again).getByRole('button', { name: `Dismiss the note about ${iso(name)}` }));
     });
     expect(within(again).queryByText(link)).toBeNull();
-    expect(within(again).queryByText(/^Removal undone\./)).toBeNull();
+    expect(within(again).queryByText(/^Removal undone for /)).toBeNull();
   });
 
   it('"used" shows once; the next visit drops the entry', async () => {
@@ -224,7 +224,7 @@ describe('GAP-29: the offer stays for this run (PO, #758 follow-up)', () => {
     });
     await para(panel, `${iso(name)} used the link.`);
     const again = await revisit();
-    expect(within(again).queryByText(/^Removal undone\./)).toBeNull();
+    expect(within(again).queryByText(/^Removal undone for /)).toBeNull();
     expect([...again.querySelectorAll('p')].some((p) => p.textContent?.includes('used the link'))).toBe(false);
   });
 
@@ -252,7 +252,7 @@ describe('GAP-29: the offer stays for this run (PO, #758 follow-up)', () => {
       (core as unknown as { emit: (e: string, p: unknown) => void }).emit('members.changed', { serverId: server.id, members: await core.listMembers(server.id) });
     });
     await waitFor(() => expect(within(panel).queryByText(link)).toBeNull());
-    expect(within(panel).queryByText(/^Removal undone\./)).toBeNull();
+    expect(within(panel).queryByText(/^Removal undone for /)).toBeNull();
   });
 });
 

@@ -119,7 +119,7 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
         <div key={`${e.userId}-${e.at}`} className="removed-readmit stack-tight">
           <p className="removed-reinvite small" role="status">
             <InfoIcon />
-            <FormattedMessage id="kick.undo.reinvite" />
+            <FormattedMessage id="kick.undo.reinvite" values={{ name: e.name }} />
           </p>
           {isOwner && <PersonalInvite serverId={server.id} entry={e} />}
           {isOwner && (

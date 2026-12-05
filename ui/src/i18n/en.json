@@ -295,7 +295,7 @@
   "server.removed.empty": "No removed accounts.",
   "server.removed.undo": "Undo removal",
   "server.removed.undoFor": "Undo removal of \u2068{name}\u2069",
-  "kick.undo.reinvite": "Removal undone. To bring them back, send them a current invite link.",
+  "kick.undo.reinvite": "Removal undone for \u2068{name}\u2069. To bring them back, send them a current invite link.",
   "readmit.create": "Create a single-use link for \u2068{name}\u2069",
   "readmit.createAgain": "Create a new link for \u2068{name}\u2069",
   "readmit.hint": "Only \u2068{name}\u2069 can join with this link, and only once. It works until \u2068{date}\u2069.",

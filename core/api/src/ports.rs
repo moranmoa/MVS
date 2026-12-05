@@ -436,14 +436,14 @@ type ServedInvite = ([u8; 32], ServerId, Vec<u8>);
 /// What one buddy holds: tag -> blob.
 type HeldBackups = HashMap<[u8; 32], Vec<u8>>;
 
-/// All cores sharing one instance see each other's records instantly, and
-/// every served invite publication (as if each core were a reachable peer).
 /// GAP-27: what store.db is tagged with for an identity (never the key
 /// itself), so sync's reconcile never runs across identities.
 pub fn store_identity_tag(identity: &PublicKey) -> [u8; 32] {
     blake3::derive_key("mvs/sync/store-identity/v1", identity.as_bytes())
 }
 
+/// All cores sharing one instance see each other's records instantly, and
+/// every served invite publication (as if each core were a reachable peer).
 #[derive(Default)]
 pub struct LoopbackNetwork {
     records: Mutex<HashMap<ServerId, Vec<Record>>>,

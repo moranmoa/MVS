@@ -128,6 +128,7 @@
   - כשהתוקף פג או שהלינק בוטל: `readmit.expired` / `readmit.revoked`, והלינק יורד, עם כפתור `readmit.createAgain`.
   - כשל: `invite.failed` (`role="alert"`), והכפתור נשאר.
   - הבלוק (השורה והלינק) מופרד מהשורות שמתחתיו בקו `--border`.
+  - **לכל ריצה (PO, #762):** בלוק אחד לכל חשבון שההרחקה שלו בוטלה, והשורה שלו כוללת את השם. הבלוקים נשמרים בזיכרון של הריצה הזו בלבד (לא בדיסק), וחוזרים כשנכנסים שוב לדף. בלוק יורד כשלוחצים סגירה (`readmit.dismiss`, עם `aria-label` `readmit.dismissFor`), בכניסה הבאה אחרי "נוצל", כשהחשבון מורחק שוב, ביציאה מהשרת, ביציאה מהחשבון או בהפעלה מחדש.
 - כשל: בתוך השורה `error.generic` עם "לנסות שוב".
 - יותר מ-20 הרחקות: 20 ראשונות, ו"הצגת כל ה-{count}" (`server.removed.showAll`).
 - טלפון: השורה נשברת לשתיים – שם וקוד למעלה, תאריך וכפתור (ברוחב מלא, 44px) למטה.
@@ -236,7 +237,7 @@
 | `server.removed.section` | `חשבונות שהורחקו` | `Removed accounts` |
 | `server.removed.undo` | `ביטול ההרחקה` | `Undo removal` |
 | `server.removed.undoFor` | `ביטול ההרחקה של ⁨{name}⁩` | `Undo removal of ⁨{name}⁩` |
-| `kick.undo.reinvite` | `ההרחקה בוטלה. כדי שיחזרו לשרת, צריך לשלוח להם לינק הזמנה עדכני.` | `Removal undone. To bring them back, send them a current invite link.` |
+| `kick.undo.reinvite` | `ההרחקה של ⁨{name}⁩ בוטלה. כדי להחזיר את החשבון לשרת, צריך לשלוח לינק הזמנה עדכני.` | `Removal undone for ⁨{name}⁩. To bring them back, send them a current invite link.` |
 | `readmit.create` | `יצירת לינק חד-פעמי בשביל ⁨{name}⁩` | `Create a single-use link for ⁨{name}⁩` |
 | `readmit.createAgain` | `יצירת לינק חדש בשביל ⁨{name}⁩` | `Create a new link for ⁨{name}⁩` |
 | `readmit.hint` | `הלינק הזה מיועד רק ל-⁨{name}⁩, ואפשר להצטרף איתו פעם אחת. הוא עובד עד ⁨{date}⁩.` | `Only ⁨{name}⁩ can join with this link, and only once. It works until ⁨{date}⁩.` |
@@ -244,6 +245,8 @@
 | `readmit.usedUp` | `הלינק של ⁨{name}⁩ נוצל.` | `⁨{name}⁩ used the link.` |
 | `readmit.expired` | `תוקף הלינק פג לפני שהשתמשו בו.` | `The link expired before it was used.` |
 | `readmit.revoked` | `הלינק בוטל.` | `The link was revoked.` |
+| `readmit.dismiss` | `סגירה` | `Dismiss` |
+| `readmit.dismissFor` | `סגירה של ההודעה על ⁨{name}⁩` | `Dismiss the note about ⁨{name}⁩` |
 | `server.removed.showAll` | `הצגת כל ה-{count}` | `Show all {count}` |
 | `join.removed` | `החשבון הזה הורחק מהשרת, ולכן אי אפשר להצטרף. אפשר לפנות לבעלים.` | `This account was removed from the server, so it can't join. You can contact the owner.` |
 | `join.closed` | `הבעלים סגרו את השרת הזה, ולכן אי אפשר להצטרף אליו.` | `The owner closed this server, so it can't be joined.` |

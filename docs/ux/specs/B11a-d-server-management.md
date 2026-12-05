@@ -122,6 +122,12 @@
 - רשימה, הכי חדשים למעלה. בכל שורה: אווטאר (32px), שם ב-`<bdi>` (שורה אחת עם `…`), קוד הזהות (`Code`), ותאריך ההרחקה (`Intl.DateTimeFormat`, `dateStyle: 'medium'`). בצד ה-end: כפתור משני "ביטול ההרחקה" (`server.removed.undo`).
 - לחיצה: בלי דיאלוג, כי הפעולה הפיכה (אפשר להרחיק שוב). השורה מקבלת spinner. אחרי ההצלחה היא יורדת מהרשימה. מי שבוטלה ההרחקה שלהם יכולים להצטרף שוב עם לינק הזמנה תקף. הם לא חוזרים אוטומטית.
 - **אחרי ביטול הרחקה (G-53r):** שורת `kick.undo.reinvite` בתוך הדף, מתחת לכותרת ומעל הרשימה (או מעל `server.removed.empty`), ולא toast, כי toast נשאר מתחת לדיאלוג ההגדרות. היא מסומנת `role="status"`, בצבע `--text-muted`, עם אייקון מידע (`aria-hidden`). היא נשארת עד שיוצאים מהדף. ביטול נוסף מכריז עליה שוב, וכשל לא משנה אותה. היא מקומית בלבד: לא רשומה, לא gossip ולא התראת מערכת. היא מחליפה את `server.removed.undone`, שהוסר, כי הוא רמז שהלינק הישן עדיין עובד.
+- **לינק אישי (GAP-29, #758, בעלים בלבד):** מתחת לשורה, כפתור משני `readmit.create`. הוא יוצר לינק חד-פעמי שרק החשבון הזה יכול להצטרף איתו, בתוקף ברירת המחדל של ה-core (24 שעות). אחרי היצירה:
+  - הלינק עם "העתקה" (InviteBox), ומתחתיו `readmit.hint` ושורה נפרדת `readmit.sendPrivately`. שתיהן `muted small`, בלי `role`. הלינק מוצג ומועתק בלבד: לא ב-toast, לא ב-status ולא בלוג (RA-11).
+  - כשמשתמשים בלינק: `readmit.usedUp`, והלינק יורד. לא מוצע שום דבר נוסף.
+  - כשהתוקף פג או שהלינק בוטל: `readmit.expired` / `readmit.revoked`, והלינק יורד, עם כפתור `readmit.createAgain`.
+  - כשל: `invite.failed` (`role="alert"`), והכפתור נשאר.
+  - הבלוק (השורה והלינק) מופרד מהשורות שמתחתיו בקו `--border`.
 - כשל: בתוך השורה `error.generic` עם "לנסות שוב".
 - יותר מ-20 הרחקות: 20 ראשונות, ו"הצגת כל ה-{count}" (`server.removed.showAll`).
 - טלפון: השורה נשברת לשתיים – שם וקוד למעלה, תאריך וכפתור (ברוחב מלא, 44px) למטה.
@@ -231,6 +237,13 @@
 | `server.removed.undo` | `ביטול ההרחקה` | `Undo removal` |
 | `server.removed.undoFor` | `ביטול ההרחקה של ⁨{name}⁩` | `Undo removal of ⁨{name}⁩` |
 | `kick.undo.reinvite` | `ההרחקה בוטלה. כדי שיחזרו לשרת, צריך לשלוח להם לינק הזמנה עדכני.` | `Removal undone. To bring them back, send them a current invite link.` |
+| `readmit.create` | `יצירת לינק חד-פעמי בשביל ⁨{name}⁩` | `Create a single-use link for ⁨{name}⁩` |
+| `readmit.createAgain` | `יצירת לינק חדש בשביל ⁨{name}⁩` | `Create a new link for ⁨{name}⁩` |
+| `readmit.hint` | `הלינק הזה מיועד רק ל-⁨{name}⁩, ואפשר להצטרף איתו פעם אחת. הוא עובד עד ⁨{date}⁩.` | `Only ⁨{name}⁩ can join with this link, and only once. It works until ⁨{date}⁩.` |
+| `readmit.sendPrivately` | `את הלינק צריך לשלוח רק ל-⁨{name}⁩, בהודעה פרטית ולא בקבוצה.` | `Send the link only to ⁨{name}⁩, in a private message, not in a group.` |
+| `readmit.usedUp` | `הלינק של ⁨{name}⁩ נוצל.` | `⁨{name}⁩ used the link.` |
+| `readmit.expired` | `תוקף הלינק פג לפני שהשתמשו בו.` | `The link expired before it was used.` |
+| `readmit.revoked` | `הלינק בוטל.` | `The link was revoked.` |
 | `server.removed.showAll` | `הצגת כל ה-{count}` | `Show all {count}` |
 | `join.removed` | `החשבון הזה הורחק מהשרת, ולכן אי אפשר להצטרף. אפשר לפנות לבעלים.` | `This account was removed from the server, so it can't join. You can contact the owner.` |
 | `join.closed` | `הבעלים סגרו את השרת הזה, ולכן אי אפשר להצטרף אליו.` | `The owner closed this server, so it can't be joined.` |

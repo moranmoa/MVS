@@ -19,7 +19,7 @@
     "qrcode-generator": "1.4.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-intl": "^7.1.14"
+    "react-intl": "^12.2.3"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.2",

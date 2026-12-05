@@ -841,6 +841,7 @@ impl Db {
 mod tests {
     use super::*;
     use authority::Action;
+    use records::SigningKey;
 
     /// GAP-27 (SL 6): the reconcile keeps a server whose sync secret row
     /// exists even when it won't decrypt: never judged by what decrypts.
@@ -854,7 +855,6 @@ mod tests {
         assert!(db.load_server_secret(&[1; 32], server).is_err(), "it doesn't decrypt");
         assert!(db.has_server_secret(server).unwrap(), "but it is held");
     }
-    use records::SigningKey;
 
     /// Latency: a file database writes ahead (WAL, `synchronous = NORMAL`);
     /// one in memory has nothing to sync.

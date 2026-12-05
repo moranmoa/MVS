@@ -4636,11 +4636,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Relay health (#663, SL): on each new 10-minute tick (wall clock), one
-    /// read of sync's relay presence, one snapshot per server, and
-    /// `relayHealth.changed` to staff. Between ticks, only a visibility
-    /// change sends anything: the last snapshot (or `null`), never fresher
-    /// data. The first round after start takes the first snapshot.
     /// Relay health (SL on #667): the members of each open server where I'm
     /// staff, but me and the kicked.
     fn relay_scope(&mut self, me: PublicKey) -> CoreResult<BTreeMap<ServerId, BTreeSet<PublicKey>>> {
@@ -4672,6 +4667,11 @@ impl Inner {
         }
     }
 
+    /// Relay health (#663, SL): on each new 10-minute tick (wall clock), one
+    /// read of sync's relay presence, one snapshot per server, and
+    /// `relayHealth.changed` to staff. Between ticks, only a visibility
+    /// change sends anything: the last snapshot (or `null`), never fresher
+    /// data. The first round after start takes the first snapshot.
     fn relay_health_round(&mut self, ports: &Ports, events: &mut Events) -> CoreResult<()> {
         let Some(me) = self.me.as_ref().map(Me::key) else { return Ok(()) };
         let tick = crate::relay_health::tick_of(ports.clock.now_ms());

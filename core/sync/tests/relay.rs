@@ -1394,18 +1394,30 @@ async fn a_forged_dial_back_answer_is_never_believed() {
     // B claims to have reached A at A's own listen address, or at a victim's.
     let own = a.listen_addrs().await.unwrap().into_iter().find(|l| l.to_string().contains("/tcp/") && !l.to_string().contains("p2p-circuit")).unwrap();
     b.test_dialback_lie(own).unwrap();
+    // B holds its forged answer 2 s, so A's wait on it is long enough to see.
+    b.test_dialback_delay(Duration::from_secs(2)).unwrap();
     a.set_member_relay(true, 1024, true).unwrap();
     voice_meet(&a, &b, voice_id(56), voice_id(57), true).await;
-    // While A's ask to B is pending, A punches nothing with B (SL on #565),
-    // so no punched connection can pass for B's probe.
-    // A punch at meeting delays the ask by up to 30 s (no ask within 30 s
-    // of a punch event with that helper).
+    // Wait on the ask itself, not on the gate (CI on #726): a punch at
+    // meeting delays the ask by up to 30 s (no ask within 30 s of a punch
+    // event with that helper).
     let start = Instant::now();
-    while a.test_punch_open(b.peer_id()).await.unwrap() || a.relay_reachable().await.unwrap().is_some() {
-        assert!(start.elapsed() < Duration::from_secs(45), "A kept punching with the helper it asked");
+    while !a.test_dialback_waiting(b.peer_id()).await.unwrap() {
+        assert_eq!(a.relay_reachable().await.unwrap(), None, "reachable before A even asked");
+        assert!(start.elapsed() < Duration::from_secs(45), "A never asked B within 45 s");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(reachable_within(&a, Duration::from_secs(20)).await, None, "a forged answer was believed");
+    // While A's ask to B is pending, A punches nothing with B (SL on #565),
+    // so no punched connection can pass for B's probe.
+    let asked = Instant::now();
+    while a.test_dialback_waiting(b.peer_id()).await.unwrap() {
+        assert!(!a.test_punch_open(b.peer_id()).await.unwrap(), "A punched with the helper it asked");
+        assert_eq!(a.relay_reachable().await.unwrap(), None, "a forged answer was believed");
+        assert!(asked.elapsed() < Duration::from_secs(60), "A never stopped waiting on B");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // B's answer came and was settled: dropped, never believed.
+    assert_eq!(reachable_within(&a, Duration::from_secs(5)).await, None, "a forged answer was believed");
     assert!(!b.test_relay_offers().await.unwrap().contains(&a.peer_id()));
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();

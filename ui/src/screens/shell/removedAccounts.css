@@ -80,3 +80,10 @@
   align-items: center;
   gap: 0.375rem;
 }
+.removed-readmit-dismiss {
+  justify-self: start;
+  align-self: flex-start;
+}
+.removed-readmit + .removed-readmit {
+  padding-block-start: 0.5rem;
+}

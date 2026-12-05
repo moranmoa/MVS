@@ -37,9 +37,19 @@ async function setup(options: MockOptions = {}, prepare?: (core: MockCore) => vo
   await act(async () => {
     fireEvent.click(await within(panel).findByRole('button', { name: /^Undo removal of / }));
   });
-  await within(panel).findByText(/^Removal undone\./);
+  await within(panel).findByText(/^Removal undone for /);
   const name = other.displayName || other.shortCode;
-  return { core, server, other, panel, name };
+  /** Leave the page and open it again (the dialog stays open). */
+  const revisit = async () => {
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('tab', { name: 'Members' }));
+    });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('tab', { name: 'Removed accounts' }));
+    });
+    return within(dialog).getByRole('tabpanel', { name: 'Removed accounts' });
+  };
+  return { core, server, other, panel, name, revisit };
 }
 
 const para = (panel: HTMLElement, text: string) =>
@@ -93,7 +103,8 @@ describe('GAP-29: a personal invite after an undo', () => {
   it('lapsed: "expired", the link goes, and a new one can be made', async () => {
     const { panel, name } = await setup({}, (c) => {
       const real = c.createPersonalInvite.bind(c);
-      vi.spyOn(c, 'createPersonalInvite').mockImplementation((sv, u) => real(sv, u, { expiresMs: Date.now() + 60 }));
+      // Lapses 1.5 s after it is made: long enough to see the link first on a busy runner.
+      vi.spyOn(c, 'createPersonalInvite').mockImplementation((sv, u) => real(sv, u, { expiresMs: Date.now() + 1500 }));
     });
     await act(async () => {
       fireEvent.click(createButton(panel, name));
@@ -102,7 +113,7 @@ describe('GAP-29: a personal invite after an undo', () => {
     await para(panel, 'The link expired before it was used.');
     expect(within(panel).queryByRole('button', { name: 'Copy' })).toBeNull();
     expect(within(panel).getByRole('button', { name: `Create a new link for ${iso(name)}` })).toBeTruthy();
-  });
+  }, 20_000);
 
   it('revoked on the Invite page: says so', async () => {
     const { core, server, panel, name } = await setup();
@@ -114,6 +125,42 @@ describe('GAP-29: a personal invite after an undo', () => {
     await act(async () => {
       await core.revokeInvite(server.id, id);
     });
+    await para(panel, 'The link was revoked.');
+  });
+
+  it('TL: a new link the list does not show yet stays open (no false "revoked"); once seen, gone means revoked', async () => {
+    let lag = true;
+    let drop = false;
+    const { core, server, panel, name } = await setup({}, (c) => {
+      const real = c.listInvites.bind(c);
+      vi.spyOn(c, 'listInvites').mockImplementation(async (s) => {
+        const l = await real(s);
+        // First the list lags behind the create, then it lists it, then it's gone.
+        return lag || drop ? l.filter((i) => i.maxUses !== 1) : l;
+      });
+    });
+    await act(async () => {
+      fireEvent.click(createButton(panel, name));
+    });
+    await within(panel).findByRole('button', { name: 'Copy' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect([...panel.querySelectorAll('p')].some((p) => p.textContent === 'The link was revoked.')).toBe(false);
+    expect(within(panel).getByRole('button', { name: 'Copy' })).toBeTruthy();
+    // Now listed (seen), then missing: revoked.
+    lag = false;
+    const touch = async () => {
+      const s = (await core.listServers()).find((x) => x.id === server.id)!;
+      (core as unknown as { emit: (e: string, p: unknown) => void }).emit('server.updated', s);
+    };
+    await act(touch);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(within(panel).getByRole('button', { name: 'Copy' })).toBeTruthy();
+    drop = true;
+    await act(touch);
     await para(panel, 'The link was revoked.');
   });
 
@@ -145,6 +192,68 @@ describe('GAP-29: a personal invite after an undo', () => {
     await para(panel, `${iso(name)} used the link.`);
     for (const l of logs) for (const call of l.mock.calls) expect(JSON.stringify(call)).not.toContain(link);
   }, 20_000);
+});
+
+describe('GAP-29: the offer stays for this run (PO, #758 follow-up)', () => {
+  it('a revisit shows the same link with Copy and the send-privately line; Dismiss drops it', async () => {
+    let spy!: { mock: { results: { value: Promise<{ link: string }> }[] } } & ((...a: unknown[]) => unknown);
+    const { panel, name, revisit } = await setup({}, (c) => {
+      spy = vi.spyOn(c, 'createPersonalInvite') as never;
+    });
+    await act(async () => {
+      fireEvent.click(createButton(panel, name));
+    });
+    const { link } = await spy.mock.results[0]!.value;
+    await within(panel).findByText(link);
+    const again = await revisit();
+    expect(await within(again).findByText(link)).toBeTruthy();
+    expect(within(again).getByRole('button', { name: 'Copy' })).toBeTruthy();
+    await para(again, `Send the link only to ${iso(name)}, in a private message, not in a group.`);
+    expect(spy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      fireEvent.click(within(again).getByRole('button', { name: `Dismiss the note about ${iso(name)}` }));
+    });
+    expect(within(again).queryByText(link)).toBeNull();
+    expect(within(again).queryByText(/^Removal undone for /)).toBeNull();
+  });
+
+  it('"used" shows once; the next visit drops the entry', async () => {
+    const { panel, name, revisit } = await setup({ personalInviteUseMs: 20 });
+    await act(async () => {
+      fireEvent.click(createButton(panel, name));
+    });
+    await para(panel, `${iso(name)} used the link.`);
+    const again = await revisit();
+    expect(within(again).queryByText(/^Removal undone for /)).toBeNull();
+    expect([...again.querySelectorAll('p')].some((p) => p.textContent?.includes('used the link'))).toBe(false);
+  });
+
+  it('removed again: the entry and its link go', async () => {
+    let spy!: { mock: { results: { value: Promise<{ link: string }> }[] } } & ((...a: unknown[]) => unknown);
+    // An undone account isn't a member, so the mock can't kick it again: its list says so instead.
+    let again = false;
+    let removed: unknown[] = [];
+    const { core, server, panel, name } = await setup({}, (c) => {
+      spy = vi.spyOn(c, 'createPersonalInvite') as never;
+      const real = c.listRemovedMembers.bind(c);
+      vi.spyOn(c, 'listRemovedMembers').mockImplementation(async (sv) => {
+        const l = await real(sv);
+        if (l.length) removed = l;
+        return (again ? removed : l) as never;
+      });
+    });
+    await act(async () => {
+      fireEvent.click(createButton(panel, name));
+    });
+    const { link } = await spy.mock.results[0]!.value;
+    await within(panel).findByText(link);
+    again = true;
+    await act(async () => {
+      (core as unknown as { emit: (e: string, p: unknown) => void }).emit('members.changed', { serverId: server.id, members: await core.listMembers(server.id) });
+    });
+    await waitFor(() => expect(within(panel).queryByText(link)).toBeNull());
+    expect(within(panel).queryByText(/^Removal undone for /)).toBeNull();
+  });
 });
 
 describe('GAP-29: the contract (mock and sanitizer)', () => {

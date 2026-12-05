@@ -29,10 +29,12 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
   const [all, setAll] = useState(false);
   const [busy, setBusy] = useState<ReadonlySet<Id>>(new Set());
   const [failed, setFailed] = useState<Id | null>(null);
-  // G-53r: after an undo, how many so far (0: none) and whose. The line stays
-  // until the panel is left; each undo remounts it, so a screen reader hears it
-  // again. GAP-29: with it, the owner's personal invite for that account.
-  const [reinvite, setReinvite] = useState<{ n: number; who: RemovedMember } | null>(null);
+  // G-53r: after an undo, the line for that account; each undo remounts it, so a
+  // screen reader hears it again. GAP-29 (PO, #758 follow-up): one entry per
+  // account un-kicked here, kept in the app store for this run, with the owner's
+  // personal invite and a Dismiss.
+  const readmit = useStore(store, (s) => s.readmit[server.id]);
+  const entries = useMemo(() => Object.values(readmit ?? {}).sort((a, b) => a.at - b.at), [readmit]);
   const inFlight = useRef(new Set<Id>());
   const rows = useRef<HTMLUListElement>(null);
   const section = useRef<HTMLDivElement>(null);
@@ -40,14 +42,19 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
 
   const load = () =>
     core.listRemovedMembers(server.id).then(
-      (l) => setList(l),
+      (l) => {
+        setList(l);
+        // Removed again: that account's offer and link go.
+        for (const r of l) store.readmitDrop(server.id, r.id);
+      },
       // Not the owner (or the core can't say): the section isn't shown.
       () => setList([]),
     );
   useEffect(() => {
     setList(null);
     setAll(false);
-    setReinvite(null);
+    // PO: a "used" line shows once; the next visit drops it.
+    for (const e of Object.values(store.getState().readmit[server.id] ?? {})) if (e.usedShown) store.readmitDrop(server.id, e.userId);
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [server.id]);
@@ -92,7 +99,7 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
       setList((l) => (l ?? []).filter((x) => x.id !== r.id));
       // G-53r: the old link may be rotated by now, so the owner sends a current one.
       // Inline, not a toast: toasts sit under the settings dialog (UX, #738).
-      setReinvite((x) => ({ n: (x?.n ?? 0) + 1, who: r }));
+      store.readmitAdd(server.id, r.id, nameOf(r));
     } catch {
       setFailed(r.id);
     } finally {
@@ -108,15 +115,25 @@ export function RemovedAccounts({ server }: { server: ServerSummary }) {
   if (!list) return null;
   return (
     <div ref={section} className="stack-tight removed-accounts">
-      {reinvite && (
-        <div key={reinvite.n} className="removed-readmit stack-tight">
+      {entries.map((e) => (
+        <div key={`${e.userId}-${e.at}`} className="removed-readmit stack-tight">
           <p className="removed-reinvite small" role="status">
             <InfoIcon />
-            <FormattedMessage id="kick.undo.reinvite" />
+            <FormattedMessage id="kick.undo.reinvite" values={{ name: e.name }} />
           </p>
-          {isOwner && <PersonalInvite serverId={server.id} userId={reinvite.who.id} name={nameOf(reinvite.who)} />}
+          {isOwner && <PersonalInvite serverId={server.id} entry={e} />}
+          {isOwner && (
+            <button
+              type="button"
+              className="link small removed-readmit-dismiss"
+              aria-label={intl.formatMessage({ id: 'readmit.dismissFor' }, { name: e.name })}
+              onClick={() => store.readmitDrop(server.id, e.userId)}
+            >
+              <FormattedMessage id="readmit.dismiss" />
+            </button>
+          )}
         </div>
-      )}
+      ))}
       {list.length === 0 && (
         <p className="muted">
           <FormattedMessage id="server.removed.empty" />

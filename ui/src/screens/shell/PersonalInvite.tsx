@@ -3,51 +3,75 @@
 // join through. The owner creates it here, copies it and sends it; the line then
 // says when it has been used or has lapsed. The link is a bearer credential
 // (RA-11): it is shown and copied, never logged, put in a toast or announced.
+// PO (#758 follow-up): the offer lives in the app store for this run
+// (ReadmitEntry), so it is still there when the owner comes back to the page.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FormattedMessage, useIntl } from 'react-intl';
-import { useCore, useCoreEvent, type CreatedInvite, type Id } from '../../core';
+import { useAppStore } from '../../app/App';
+import type { ReadmitEntry } from '../../app/store';
+import { useCore, useCoreEvent, type Id } from '../../core';
 import { InviteBox } from '../../components/common';
 
-type State =
-  | { kind: 'idle' }
-  | { kind: 'busy' }
-  | { kind: 'failed' }
-  | { kind: 'open'; invite: CreatedInvite }
-  | { kind: 'done'; reason: 'usedUp' | 'expired' | 'revoked' };
+type Done = 'usedUp' | 'expired' | 'revoked';
 
 /** setTimeout's ceiling: a later expiry is checked again after this long. */
 const MAX_TIMER = 2 ** 31 - 1;
+/** A new invite not listed yet: look again this often, at most this many times. */
+const RECHECK_MS = 2000;
+const MAX_RECHECKS = 30;
 
-export function PersonalInvite({ serverId, userId, name }: { serverId: Id; userId: Id; name: string }) {
+export function PersonalInvite({ serverId, entry }: { serverId: Id; entry: ReadmitEntry }) {
   const core = useCore();
   const intl = useIntl();
-  const [state, setState] = useState<State>({ kind: 'idle' });
+  const store = useAppStore();
+  const { userId, name, invite } = entry;
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [done, setDone] = useState<Done | null>(entry.usedShown ? 'usedUp' : null);
   const [tick, setTick] = useState(0);
-  const invite = state.kind === 'open' ? state.invite : null;
+  // Invite ids this component has seen in listInvites, and the look-agains
+  // while a new one isn't listed yet.
+  const seen = useRef(new Set<Id>());
+  const rechecks = useRef(0);
+  const recheck = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const create = async () => {
-    if (state.kind === 'busy') return;
-    setState({ kind: 'busy' });
+    if (busy) return;
+    setBusy(true);
+    setFailed(false);
     try {
       // The core's default expiry (24 h); the contract caps it at 72 h.
-      setState({ kind: 'open', invite: await core.createPersonalInvite(serverId, userId) });
+      const created = await core.createPersonalInvite(serverId, userId);
+      rechecks.current = 0;
+      setDone(null);
+      store.readmitUpdate(serverId, userId, { invite: { id: created.id, link: created.link, expiresAt: created.expiresAt }, usedShown: undefined });
     } catch {
-      setState({ kind: 'failed' });
+      setFailed(true);
+    } finally {
+      setBusy(false);
     }
   };
 
   // Used, revoked (from the Invite page) or lapsed: from the core's invite list,
-  // checked when the server changes and when the expiry comes.
+  // checked on open, when the server changes and when the expiry comes.
   useEffect(() => {
-    if (!invite) return;
+    if (!invite || done) return;
     let live = true;
     void core.listInvites(serverId).then(
       (l) => {
         if (!live) return;
         const i = l.find((x) => x.id === invite.id);
         const expiresAt = i?.expiresAt ?? invite.expiresAt;
-        const reason = !i
+        if (i) seen.current.add(invite.id);
+        // TL (#758): missing from the list counts as revoked only once it was
+        // seen there; before that the list may simply lag, so stay open and look again.
+        if (!i && !seen.current.has(invite.id)) {
+          if (expiresAt !== undefined && expiresAt <= Date.now()) setDone('expired');
+          else if (rechecks.current++ < MAX_RECHECKS) recheck.current = setTimeout(() => setTick((n) => n + 1), RECHECK_MS);
+          return;
+        }
+        const reason: Done | null = !i
           ? 'revoked'
           : i.revoked
             ? 'revoked'
@@ -56,19 +80,23 @@ export function PersonalInvite({ serverId, userId, name }: { serverId: Id; userI
               : expiresAt !== undefined && expiresAt <= Date.now()
                 ? 'expired'
                 : null;
-        if (reason) setState({ kind: 'done', reason });
+        if (!reason) return;
+        setDone(reason);
+        // PO: "used" shows once; the next visit drops the entry.
+        if (reason === 'usedUp') store.readmitUpdate(serverId, userId, { usedShown: true });
       },
       () => {},
     );
     return () => {
       live = false;
+      clearTimeout(recheck.current);
     };
-  }, [core, serverId, invite, tick]);
+  }, [core, store, serverId, userId, invite, done, tick]);
   useEffect(() => {
-    if (invite?.expiresAt === undefined) return;
+    if (invite?.expiresAt === undefined || done) return;
     const t = setTimeout(() => setTick((n) => n + 1), Math.min(Math.max(0, invite.expiresAt - Date.now()) + 50, MAX_TIMER));
     return () => clearTimeout(t);
-  }, [invite]);
+  }, [invite, done]);
   useCoreEvent(
     'server.updated',
     (s) => {
@@ -78,24 +106,16 @@ export function PersonalInvite({ serverId, userId, name }: { serverId: Id; userI
   );
 
   const createButton = (id: 'readmit.create' | 'readmit.createAgain') => (
-    <button type="button" className="secondary small" disabled={state.kind === 'busy'} onClick={() => void create()}>
-      {state.kind === 'busy' && <span className="spinner" aria-hidden="true" />}
+    <button type="button" className="secondary small" disabled={busy} onClick={() => void create()}>
+      {busy && <span className="spinner" aria-hidden="true" />}
       <FormattedMessage id={id} values={{ name }} />
     </button>
   );
 
   return (
     <div className="personal-invite stack-tight">
-      {(state.kind === 'idle' || state.kind === 'busy') && createButton('readmit.create')}
-      {state.kind === 'failed' && (
-        <>
-          {createButton('readmit.create')}
-          <p className="error small" role="alert">
-            <FormattedMessage id="invite.failed" />
-          </p>
-        </>
-      )}
-      {invite && (
+      {!invite && !done && createButton('readmit.create')}
+      {invite && !done && (
         <>
           <InviteBox link={invite.link} />
           <p className="muted small">
@@ -104,15 +124,24 @@ export function PersonalInvite({ serverId, userId, name }: { serverId: Id; userI
               values={{ name, date: invite.expiresAt !== undefined ? intl.formatDate(invite.expiresAt, { dateStyle: 'medium', timeStyle: 'short' }) : '' }}
             />
           </p>
+          {/* UX (#740): an instruction of its own, not announced (RA-11, like the link). */}
+          <p className="muted small">
+            <FormattedMessage id="readmit.sendPrivately" values={{ name }} />
+          </p>
         </>
       )}
-      {state.kind === 'done' && (
+      {done && (
         <>
           <p className="muted small" role="status">
-            <FormattedMessage id={`readmit.${state.reason}`} values={{ name }} />
+            <FormattedMessage id={`readmit.${done}`} values={{ name }} />
           </p>
-          {state.reason !== 'usedUp' && createButton('readmit.createAgain')}
+          {done !== 'usedUp' && createButton('readmit.createAgain')}
         </>
+      )}
+      {failed && (
+        <p className="error small" role="alert">
+          <FormattedMessage id="invite.failed" />
+        </p>
       )}
     </div>
   );

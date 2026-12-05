@@ -105,7 +105,25 @@ export type UpdateNote =
   | { kind: 'installed'; version: string; notes: string | null }
   | { kind: 'rolledBack'; failed: string; running: string };
 
+/**
+ * GAP-29 (PO, #758 follow-up): the owner's re-admit offer for one account this
+ * owner un-kicked, kept for this run only (never on disk). The link text is held
+ * here so Copy works on a revisit; it is never logged, announced or put in a
+ * toast (RA-11), and goes when the entry does.
+ */
+export interface ReadmitEntry {
+  userId: Id;
+  name: string;
+  /** Order of the undos (newest last), and each undo's own count (the line re-announces). */
+  at: number;
+  invite?: { id: Id; link: string; expiresAt?: number };
+  /** Set once the panel has shown "used": the next visit drops the entry. */
+  usedShown?: boolean;
+}
+
 export interface StoreState {
+  /** GAP-29: re-admit offers by server, then account (owner only; this run only). */
+  readmit: Record<Id, Record<Id, ReadmitEntry>>;
   identity: Identity | null;
   /** A server left this device (left, closed and purged, or a kick): its name, for a toast. */
   serverGone: { name: string; reason: 'left' | 'closed' | 'kicked' | 'age'; at: number } | null;
@@ -184,6 +202,7 @@ export class Store {
     settingsRequest: null,
     messageTarget: null,
     serverGone: null,
+    readmit: {},
     mutes: loadMutes(),
     messagesVersion: 0,
   };
@@ -230,6 +249,7 @@ export class Store {
         const gone = this.state.servers.find((x) => x.id === serverId);
         this.set({
           servers: this.state.servers.filter((x) => x.id !== serverId),
+          readmit: withoutKey(this.state.readmit, serverId),
           serverGone: gone ? { name: gone.name, reason: reason ?? 'kicked', at: Date.now() } : this.state.serverGone,
         });
       }),
@@ -401,7 +421,7 @@ export class Store {
   /** #304: this computer forgot the identity. Back to "create or restore". */
   signedOut(): void {
     this.windows.clear();
-    this.set({ identity: null, servers: [], channels: {}, members: {}, call: null, callError: null, voiceRooms: {}, notice: null });
+    this.set({ identity: null, servers: [], channels: {}, members: {}, call: null, callError: null, voiceRooms: {}, notice: null, readmit: {} });
   }
 
   setIdentity(identity: Identity | null): void {
@@ -463,6 +483,28 @@ export class Store {
     if (next === null) return;
     // setTimeout caps at about 24.8 days; a 24-hour mute is well inside.
     this.muteTimer = setTimeout(() => this.setMutes(liveMutes(this.state.mutes)), Math.max(0, next - Date.now()) + 50);
+  }
+
+  /** GAP-29: an undo for this account (a fresh entry; an earlier one for it is replaced). */
+  readmitAdd(serverId: Id, userId: Id, name: string): void {
+    const now = Math.max(Date.now(), ...Object.values(this.state.readmit[serverId] ?? {}).map((e) => e.at + 1));
+    this.setReadmit(serverId, userId, { userId, name, at: now });
+  }
+
+  readmitUpdate(serverId: Id, userId: Id, patch: Partial<Omit<ReadmitEntry, 'userId'>>): void {
+    const e = this.state.readmit[serverId]?.[userId];
+    if (e) this.setReadmit(serverId, userId, { ...e, ...patch });
+  }
+
+  /** Dismissed, used and seen, or the account was removed again: the entry and its link go. */
+  readmitDrop(serverId: Id, userId: Id): void {
+    if (!this.state.readmit[serverId]?.[userId]) return;
+    const left = withoutKey(this.state.readmit[serverId]!, userId);
+    this.set({ readmit: Object.keys(left).length ? { ...this.state.readmit, [serverId]: left } : withoutKey(this.state.readmit, serverId) });
+  }
+
+  private setReadmit(serverId: Id, userId: Id, e: ReadmitEntry): void {
+    this.set({ readmit: { ...this.state.readmit, [serverId]: { ...this.state.readmit[serverId], [userId]: e } } });
   }
 
   clearServerGone(): void {
@@ -591,6 +633,11 @@ export function withMe(members: Record<Id, Member[]>, me: Identity | null): Reco
     out[serverId] = list.map((x, j) => (j === i ? mine : x));
   }
   return out;
+}
+
+function withoutKey<T>(o: Record<string, T>, key: string): Record<string, T> {
+  const { [key]: _gone, ...rest } = o;
+  return rest;
 }
 
 export function useStore<T>(store: Store, select: (s: StoreState) => T): T {

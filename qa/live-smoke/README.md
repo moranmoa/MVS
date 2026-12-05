@@ -55,6 +55,7 @@ To put side B on another machine and network (for example a second relay), run o
   - A: its turnaround (hello listed → reply sent).
   - B's "each way" is (round trip − A's turnaround) / 2.
 - **`RUN_ID`** is optional. Side A makes a short one and names its servers `live smoke <RUN_ID> <round>`, so B's log shows that it joined this run.
+- **Side B passes the link into its container as an environment variable**, so `docker inspect` on that machine shows it while the run lasts. The container is removed at the end. That's fine for a throwaway test server, but don't share `docker inspect` output from a running side B.
 - **Treat the invite link as private.** It lets anyone join that run's test server, and it can carry relay hints. Send it to the other machine through a private channel, and don't paste it into an issue or a note. The test identities and servers live in temp folders inside the containers and go away with them.
 - **The relay addresses come from `CFG_A` / `CFG_B`**, files you keep outside git (see "Two machines"). They are not in this repo.
 

@@ -90,7 +90,7 @@ case "$INVITE_MODE" in
     fi
     if [ "$SIDES" = b ]; then
       MVS_INVITE=$(printf '%s' "$MVS_INVITE" | tr -d '[:space:]')
-      [[ "$MVS_INVITE" =~ ^mv[sp]://join/ ]] || { echo "live smoke: MVS_INVITE is not an invite link (mvs://join/...)" >&2; exit 2; }
+      [[ "$MVS_INVITE" =~ ^mvs://join/ ]] || { echo "live smoke: MVS_INVITE is not an invite link (mvs://join/...)" >&2; exit 2; }
       export MVS_INVITE
     fi
     export RUN_ID

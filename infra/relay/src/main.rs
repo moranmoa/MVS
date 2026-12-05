@@ -11,6 +11,7 @@
 //! connection; the Docker healthcheck runs it (the image has no curl/nc).
 
 mod backup;
+mod kad_expiry;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -403,6 +404,15 @@ async fn run() -> Result<()> {
     }
     info!(peer_relays = peers.len(), "peer relays");
     let mut redial_timer = tokio::time::interval(PEER_REDIAL);
+    // RELAY_KAD_STALE_SECS: how long a peer with no connection and no
+    // reservation keeps its routing entry (kad_expiry.rs; default 600 s).
+    let kad_ttl = Duration::from_secs(
+        env_num("RELAY_KAD_STALE_SECS", kad_expiry::DEFAULT_TTL.as_secs())?
+            .clamp(kad_expiry::MIN_TTL_SECS, kad_expiry::MAX_TTL_SECS),
+    );
+    let mut kad_expiry = kad_expiry::KadExpiry::new(kad_ttl, peer_relay_addrs.keys().copied());
+    let mut kad_expiry_timer = tokio::time::interval(kad_expiry::SWEEP_EVERY);
+    info!(kad_stale_secs = kad_ttl.as_secs(), "kad expiry");
 
     // The backup mailbox, on the data volume (the only writable path).
     let backup_dir = env::var("BACKUP_DIR").unwrap_or_else(|_| "/data/backup".into());
@@ -441,6 +451,20 @@ async fn run() -> Result<()> {
                 }
                 continue;
             }
+            // Routing entries of peers with no connection and no reservation
+            // for the TTL (kad_expiry.rs).
+            _ = kad_expiry_timer.tick() => {
+                let mut removed = 0usize;
+                for peer in kad_expiry.expired(Instant::now()) {
+                    if !swarm.is_connected(&peer) && swarm.behaviour_mut().kademlia.remove_peer(&peer).is_some() {
+                        removed += 1;
+                    }
+                }
+                if removed > 0 {
+                    debug!(removed, "kad expiry");
+                }
+                continue;
+            }
             _ = sweep_timer.tick() => {
                 for tag in mailbox.sweep(backup::unix_now()) {
                     swarm.behaviour_mut().kademlia.store_mut().remove_provider(&kad::RecordKey::new(&tag), &local_id);
@@ -459,6 +483,7 @@ async fn run() -> Result<()> {
                     circuits_denied = stats.circuits_denied,
                     reservations_accepted = stats.reservations_accepted,
                     reservations_denied = stats.reservations_denied,
+                    kad_tracked = kad_expiry.len(),
                     backups_stored = b.stored,
                     backup_writes_ok = b.writes_ok,
                     backup_refused_invalid = b.refused_invalid,
@@ -503,6 +528,7 @@ async fn run() -> Result<()> {
             // a peer relay's routing entry changes, so clients never get the
             // Docker gateway in closer-peers answers (#459 follow-up).
             SwarmEvent::Behaviour(BehaviourEvent::Kademlia(kad::Event::RoutingUpdated { peer, addresses, .. })) => {
+                kad_expiry.routing_updated(peer, swarm.is_connected(&peer), Instant::now());
                 if let Some(addrs) = peer_relay_addrs.get(&peer) {
                     if holds_peer_relay_addr(addresses.iter(), addrs) {
                         forget_peer_relay_addrs(&mut swarm.behaviour_mut().kademlia, &peer, addrs);
@@ -517,6 +543,7 @@ async fn run() -> Result<()> {
                     // be found.
                     relay::Event::ReservationReqAccepted { src_peer_id, .. } => {
                         reserved.insert(*src_peer_id);
+                        kad_expiry.reserved(*src_peer_id, Instant::now());
                         let relay_id = *swarm.local_peer_id();
                         for addr in circuit_addrs(swarm.external_addresses(), relay_id) {
                             swarm.behaviour_mut().kademlia.add_address(src_peer_id, addr);
@@ -525,7 +552,8 @@ async fn run() -> Result<()> {
                     // Kademlia's routing table has no TTL, so the circuit
                     // addresses are withdrawn when the reservation ends.
                     relay::Event::ReservationTimedOut { src_peer_id } => {
-                        forget_circuit(&mut swarm, &mut reserved, src_peer_id)
+                        forget_circuit(&mut swarm, &mut reserved, src_peer_id);
+                        kad_expiry.reservation_ended(*src_peer_id, Instant::now());
                     }
                     _ => {}
                 }
@@ -571,6 +599,7 @@ async fn run() -> Result<()> {
                 if let Some(ip) = source_ip(endpoint.get_remote_address()) {
                     peer_ips.insert(peer_id, ip);
                 }
+                kad_expiry.connected(peer_id, Instant::now());
                 debug!(%peer_id, "connected")
             }
             SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => {
@@ -579,6 +608,7 @@ async fn run() -> Result<()> {
                 if num_established == 0 {
                     forget_circuit(&mut swarm, &mut reserved, &peer_id);
                     peer_ips.remove(&peer_id);
+                    kad_expiry.disconnected(peer_id, Instant::now());
                 }
             }
             _ => {}

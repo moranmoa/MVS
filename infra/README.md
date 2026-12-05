@@ -271,6 +271,15 @@ hotspot's public IP back.
 Kept simple and private: nothing here publishes who connects.
 
 - **Health**: `docker compose ps` (healthcheck above).
+- **Routing entry expiry**: Kademlia's routing table has no TTL, so peers
+  that left used to stay in it, and new clients kept asking the relay for
+  circuits to them (NoReservation denials). A peer with no connection to the
+  relay and no reservation now loses its routing entry after
+  `RELAY_KAD_STALE_SECS` (default 600, 60-86400), checked every 60 s. A
+  reconnect within that time cancels it. Peers the relay only learned from
+  other nodes count from when they entered the table. `PEER_RELAYS` peers
+  never expire. The stats line's `kad_tracked` is how many peers the expiry
+  tracks.
 - **Stats line**: every `STATS_INTERVAL_SECS` (default 300) the relay logs
   counts only, no addresses or peer IDs:
 

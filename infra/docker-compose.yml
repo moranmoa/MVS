@@ -23,6 +23,9 @@ services:
       EXTERNAL_ADDRS: ${EXTERNAL_ADDRS:-}
       RUST_LOG: ${RUST_LOG:-info}
       STATS_INTERVAL_SECS: ${STATS_INTERVAL_SECS:-300}
+      # Seconds a peer with no connection and no reservation keeps its DHT
+      # routing entry (60-86400; README "Routing entry expiry").
+      RELAY_KAD_STALE_SECS: ${RELAY_KAD_STALE_SECS:-600}
       MAX_CONNECTIONS: ${MAX_CONNECTIONS:-512}
       MAX_MEMORY_MB: ${MAX_MEMORY_MB:-200}
       # 1 only for test harnesses / LAN: private addresses into the DHT.

@@ -108,7 +108,7 @@ describe('G-53: removed accounts', () => {
     expect(await within(panel).findByText('No removed accounts.')).toBeTruthy();
   });
 
-  it('G-53r (UX #738): after an undo, an inline status line in the panel, not a toast; re-announced, untouched by a failure, gone when the panel is left', async () => {
+  it('G-53r (UX #738): after an undo, an inline status line in the panel, not a toast; one per account (each its own announcement), untouched by a failure, still there when the panel is opened again (PO, #758 follow-up)', async () => {
     const TEXT = 'Removal undone. To bring them back, send them a current invite link.';
     const notify = vi.fn(async () => true);
     (window as { mvs?: unknown }).mvs = { notify };
@@ -141,21 +141,22 @@ describe('G-53: removed accounts', () => {
       const list = within(panel).getByRole('list');
       expect(line.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(screen.queryAllByText(TEXT)).toHaveLength(1);
-      // Another undo: a new node, so it's announced again.
+      // Another undo (another account): a line of its own, so it's announced too.
       await act(async () => {
         fireEvent.click(undoButtons()[0]!);
       });
-      await waitFor(() => expect(within(panel).getByRole('status')).not.toBe(line));
-      const again = within(panel).getByRole('status');
+      await waitFor(() => expect(within(panel).getAllByRole('status')).toHaveLength(2));
+      const lines = within(panel).getAllByRole('status');
+      expect(lines[0]).toBe(line);
       // A failure leaves it alone.
       spy.mockRejectedValueOnce({ code: 'internal' });
       await act(async () => {
         fireEvent.click(undoButtons()[0]!);
       });
       await within(panel).findByRole('alert');
-      expect(within(panel).getByRole('status')).toBe(again);
+      expect(within(panel).getAllByRole('status')).toEqual(lines);
       expect(notify).not.toHaveBeenCalled();
-      // Leaving the panel clears it.
+      // Leaving the panel and coming back: still there (this run only).
       await act(async () => {
         fireEvent.click(within(dialog).getByRole('tab', { name: 'Members' }));
       });
@@ -163,7 +164,7 @@ describe('G-53: removed accounts', () => {
         fireEvent.click(within(dialog).getByRole('tab', { name: 'Removed accounts' }));
       });
       await within(dialog).findAllByRole('button', { name: /^Undo removal of / });
-      expect(screen.queryByText(TEXT)).toBeNull();
+      expect(screen.queryAllByText(TEXT)).toHaveLength(2);
     } finally {
       delete (window as { mvs?: unknown }).mvs;
     }

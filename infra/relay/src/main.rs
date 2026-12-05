@@ -454,12 +454,9 @@ async fn run() -> Result<()> {
             // Routing entries of peers with no connection and no reservation
             // for the TTL (kad_expiry.rs).
             _ = kad_expiry_timer.tick() => {
-                let mut removed = 0usize;
-                for peer in kad_expiry.expired(Instant::now()) {
-                    if !swarm.is_connected(&peer) && swarm.behaviour_mut().kademlia.remove_peer(&peer).is_some() {
-                        removed += 1;
-                    }
-                }
+                let gone: Vec<PeerId> =
+                    kad_expiry.expired(Instant::now()).into_iter().filter(|p| !swarm.is_connected(p)).collect();
+                let removed = remove_kad_entries(&mut swarm.behaviour_mut().kademlia, gone);
                 if removed > 0 {
                     debug!(removed, "kad expiry");
                 }
@@ -675,6 +672,12 @@ fn holds_peer_relay_addr<'a>(held: impl Iterator<Item = &'a Multiaddr>, addrs: &
     held.map(bare).any(|a| pinned.contains(&a))
 }
 
+/// Removes the routing entries of expired peers (kad_expiry.rs); returns how
+/// many were in the table. Only that count is ever logged.
+fn remove_kad_entries(kad: &mut kad::Behaviour<kad::store::MemoryStore>, peers: impl IntoIterator<Item = PeerId>) -> usize {
+    peers.into_iter().filter(|p| kad.remove_peer(p).is_some()).count()
+}
+
 fn client_provider(mut record: kad::ProviderRecord) -> kad::ProviderRecord {
     record.addresses.clear();
     record
@@ -706,6 +709,38 @@ fn circuit_addrs<'a>(external: impl Iterator<Item = &'a Multiaddr>, relay_id: Pe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn in_table(kad: &mut kad::Behaviour<kad::store::MemoryStore>, peer: &PeerId) -> bool {
+        kad.kbuckets().any(|b| b.iter().any(|e| e.node.key.preimage() == peer))
+    }
+
+    /// The "removed" path (TL follow-up to #761): a client that advertised a
+    /// direct listen address keeps its routing entry after it disconnects
+    /// (forget_circuit removes circuit addresses only), so the expiry is what
+    /// drops it. A peer with a live reservation keeps its entry.
+    #[test]
+    fn an_expired_peer_with_a_direct_address_leaves_the_routing_table() {
+        let me = PeerId::random();
+        let mut kad = kad::Behaviour::new(me, kad::store::MemoryStore::new(me));
+        let ttl = Duration::from_secs(600);
+        let mut expiry = kad_expiry::KadExpiry::new(ttl, []);
+        let (gone, reserved) = (PeerId::random(), PeerId::random());
+        let t0 = Instant::now();
+        for p in [gone, reserved] {
+            kad.add_address(&p, "/ip4/203.0.113.7/tcp/4001".parse().unwrap());
+            expiry.connected(p, t0);
+        }
+        expiry.reserved(reserved, t0);
+        expiry.disconnected(gone, t0);
+        assert!(in_table(&mut kad, &gone) && in_table(&mut kad, &reserved));
+
+        assert_eq!(remove_kad_entries(&mut kad, expiry.expired(t0 + ttl - Duration::from_secs(1))), 0, "before the TTL");
+        assert_eq!(remove_kad_entries(&mut kad, expiry.expired(t0 + ttl)), 1);
+        assert!(!in_table(&mut kad, &gone), "the gone peer's entry is removed");
+        assert!(in_table(&mut kad, &reserved), "a live reservation keeps its entry");
+        // Already gone: nothing more to remove.
+        assert_eq!(remove_kad_entries(&mut kad, [gone]), 0);
+    }
 
     #[test]
     fn only_the_proxy_skips_the_per_ip_limit() {

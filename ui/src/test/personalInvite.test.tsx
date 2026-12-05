@@ -117,6 +117,42 @@ describe('GAP-29: a personal invite after an undo', () => {
     await para(panel, 'The link was revoked.');
   });
 
+  it('TL: a new link the list does not show yet stays open (no false "revoked"); once seen, gone means revoked', async () => {
+    let lag = true;
+    let drop = false;
+    const { core, server, panel, name } = await setup({}, (c) => {
+      const real = c.listInvites.bind(c);
+      vi.spyOn(c, 'listInvites').mockImplementation(async (s) => {
+        const l = await real(s);
+        // First the list lags behind the create, then it lists it, then it's gone.
+        return lag || drop ? l.filter((i) => i.maxUses !== 1) : l;
+      });
+    });
+    await act(async () => {
+      fireEvent.click(createButton(panel, name));
+    });
+    await within(panel).findByRole('button', { name: 'Copy' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect([...panel.querySelectorAll('p')].some((p) => p.textContent === 'The link was revoked.')).toBe(false);
+    expect(within(panel).getByRole('button', { name: 'Copy' })).toBeTruthy();
+    // Now listed (seen), then missing: revoked.
+    lag = false;
+    const touch = async () => {
+      const s = (await core.listServers()).find((x) => x.id === server.id)!;
+      (core as unknown as { emit: (e: string, p: unknown) => void }).emit('server.updated', s);
+    };
+    await act(touch);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(within(panel).getByRole('button', { name: 'Copy' })).toBeTruthy();
+    drop = true;
+    await act(touch);
+    await para(panel, 'The link was revoked.');
+  });
+
   it('a failure says so and the button stays', async () => {
     const { panel, name } = await setup({}, (c) => {
       vi.spyOn(c, 'createPersonalInvite').mockRejectedValueOnce({ code: 'internal' });

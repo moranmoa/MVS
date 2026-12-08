@@ -50,4 +50,4 @@ zbus-secret-service-keyring-store = { version = "1", optional = true }
 # MIT OR Apache-2.0. Checks the collections when an entry is missing
 # (Security Lead on #388). Already in the tree through the store above, with
 # the same feature (crypto-rust), pinned here (Tech Lead on #392).
-secret-service = { version = "5", default-features = false, features = ["crypto-rust"], optional = true }
+secret-service = { version = "6", default-features = false, features = ["crypto-rust"], optional = true }
